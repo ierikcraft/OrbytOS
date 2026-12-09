@@ -1,0 +1,19 @@
+[package]
+name = "craft-orbytos"
+version = "1.0.0"
+edition = "2021"
+description = "Craft para Windows: crea apps .orp para OrbytOS"
+
+[[bin]]
+name = "CraftOrbytOS"
+path = "src/main.rs"
+
+# Not part of the OrbytOS (no_std) workspace: this is a normal Windows program.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,9 @@
+[WebBridge] Listening on http://127.0.0.1:8088 (VirtualBox NAT 10.0.2.2:8088)
+[WebBridge] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[WebBridge] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[WebBridge] 127.0.0.1 - "GET /ping HTTP/1.1" 200 -
+[WebBridge] 127.0.0.1 - "GET /fetch?url=https%3A%2F%2Fes.wikipedia.org%2Fwiki%2FSistema_operativo HTTP/1.1" 200 -
+[WebBridge] 127.0.0.1 - "GET /img?url=https%3A%2F%2Fthumb.wikimedia.org%2Fwikipedia%2Fcommons%2Fthumb%2Fd%2Fdc%2FOperating_system_placement-es.svg%2F250px-Operating_system_placement-es.svg.png%3Futm_source%3Des.wikipedia.org%26utm_campaign%3Dparser%26utm_content%3Dthumbnail&maxw=320 HTTP/1.1" 200 -
+[WebBridge] 127.0.0.1 - "GET /img?url=https%3A%2F%2Fthumb.wikimedia.org%2Fwikipedia%2Fcommons%2Fthumb%2F1%2F14%2FBatchjobb_Norwegian.png%2F250px-Batchjobb_Norwegian.png%3Futm_source%3Des.wikipedia.org%26utm_campaign%3Dparser%26utm_content%3Dthumbnail&maxw=320 HTTP/1.1" 200 -
+[WebBridge] 127.0.0.1 - "GET /img?url=https%3A%2F%2Fthumb.wikimedia.org%2Fwikipedia%2Fcommons%2Fthumb%2F7%2F75%2FComponentes_sistemas_operativos.gif%2F250px-Componentes_sistemas_operativos.gif%3Futm_source%3Des.wikipedia.org%26utm_campaign%3Dparser%26utm_content%3Dthumbnail&maxw=320 HTTP/1.1" 200 -
+[WebBridge] 127.0.0.1 - "GET /img?url=https%3A%2F%2Fthumb.wikimedia.org%2Fwikipedia%2Fcommons%2Fthumb%2F1%2F1c%2FDevice-driver-es.svg%2F500px-Device-driver-es.svg.png%3Futm_source%3Des.wikipedia.org%26utm_campaign%3Dparser%26utm_content%3Dthumbnail&maxw=320 HTTP/1.1" 200 -

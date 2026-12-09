@@ -1,0 +1,13 @@
+[package]
+name = "orbyt-boot"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "orbyt-boot"
+path = "src/main.rs"
+
+[dependencies]
+orbyt-gfx = { path = "../orbyt-gfx" }
+orbyt-kernel = { path = "../orbyt-kernel" }
+orbyt-ui = { path = "../orbyt-ui" }

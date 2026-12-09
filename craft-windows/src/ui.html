@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Craft para Windows — OrbytOS</title>
+<meta name="color-scheme" content="light dark">
+<style>
+:root {
+  --bg: #f5f5f7; --panel: #ffffff; --side: #ececf0; --line: rgba(0,0,0,.1); --text: #1d1d1f; --sub: #6e6e73;
+  --accent: #0a84ff; --green: #34c759; --red: #ff3b30; --amber: #ff9f0a; --field: #f2f2f7; --code: #ffffff;
+  --sel: rgba(10,132,255,.14); --shadow: 0 1px 2px rgba(0,0,0,.06), 0 8px 24px rgba(0,0,0,.08);
+  --kw: #ad3da4; --str: #c41a16; --num: #1c00cf; --com: #8a8a8e; --wid: #0b4f79; --kit: #3e8087;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1e20; --panel: #26262a; --side: #202023; --line: rgba(255,255,255,.09); --text: #f5f5f7; --sub: #98989f;
+    --field: #313136; --code: #1f1f22; --sel: rgba(10,132,255,.25); --shadow: 0 1px 2px rgba(0,0,0,.4), 0 10px 30px rgba(0,0,0,.35);
+    --kw: #ff7ab2; --str: #fc6a5d; --num: #d0bf69; --com: #7f8c98; --wid: #6bdfff; --kit: #78c2b3;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+button { font: inherit; color: inherit; }
+.app { display: grid; grid-template-rows: 52px 1fr 26px; height: 100vh; }
+/* toolbar */
+.toolbar { display: flex; align-items: center; gap: 10px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; margin-right: 8px; }
+.brand .logo { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(160deg,#2563eb,#0ea5e9); display: grid; place-items: center; color: #fff; font: 700 12px ui-monospace, Consolas, monospace; }
+select, input[type=text], textarea.field { background: var(--field); border: 1px solid transparent; border-radius: 8px; color: var(--text); font: inherit; padding: 6px 10px; outline: none; }
+select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(10,132,255,.2); }
+.tb-btn { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 8px; border: none; background: transparent; cursor: pointer; }
+.tb-btn:hover { background: var(--field); }
+.tb-btn svg { width: 16px; height: 16px; }
+.tb-btn.primary { background: var(--accent); color: #fff; }
+.tb-btn.primary:hover { filter: brightness(1.08); }
+.tb-btn.green { background: var(--green); color: #fff; }
+.spacer { flex: 1; }
+.run-pill { display: flex; align-items: center; gap: 8px; padding: 0 14px; height: 30px; border-radius: 15px; background: var(--field); color: var(--sub); min-width: 260px; justify-content: center; }
+.dot { width: 8px; height: 8px; border-radius: 4px; background: var(--green); }
+/* body */
+.main { display: grid; grid-template-columns: 260px 1fr 380px; min-height: 0; }
+.side { background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.seg { display: grid; grid-template-columns: repeat(4,1fr); margin: 12px; background: var(--field); padding: 2px; border-radius: 9px; }
+.seg button { border: none; background: transparent; padding: 5px 0; border-radius: 7px; cursor: pointer; font-size: 12px; }
+.seg button.on { background: var(--panel); box-shadow: 0 1px 3px rgba(0,0,0,.15); font-weight: 600; }
+.pane { flex: 1; overflow: auto; padding: 0 12px 12px; display: none; }
+.pane.on { display: block; }
+.sec { font-size: 11px; font-weight: 600; color: var(--sub); text-transform: uppercase; letter-spacing: .04em; margin: 10px 4px 6px; display: flex; align-items: center; }
+.sec .act:first-of-type { margin-left: auto; } .sec .act { border: none; background: none; color: var(--accent); cursor: pointer; font-size: 18px; line-height: 1; }
+.file { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 7px; cursor: pointer; }
+.file:hover { background: var(--sel); }
+.file.on { background: var(--accent); color: #fff; }
+.file .ic { width: 16px; text-align: center; opacity: .8; font-size: 12px; }
+.file .del { margin-left: auto; opacity: 0; border: none; background: none; color: inherit; cursor: pointer; }
+.file:hover .del { opacity: .7; }
+.form label { display: block; font-size: 12px; color: var(--sub); margin: 10px 2px 4px; }
+.form input, .form select, .form textarea { width: 100%; }
+.group { background: var(--panel); border-radius: 10px; padding: 4px 12px 12px; box-shadow: var(--shadow); }
+/* editor */
+.editor-wrap { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--code); }
+.tabs { display: flex; gap: 2px; padding: 6px 8px 0; background: var(--panel); border-bottom: 1px solid var(--line); }
+.tab { padding: 6px 14px; border-radius: 8px 8px 0 0; font-size: 12px; color: var(--sub); }
+.tab.on { background: var(--code); color: var(--text); font-weight: 600; }
+.editor { position: relative; flex: 1; min-height: 0; display: flex; font: 13px/20px "Cascadia Code", "SF Mono", Consolas, ui-monospace, monospace; }
+.gutter { width: 48px; padding: 12px 8px 12px 0; text-align: right; color: var(--com); user-select: none; overflow: hidden; background: var(--code); border-right: 1px solid var(--line); white-space: pre; }
+.code-area { position: relative; flex: 1; min-width: 0; }
+.code-area pre, .code-area textarea { position: absolute; inset: 0; margin: 0; padding: 12px 16px; font: inherit; white-space: pre; overflow: auto; tab-size: 4; border: none; }
+.code-area pre { pointer-events: none; color: var(--text); }
+.code-area textarea { background: transparent; color: transparent; caret-color: var(--accent); resize: none; outline: none; }
+.code-area textarea::selection { background: var(--sel); color: transparent; }
+.kw { color: var(--kw); font-weight: 600; } .str { color: var(--str); } .num { color: var(--num); } .com { color: var(--com); font-style: italic; } .wid { color: var(--wid); } .kit { color: var(--kit); font-weight: 600; }
+.img-view { flex: 1; display: grid; place-items: center; }
+.img-view img { max-width: 90%; max-height: 70vh; object-fit: contain; border-radius: 12px; box-shadow: var(--shadow); background: repeating-conic-gradient(#ccc 0 25%, #f4f4f4 0 50%) 0 0/16px 16px; }
+.img-view img.tiny { image-rendering: pixelated; }
+/* preview */
+.preview { background: var(--side); border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+.device { margin: 14px; flex: 1; min-height: 0; border-radius: 16px; background: var(--panel); box-shadow: var(--shadow); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); }
+.win-bar { height: 34px; display: flex; align-items: center; gap: 7px; padding: 0 12px; border-bottom: 1px solid var(--line); }
+.win-bar i { width: 11px; height: 11px; border-radius: 6px; display: inline-block; }
+.win-bar .t { flex: 1; text-align: center; font-weight: 600; font-size: 12px; margin-right: 50px; }
+.render { flex: 1; overflow: auto; padding: 14px; }
+.console { height: 120px; margin: 0 14px 14px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); font: 12px/17px "Cascadia Code", Consolas, monospace; padding: 8px 10px; overflow: auto; color: var(--sub); }
+.console .err { color: var(--red); }
+/* OrbytScript widgets */
+.o-v { display: flex; flex-direction: column; } .o-h { display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; } .o-grid { display: grid; }
+.o-title { font-size: 20px; font-weight: 700; margin: 2px 0; } .o-text { margin: 0; } .o-muted { margin: 0; color: var(--sub); font-size: 12px; }
+.o-card { background: var(--field); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.o-card > .o-card-t { font-weight: 600; }
+.o-btn { border: none; border-radius: 8px; padding: 7px 14px; cursor: pointer; background: var(--panel); box-shadow: 0 0 0 1px var(--line) inset; }
+.o-btn.primary { background: var(--accent); color: #fff; box-shadow: none; } .o-btn.danger { background: var(--red); color: #fff; box-shadow: none; }
+.o-btn:active { transform: scale(.97); }
+.o-in, .o-ta { width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; color: var(--text); font: inherit; outline: none; }
+.o-in:focus, .o-ta:focus { border-color: var(--accent); }
+.o-badge { display: inline-block; align-self: flex-start; padding: 3px 9px; border-radius: 10px; font-size: 12px; font-weight: 600; background: rgba(10,132,255,.15); color: var(--accent); }
+.o-badge.green { background: rgba(52,199,89,.16); color: #248a3d; } .o-badge.red { background: rgba(255,59,48,.15); color: var(--red); } .o-badge.amber { background: rgba(255,159,10,.16); color: #b25000; }
+.o-prog { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; } .o-prog > div { height: 100%; background: var(--accent); border-radius: 3px; }
+.o-stat { background: var(--panel); border-radius: 10px; padding: 8px 12px; } .o-stat b { display: block; font-size: 18px; } .o-stat span { color: var(--sub); font-size: 11px; }
+.o-seg { display: flex; background: var(--panel); border-radius: 9px; padding: 2px; } .o-seg button { flex: 1; border: none; background: none; padding: 5px; border-radius: 7px; cursor: pointer; } .o-seg button.on { background: var(--accent); color: #fff; }
+.o-tog { display: flex; align-items: center; gap: 10px; cursor: pointer; } .o-tog .sw { width: 38px; height: 22px; border-radius: 11px; background: var(--line); position: relative; transition: .2s; } .o-tog .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 9px; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: .2s; } .o-tog.on .sw { background: var(--green); } .o-tog.on .sw::after { left: 18px; }
+.o-li { display: flex; flex-direction: column; padding: 8px 10px; border-radius: 8px; background: var(--panel); cursor: pointer; } .o-li span { color: var(--sub); font-size: 12px; }
+.o-ph { border: 1px dashed var(--line); border-radius: 10px; color: var(--sub); display: grid; place-items: center; font-size: 12px; }
+.o-err { color: var(--red); white-space: pre-wrap; font: 12px/1.5 Consolas, monospace; }
+.o-toast { position: fixed; right: 30px; bottom: 50px; background: rgba(30,30,32,.92); color: #fff; padding: 9px 16px; border-radius: 12px; font-weight: 600; box-shadow: var(--shadow); }
+/* icon editor */
+.pix { display: grid; grid-template-columns: repeat(16, 1fr); width: 100%; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: repeating-conic-gradient(#bbb 0 25%, #eee 0 50%) 0 0/16px 16px; box-shadow: var(--shadow); cursor: crosshair; }
+.pix div { border: .5px solid rgba(0,0,0,.05); }
+.swatches { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 10px; }
+.swatches button { aspect-ratio: 1; border-radius: 8px; border: 2px solid transparent; cursor: pointer; }
+.swatches button.on { border-color: var(--text); }
+.icon-prev { display: flex; gap: 14px; align-items: center; margin-top: 12px; }
+.icon-prev canvas { width: 64px; height: 64px; border-radius: 22%; box-shadow: var(--shadow); }
+/* rion */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.chip { border: none; background: var(--panel); box-shadow: 0 0 0 1px var(--line) inset; padding: 5px 10px; border-radius: 14px; cursor: pointer; font-size: 12px; }
+.chip:hover { background: var(--sel); }
+.rion-reply { background: var(--panel); border-radius: 10px; padding: 10px 12px; margin-top: 10px; white-space: pre-wrap; box-shadow: var(--shadow); min-height: 40px; }
+.rion-head { display: flex; align-items: center; gap: 8px; margin: 10px 2px; font-weight: 600; }
+.rion-head .r { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(135deg,#7c3aed,#ec4899); color: #fff; display: grid; place-items: center; font-size: 12px; }
+.rion-link { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 10px; background: var(--panel); border-radius: 10px; padding: 10px 12px; margin: 4px 0 10px; box-shadow: var(--shadow); }
+.rion-link .dot { width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: #a1a1a6; flex: none; }
+.rion-link .tb-btn { width: 100%; justify-content: center; }
+.rion-link.ok .dot { background: #34c759; } .rion-link.wait .dot { background: #ff9f0a; }
+.rion-link .lt { flex: 1; min-width: 0; font-size: 12px; color: var(--sub); line-height: 1.35; } .rion-link .lt b { color: var(--text); }
+.rion-link code { font: 600 13px Consolas, monospace; color: var(--text); letter-spacing: .5px; }
+.statusbar { display: flex; align-items: center; gap: 16px; padding: 0 14px; background: var(--panel); border-top: 1px solid var(--line); color: var(--sub); font-size: 12px; }
+/* modal */
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; place-items: center; backdrop-filter: blur(4px); }
+.modal-bg.on { display: grid; }
+.modal { width: 480px; background: var(--panel); border-radius: 14px; padding: 22px; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+.modal h3 { margin: 0 0 6px; font-size: 17px; } .modal p { color: var(--sub); margin: 6px 0; }
+.urlbox { display: flex; gap: 8px; margin: 12px 0; } .urlbox input { flex: 1; font-family: Consolas, monospace; }
+.steps { margin: 10px 0 0; padding-left: 18px; color: var(--sub); } .steps li { margin: 4px 0; }
+.row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+#render { container: orst / inline-size; }
+</style>
+<style id="orstCss"></style>
+</head>
+<body>
+<div class="app">
+  <div class="toolbar">
+    <div class="brand"><div class="logo">&lt;/&gt;</div>Craft</div>
+    <select id="proj" title="Proyecto"></select>
+    <button class="tb-btn" id="bNew" title="Nuevo proyecto"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Nuevo</button>
+    <button class="tb-btn" id="bSave" title="Guardar (Ctrl+S)"><svg viewBox="0 0 16 16"><path d="M3 2.5h8l2.5 2.5v8.5h-10.5z M5 2.5v4h5v-4 M5 13.5v-4h6v4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>Guardar</button>
+    <div class="spacer"></div>
+    <div class="run-pill"><span class="dot" id="runDot"></span><span id="runTxt">Vista previa en vivo</span></div>
+    <div class="spacer"></div>
+    <button class="tb-btn" id="bFolder" title="Abrir carpeta"><svg viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-6.5h-6.5l-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>Carpeta</button>
+    <button class="tb-btn" id="bBuild" title="Crear paquete .orp"><svg viewBox="0 0 16 16"><path d="M8 1.5l6 3v7l-6 3-6-3v-7z M2 4.5l6 3 6-3 M8 7.5v7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>Empaquetar .orp</button>
+    <button class="tb-btn primary" id="bInstall"><svg viewBox="0 0 16 16"><path d="M8 2v8M4.5 6.5L8 10l3.5-3.5M2.5 13.5h11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Instalar en OrbytOS</button>
+  </div>
+  <div class="main">
+    <aside class="side">
+      <div class="seg" id="seg">
+        <button data-p="files" class="on">Archivos</button><button data-p="meta">App</button><button data-p="icon">Icono</button><button data-p="rion">RionAI</button>
+      </div>
+      <div class="pane on" id="p-files">
+        <div class="sec">Proyecto<button class="act" id="bAddImg" title="Subir imagen (se guarda en assets/ a su resolución real)" style="font-size:14px">🖼</button><input type="file" id="fAddImg" accept="image/*" multiple hidden><button class="act" id="bAddFile" title="Nuevo archivo" style="margin-left:8px">+</button></div>
+        <div id="fileList"></div>
+      </div>
+      <div class="pane form" id="p-meta">
+        <div class="group">
+          <label>Nombre</label><input type="text" id="m-name">
+          <label>Identificador</label><input type="text" id="m-id">
+          <label>Versión</label><input type="text" id="m-version">
+          <label>Autor</label><input type="text" id="m-author">
+          <label>Categoría</label>
+          <select id="m-category"><option>Utilidades</option><option>Productividad</option><option>Juegos</option><option>Educación</option><option>Multimedia</option><option>Desarrollo</option><option>Redes</option></select>
+          <label>Descripción</label><textarea class="field" id="m-description" rows="3"></textarea>
+        </div>
+      </div>
+      <div class="pane" id="p-icon">
+        <div class="sec">Icono 16 × 16</div>
+        <div class="pix" id="pix"></div>
+        <div class="swatches" id="sw"></div>
+        <div class="icon-prev"><canvas id="iconPrev" width="128" height="128"></canvas>
+          <div><button class="tb-btn" id="bImport">Importar imagen…</button><input type="file" id="fImport" accept="image/*" hidden><br><span style="color:var(--sub);font-size:12px">Se guarda en alta resolución</span></div></div>
+      </div>
+      <div class="pane" id="p-rion">
+        <div class="rion-head"><span class="r">R</span>RionAI</div>
+        <div class="rion-link" id="rionLink"><span class="dot"></span><div class="lt" id="rionLinkTxt">Comprobando RionAI…</div><button class="tb-btn" id="bLink" hidden>Vincular RionAI</button></div>
+        <p style="color:var(--sub);margin:0 2px">Describe tu app y RionAI escribirá el código OrbytScript.</p>
+        <div class="chips" id="chips"></div>
+        <textarea class="field" id="rionIn" rows="5" style="width:100%" placeholder="Ej.: una app de lista de la compra con casillas y guardado"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <button class="tb-btn primary" id="bRion">Crear con RionAI</button>
+          <button class="tb-btn green" id="bApply" disabled>Aplicar código</button>
+        </div>
+        <div class="rion-reply" id="rionOut">RionAI está listo.</div>
+      </div>
+    </aside>
+    <section class="editor-wrap">
+      <div class="tabs" id="tabs"></div>
+      <div class="editor" id="editor">
+        <div class="gutter" id="gutter"></div>
+        <div class="code-area"><pre id="hl"></pre><textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea></div>
+      </div>
+      <div class="img-view" id="imgView" style="display:none"><img id="imgEl" alt=""></div>
+    </section>
+    <aside class="preview">
+      <div class="device">
+        <div class="win-bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span class="t" id="pvTitle">Mi App</span></div>
+        <div class="render" id="render"></div>
+      </div>
+      <div class="console" id="console"></div>
+    </aside>
+  </div>
+  <div class="statusbar"><span id="status">Listo</span><span class="spacer"></span><span id="pos">Ln 1, Col 1</span><span>OrbytScript</span></div>
+</div>
+
+<div class="modal-bg" id="modal"><div class="modal">
+  <h3 id="mTitle">Instalar en OrbytOS</h3>
+  <p id="mText"></p>
+  <div class="urlbox"><input type="text" id="mUrl" readonly><button class="tb-btn primary" id="mCopy">Copiar</button></div>
+  <ol class="steps"><li>Abre <b>Dolphin</b> en OrbytOS (con la máquina virtual en marcha).</li><li>Pega la dirección y pulsa <b>Descargar</b>: se instala sola.</li><li>O pídeselo a <b>RionAI</b>: “descarga …” con esa dirección.</li></ol>
+  <div class="row"><button class="tb-btn" id="mPkg">Ver paquetes</button><button class="tb-btn primary" id="mOk">Hecho</button></div>
+</div></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const enc = new TextEncoder(), dec = new TextDecoder();
+let P = null;          // { name, meta:{}, files: Map(path -> Uint8Array|string) }
+let active = "main.orb";
+let dirty = false;
+let rionCode = null, rionStyle = null;
+
+// ─────────────── package (ORBPKG1) ───────────────
+function parsePkg(buf) {
+  const b = new Uint8Array(buf); let pos = 8; const meta = {}; const files = new Map();
+  const line = () => { let e = b.indexOf(10, pos); if (e < 0) e = b.length; const l = dec.decode(b.subarray(pos, e)).replace(/\r$/, ""); pos = e + 1; return l; };
+  if (dec.decode(b.subarray(0, 8)) !== "ORBPKG1\n") throw new Error("Paquete inválido");
+  while (pos < b.length) {
+    const l = line();
+    if (l.startsWith("FILE ")) {
+      const sp = l.lastIndexOf(" "); const path = l.slice(5, sp); const len = +l.slice(sp + 1);
+      const data = b.slice(pos, pos + len); pos += len; if (b[pos] === 10) pos++;
+      files.set(path, isText(path) ? dec.decode(data) : data);
+    } else if (l.includes("=")) { const i = l.indexOf("="); const k = l.slice(0, i); if (k !== "FILES") meta[k] = l.slice(i + 1); }
+  }
+  return { meta, files };
+}
+function buildPkg() {
+  syncMeta();
+  const parts = []; const m = P.meta;
+  const head = ["ORBPKG1", "id=" + (m.id || "mi_app"), "name=" + (m.name || P.name), "version=" + (m.version || "1.0.0"), "author=" + (m.author || ""),
+    "category=" + (m.category || "Utilidades"), "description=" + (m.description || "").replace(/\n/g, " "), "entry=main.orb", "native=false", "icon=assets/icon.png", "FILES=" + P.files.size].join("\n") + "\n";
+  parts.push(enc.encode(head));
+  for (const [path, data] of P.files) { const bytes = typeof data === "string" ? enc.encode(data) : data; parts.push(enc.encode(`FILE ${path} ${bytes.length}\n`), bytes, enc.encode("\n")); }
+  const total = parts.reduce((a, p) => a + p.length, 0); const out = new Uint8Array(total); let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+const isText = p => /\.(orb|orst|js|txt|json|md|html|css)$/i.test(p);
+
+// ─────────────── projects ───────────────
+async function api(path, opts) { const r = await fetch(path, opts); const t = opts && opts.raw ? await r.arrayBuffer() : await r.text(); if (!r.ok) throw new Error(typeof t === "string" ? t : "Error " + r.status); return t; }
+async function refreshList(select) {
+  const names = (await api("/api/list")).split("\n").filter(Boolean);
+  $("#proj").innerHTML = names.map(n => `<option>${esc(n)}</option>`).join("");
+  if (select) $("#proj").value = select;
+}
+async function openProject(name) {
+  if (dirty) await save();
+  const buf = await api("/api/load?p=" + encodeURIComponent(name), { raw: true });
+  const { meta, files } = parsePkg(buf);
+  P = { name, meta, files }; active = files.has("main.orb") ? "main.orb" : [...files.keys()][0];
+  localStorage.setItem("craft.last", name);
+  fillMeta(); loadIcon(); renderFiles(); openFile(active); runPreview(); setStatus("Proyecto “" + name + "” abierto");
+}
+async function save(quiet) {
+  if (!P) return;
+  P.files.set(active, isText(active) ? $("#code").value : P.files.get(active));
+  await api("/api/save?p=" + encodeURIComponent(P.name), { method: "POST", body: buildPkg() });
+  dirty = false; if (!quiet) setStatus("Guardado ✓");
+}
+function setStatus(t) { $("#status").textContent = t; }
+
+// ─────────────── files / editor ───────────────
+function renderFiles() {
+  $("#fileList").innerHTML = [...P.files.keys()].sort((a, b) => (a === "main.orb" ? -1 : b === "main.orb" ? 1 : a.localeCompare(b))).map(f =>
+    `<div class="file ${f === active ? "on" : ""}" data-f="${esc(f)}"><span class="ic">${/\.png$/i.test(f) ? "▣" : /\.js$/i.test(f) ? "JS" : /\.orst$/i.test(f) ? "✦" : "◇"}</span>${esc(f)}${f !== "main.orb" ? `<button class="del" data-del="${esc(f)}" title="Eliminar">✕</button>` : ""}</div>`).join("");
+}
+$("#fileList").onclick = e => {
+  const d = e.target.closest("[data-del]");
+  if (d) { if (confirm("¿Eliminar " + d.dataset.del + "?")) { P.files.delete(d.dataset.del); if (active === d.dataset.del) active = "main.orb"; dirty = true; renderFiles(); openFile(active); runPreview(); } return; }
+  const f = e.target.closest("[data-f]"); if (f) { stash(); openFile(f.dataset.f); }
+};
+$("#bAddFile").onclick = () => {
+  const n = prompt("Nombre del archivo (helpers.orb, script.js o style.orst para el diseño):", P.files.has("style.orst") ? "helpers.orb" : "style.orst"); if (!n) return;
+  const clean = n.trim().replace(/\\/g, "/").replace(/^\/+/, ""); if (!clean || clean.includes("..")) return;
+  if (!P.files.has(clean)) P.files.set(clean, clean.endsWith(".js") ? "// JavaScript (JavaKit)\n" : /\.orst$/i.test(clean) ? STARTER_ORST : "// " + clean + "\n");
+  stash(); dirty = true; renderFiles(); openFile(clean); if (/\.orst$/i.test(clean)) runPreview();
+};
+const STARTER_ORST = `/* OrbytStyle (.orst) — el diseño de tu app. Sin este archivo se usa el aspecto de OrbytOS. */
+$accent: #8b5cf6;
+$fondo: linear-gradient(160, #1e1b4b, #4c1d95);
+
+app {
+    background: $fondo;
+    color: #f5f3ff;
+    padding: 18;
+    gap: 10;
+}
+title { font-size: 32; letter-spacing: 1; }
+muted { color: alpha(#ede9fe, 0.7); }
+card {
+    background: alpha(#ffffff, 0.08);
+    border: 1 alpha(#ffffff, 0.18);
+    radius: 18;
+    title-color: #c4b5fd;
+}
+button {
+    background: $accent;
+    color: white;
+    radius: 999;
+    padding: 6 18;
+    shadow: 0 4 14 alpha($accent, 0.5);
+}
+button:hover { background: lighten($accent, 12); }
+button.secundario { background: transparent; border: 1 $accent; }
+input { background: alpha(#000000, 0.25); border: 1 alpha(#ffffff, 0.2); radius: 10; }
+`;
+// Upload images into assets/ at their real resolution (PNG, the format OrbytOS reads).
+// Only very large photos are reduced (max 1024 px per side, high-quality smoothing) so apps stay light.
+const IMG_MAX = 1024;
+$("#bAddImg").onclick = () => $("#fAddImg").click();
+$("#fAddImg").onchange = async () => {
+  const list = [...$("#fAddImg").files]; $("#fAddImg").value = ""; if (!list.length) return;
+  stash(); let last = null;
+  for (const f of list) {
+    const img = await new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ko; i.src = URL.createObjectURL(f); }).catch(() => null);
+    if (!img) { setStatus("No se pudo leer " + f.name); continue; }
+    const k = Math.min(1, IMG_MAX / Math.max(img.naturalWidth, img.naturalHeight));
+    const cv = smoothScale(img, Math.max(1, Math.round(img.naturalWidth * k)), Math.max(1, Math.round(img.naturalHeight * k)));
+    const blob = await new Promise(r => cv.toBlob(r, "image/png"));
+    let base = f.name.replace(/\.[^.]+$/, "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\w-]+/g, "_").replace(/^_+|_+$/g, "") || "imagen";
+    let name = `assets/${base}.png`, n = 2; while (P.files.has(name)) name = `assets/${base}_${n++}.png`;
+    P.files.set(name, new Uint8Array(await blob.arrayBuffer())); last = name;
+    setStatus(`${name} añadida (${cv.width} × ${cv.height}) · úsala con image("${name}", 120)`);
+  }
+  if (last) { dirty = true; renderFiles(); openFile(last); runPreview(); }
+};
+function stash() { if (P && isText(active)) P.files.set(active, $("#code").value); }
+function openFile(f) {
+  active = f; renderFiles();
+  $("#tabs").innerHTML = `<div class="tab on">${esc(f)}</div>`;
+  const data = P.files.get(f);
+  if (isText(f)) {
+    $("#editor").style.display = ""; $("#imgView").style.display = "none";
+    $("#code").value = data || ""; highlight(); $("#code").scrollTop = 0;
+  } else {
+    $("#editor").style.display = "none"; $("#imgView").style.display = "";
+    const im = $("#imgEl"); im.className = ""; im.style.width = "";
+    im.onload = () => { if (im.naturalWidth <= 32 && im.naturalHeight <= 32) { im.className = "tiny"; im.style.width = "256px"; } };
+    im.src = URL.createObjectURL(new Blob([data], { type: "image/png" }));
+  }
+}
+const code = $("#code");
+code.addEventListener("input", () => { dirty = true; highlight(); schedulePreview(); });
+code.addEventListener("scroll", () => { $("#hl").scrollTop = code.scrollTop; $("#hl").scrollLeft = code.scrollLeft; $("#gutter").scrollTop = code.scrollTop; });
+code.addEventListener("keydown", e => {
+  if (e.key === "Tab") { e.preventDefault(); document.execCommand("insertText", false, "    "); }
+  if (e.key === "Enter") { // keep indentation
+    const s = code.selectionStart; const lineStart = code.value.lastIndexOf("\n", s - 1) + 1;
+    const indent = code.value.slice(lineStart).match(/^ */)[0]; const extra = code.value.slice(lineStart, s).trimEnd().endsWith("{") ? "    " : "";
+    e.preventDefault(); document.execCommand("insertText", false, "\n" + indent + extra);
+  }
+});
+["keyup", "click"].forEach(ev => code.addEventListener(ev, () => { const v = code.value.slice(0, code.selectionStart).split("\n"); $("#pos").textContent = `Ln ${v.length}, Col ${v[v.length - 1].length + 1}`; }));
+document.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); save(); } });
+
+const WIDGETS = "vstack|hstack|grid|card|scroll|title|text|muted|badge|stat|color_box|divider|spacer|progress|input|textarea|tabs|toggle|slider|button|list_item|camera_view|mic_meter|image";
+function highlight() {
+  const src = code.value; const lines = src.split("\n").length;
+  $("#gutter").textContent = Array.from({ length: lines }, (_, i) => i + 1).join("\n");
+  const re = new RegExp(String.raw`(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*"?)|\b(\d+(?:\.\d+)?)\b|\b(state|fn|ui|if|else|for|in|return|let|import|true|false|while|break)\b|\b(${WIDGETS})\b|\b([A-Z]\w*Kit|math)\b`, "g");
+  let out = "", last = 0, m;
+  while ((m = re.exec(src))) {
+    out += esc(src.slice(last, m.index));
+    const cls = m[1] ? "com" : m[2] ? "str" : m[3] ? "num" : m[4] ? "kw" : m[5] ? "wid" : "kit";
+    out += `<span class="${cls}">${esc(m[0])}</span>`; last = re.lastIndex;
+  }
+  $("#hl").innerHTML = out + esc(src.slice(last)) + "\n";
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+// ─────────────── meta ───────────────
+const MK = ["name", "id", "version", "author", "category", "description"];
+function fillMeta() { for (const k of MK) $("#m-" + k).value = P.meta[k] || ""; $("#pvTitle").textContent = P.meta.name || P.name; }
+function syncMeta() { if (!P) return; for (const k of MK) P.meta[k] = $("#m-" + k).value.trim(); }
+MK.forEach(k => $("#m-" + k).addEventListener("input", () => { dirty = true; if (k === "name") { $("#pvTitle").textContent = $("#m-name").value; if (!$("#m-id").dataset.touched) $("#m-id").value = $("#m-name").value.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""); } if (k === "id") $("#m-id").dataset.touched = 1; }));
+
+// ─────────────── icon ───────────────
+const SW = ["#2563eb", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#a855f7", "#ec4899", "#ffffff", "#111827", "#64748b", "#facc15", "transparent"];
+let pen = SW[7], px = new Array(256).fill("transparent");
+$("#sw").innerHTML = SW.map((c, i) => `<button data-c="${c}" title="${c}" style="background:${c === "transparent" ? "repeating-conic-gradient(#bbb 0 25%,#eee 0 50%) 0 0/8px 8px" : c}" class="${i === 7 ? "on" : ""}"></button>`).join("");
+$("#sw").onclick = e => { const b = e.target.closest("button"); if (!b) return; pen = b.dataset.c; [...$("#sw").children].forEach(x => x.classList.toggle("on", x === b)); };
+$("#pix").innerHTML = "<div></div>".repeat(256);
+let painting = false;
+$("#pix").addEventListener("mousedown", e => { painting = true; paint(e); });
+$("#pix").addEventListener("mouseover", e => painting && paint(e));
+window.addEventListener("mouseup", () => { if (painting) { painting = false; commitIcon(); } });
+function paint(e) { const i = [...$("#pix").children].indexOf(e.target); if (i < 0) return; iconHd = null; px[i] = pen; e.target.style.background = pen; drawIconPrev(); }
+function drawPix() { [...$("#pix").children].forEach((d, i) => d.style.background = px[i]); drawIconPrev(); }
+// Icon: an imported image is kept in high resolution (iconHd); painting on the grid turns it into 16×16 pixel art.
+let iconHd = null;
+const ICON_HD = 256;
+// High-quality downscale: halve step by step so big photos don't alias.
+function smoothScale(src, w, h) {
+  let cur = src, cw = src.naturalWidth || src.width, ch = src.naturalHeight || src.height;
+  while (cw / 2 >= w && ch / 2 >= h) {
+    const t = document.createElement("canvas"); t.width = Math.round(cw / 2); t.height = Math.round(ch / 2);
+    const x = t.getContext("2d"); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high"; x.drawImage(cur, 0, 0, t.width, t.height);
+    cur = t; cw = t.width; ch = t.height;
+  }
+  const o = document.createElement("canvas"); o.width = w; o.height = h;
+  const x = o.getContext("2d"); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high"; x.drawImage(cur, 0, 0, w, h);
+  return o;
+}
+function pxFromImage(img) {
+  const d = smoothScale(img, 16, 16).getContext("2d").getImageData(0, 0, 16, 16).data;
+  for (let i = 0; i < 256; i++) px[i] = d[i * 4 + 3] < 20 ? "transparent" : `rgb(${d[i * 4]},${d[i * 4 + 1]},${d[i * 4 + 2]})`;
+}
+function drawIconPrev() {
+  const cv = $("#iconPrev"), c = cv.getContext("2d"); c.clearRect(0, 0, 128, 128);
+  if (iconHd) { c.drawImage(smoothScale(iconHd, 128, 128), 0, 0); return; }
+  px.forEach((col, i) => { if (col !== "transparent") { c.fillStyle = col; c.fillRect((i % 16) * 8, (i / 16 | 0) * 8, 8, 8); } });
+}
+function loadIcon() {
+  const data = P.files.get("assets/icon.png"); px = new Array(256).fill("transparent"); iconHd = null;
+  if (!data) return drawPix();
+  const img = new Image(); img.onload = () => {
+    pxFromImage(img); iconHd = img.naturalWidth > 16 || img.naturalHeight > 16 ? img : null;
+    drawPix();
+  }; img.src = URL.createObjectURL(new Blob([data], { type: "image/png" }));
+}
+function commitIcon() {
+  drawIconPrev();
+  let out;
+  if (iconHd) out = smoothScale(iconHd, ICON_HD, ICON_HD);
+  else { out = document.createElement("canvas"); out.width = out.height = 16; const x = out.getContext("2d"); px.forEach((col, i) => { if (col !== "transparent") { x.fillStyle = col; x.fillRect(i % 16, i / 16 | 0, 1, 1); } }); }
+  out.toBlob(async b => { P.files.set("assets/icon.png", new Uint8Array(await b.arrayBuffer())); dirty = true; if (active === "assets/icon.png") openFile(active); }, "image/png"); }
+$("#bImport").onclick = () => $("#fImport").click();
+$("#fImport").onchange = () => { const f = $("#fImport").files[0]; if (!f) return; const img = new Image(); img.onload = () => {
+  const iw = img.naturalWidth, ih = img.naturalHeight;
+  if (iw <= 16 && ih <= 16) { iconHd = null; pxFromImage(img); drawPix(); commitIcon(); $("#fImport").value = ""; return; } // ya es pixel art
+  // Square, centred and NOT cropped (contain), at up to 256×256 with high-quality smoothing.
+  const side = Math.min(ICON_HD, Math.max(iw, ih)), k = side / Math.max(iw, ih);
+  const w = Math.max(1, Math.round(iw * k)), h = Math.max(1, Math.round(ih * k));
+  const sq = document.createElement("canvas"); sq.width = sq.height = side;
+  sq.getContext("2d").drawImage(smoothScale(img, w, h), Math.round((side - w) / 2), Math.round((side - h) / 2));
+  iconHd = sq; pxFromImage(sq); drawPix(); commitIcon(); $("#fImport").value = "";
+  setStatus(`Icono importado en alta resolución (${side} × ${side})`);
+}; img.src = URL.createObjectURL(f); };
+
+// ─────────────── side panes ───────────────
+$("#seg").onclick = e => { const b = e.target.closest("button"); if (!b) return; [...$("#seg").children].forEach(x => x.classList.toggle("on", x === b)); document.querySelectorAll(".pane").forEach(p => p.classList.toggle("on", p.id === "p-" + b.dataset.p)); };
+
+// ─────────────── RionAI ───────────────
+const CHIPS = ["Lista de la compra con SaveKit", "Temporizador Pomodoro", "Conversor de unidades", "Diario personal", "Calculadora de propinas", "Juego de adivinar el número"];
+$("#chips").innerHTML = CHIPS.map(c => `<button class="chip">${c}</button>`).join("");
+$("#chips").onclick = e => { const b = e.target.closest(".chip"); if (b) { $("#rionIn").value = "Crea una app: " + b.textContent; askRion(); } };
+$("#bRion").onclick = askRion;
+async function askRion() {
+  const q = $("#rionIn").value.trim(); if (!q) return;
+  stash(); $("#bRion").disabled = true; $("#rionOut").textContent = "RionAI está escribiendo el código…";
+  try {
+    const t = await api("/api/rion", { method: "POST", body: JSON.stringify({ sid: "craft-win-" + P.name, prompt: q, code: (P.files.get("main.orb") || "") + (typeof P.files.get("style.orst") === "string" ? "\n/*@orbytstyle (style.orst)\n" + P.files.get("style.orst") + "\n*/\n" : "") }) });
+    const blocks = [...t.matchAll(/```([\w-]*)[ \t]*\n([\s\S]*?)```/g)];
+    const isStyle = b => /^(orst|orbytstyle|css)$/i.test(b[1]);
+    const m = blocks.find(b => !isStyle(b)); const st = blocks.find(isStyle);
+    rionCode = m ? m[2].trim() + "\n" : null; rionStyle = st ? st[2].trim() + "\n" : null;
+    let rest = t; for (const b of blocks) rest = rest.replace(b[0], "");
+    $("#rionOut").textContent = rest.trim() || (rionStyle ? "Código y diseño (.orst) listos." : "Código listo.");
+    $("#bApply").disabled = !rionCode;
+    if (rionCode) setStatus("RionAI: código listo, pulsa Aplicar código");
+  } catch (err) { $("#rionOut").textContent = err.message.replace(/^NO_LINK:\s*/, ""); if (/NO_LINK|Vuelve a vincular/.test(err.message)) refreshLink(); }
+  $("#bRion").disabled = false;
+}
+// Vincular RionAI: abre rionai.xyz/craft?code=… en el navegador y espera a que pulses Aceptar.
+let linkTimer = null;
+function showLink(state, html) {
+  $("#rionLink").className = "rion-link" + (state === "linked" ? " ok" : state === "wait" ? " wait" : "");
+  $("#rionLinkTxt").innerHTML = html;
+  const b = $("#bLink"); b.hidden = false;
+  b.textContent = state === "linked" ? "Desvincular" : state === "wait" ? "Cancelar" : "Vincular RionAI";
+  b.dataset.state = state;
+}
+async function refreshLink() {
+  try {
+    const st = await api("/api/rion/status");
+    if (st === "linked") showLink("linked", "<b>RionAI vinculado</b> en este PC.");
+    else if (st === "host") showLink("host", "Usando la clave de OrbytOS. <b>Vincula tu cuenta</b> para usar RionAI sin el puente.");
+    else showLink("unlinked", "<b>RionAI no está vinculado.</b> Vincúlalo con tu cuenta de rionai.xyz.");
+  } catch (e) { showLink("unlinked", esc(e.message)); }
+}
+function stopPoll() { if (linkTimer) clearInterval(linkTimer); linkTimer = null; }
+$("#bLink").onclick = async () => {
+  const st = $("#bLink").dataset.state;
+  if (st === "wait") { stopPoll(); await api("/api/rion/unlink", { method: "POST" }).catch(() => {}); return refreshLink(); }
+  if (st === "linked") { if (!confirm("¿Desvincular RionAI de Craft en este PC? Puedes revocar la clave también en rionai.xyz.")) return; await api("/api/rion/unlink", { method: "POST" }); setStatus("RionAI desvinculado"); return refreshLink(); }
+  $("#bLink").disabled = true;
+  try {
+    const code = await api("/api/rion/link", { method: "POST" });
+    showLink("wait", `Se ha abierto <b>rionai.xyz/craft</b> en tu navegador. Comprueba el código <code>${esc(code)}</code> y pulsa <b>Aceptar</b>.`);
+    stopPoll();
+    const started = Date.now();
+    linkTimer = setInterval(async () => {
+      if (Date.now() - started > 10 * 60 * 1000) { stopPoll(); showLink("unlinked", "El código ha caducado. Vuelve a intentarlo."); return; }
+      try {
+        const r = await api("/api/rion/poll");
+        if (r === "aprobado") { stopPoll(); setStatus("RionAI vinculado ✓"); $("#rionOut").textContent = "RionAI está listo."; refreshLink(); }
+        else if (r === "rechazado") { stopPoll(); showLink("unlinked", "Has rechazado la vinculación en rionai.xyz."); }
+        else if (r === "caducado" || r === "none") { stopPoll(); showLink("unlinked", "El código ha caducado. Vuelve a intentarlo."); }
+      } catch (e) { /* red momentánea: sigue esperando */ }
+    }, 3000);
+  } catch (e) { showLink("unlinked", "No se pudo vincular: " + esc(e.message)); }
+  $("#bLink").disabled = false;
+};
+refreshLink();
+$("#bApply").onclick = () => {
+  if (!rionCode) return; P.files.set("main.orb", rionCode);
+  if (rionStyle) P.files.set("style.orst", rionStyle);
+  dirty = true; openFile("main.orb"); runPreview(); setStatus(rionStyle ? "Código y diseño (style.orst) de RionAI aplicados ✓" : "Código de RionAI aplicado ✓");
+};
+
+// ─────────────── toolbar ───────────────
+$("#proj").onchange = () => openProject($("#proj").value);
+$("#bNew").onclick = async () => { const n = prompt("Nombre del nuevo proyecto:", "MiApp"); if (!n) return; if (dirty) await save(true); const real = await api("/api/new?p=" + encodeURIComponent(n), { method: "POST" }); await refreshList(real); openProject(real); };
+$("#bSave").onclick = () => save();
+$("#bFolder").onclick = () => api("/api/reveal?p=" + encodeURIComponent(P.name), { method: "POST" });
+async function build() {
+  stash(); const r = (await api("/api/build?p=" + encodeURIComponent(P.name), { method: "POST", body: buildPkg() })).split("\n"); dirty = false;
+  return { id: r[0], size: +r[1], path: r[2] };
+}
+$("#bBuild").onclick = async () => { try { const b = await build(); setStatus(`Paquete creado: ${b.path} (${(b.size / 1024).toFixed(1)} KB)`); } catch (e) { setStatus("Error: " + e.message); } };
+$("#bInstall").onclick = async () => {
+  try { const b = await build(); const url = `http://10.0.2.2:8089/orp/${b.id}.orp`;
+    $("#mText").innerHTML = `Paquete <b>${esc(b.id)}.orp</b> listo (${(b.size / 1024).toFixed(1)} KB). Mientras Craft esté abierto, OrbytOS puede descargarlo en:`;
+    $("#mUrl").value = url; $("#modal").classList.add("on"); } catch (e) { setStatus("Error: " + e.message); }
+};
+$("#mCopy").onclick = () => { navigator.clipboard.writeText($("#mUrl").value); $("#mCopy").textContent = "Copiado ✓"; setTimeout(() => $("#mCopy").textContent = "Copiar", 1500); };
+$("#mOk").onclick = () => $("#modal").classList.remove("on");
+$("#mPkg").onclick = () => api("/api/reveal?what=pkg", { method: "POST" });
+setInterval(() => { if (dirty && P) save(true); }, 15000);
+window.addEventListener("beforeunload", () => { if (dirty && P) { stash(); navigator.sendBeacon("/api/save?p=" + encodeURIComponent(P.name), buildPkg()); } });
+
+// ═════════════════ OrbytScript preview interpreter ═════════════════
+function lex(src) {
+  const t = []; let i = 0, line = 1;
+  const two = ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/="];
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "\n") { line++; i++; continue; }
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === "/" && src[i + 1] === "/") { while (i < src.length && src[i] !== "\n") i++; continue; }
+    if (c === '"') { let j = i + 1, s = ""; while (j < src.length && src[j] !== '"') { if (src[j] === "\\") { const n = src[j + 1]; s += n === "n" ? "\n" : n === "t" ? "\t" : n; j += 2; } else { if (src[j] === "\n") line++; s += src[j++]; } } t.push({ k: "str", v: s, line }); i = j + 1; continue; }
+    if (/[0-9]/.test(c)) { let j = i; while (/[0-9.]/.test(src[j])) j++; t.push({ k: "num", v: parseFloat(src.slice(i, j)), line }); i = j; continue; }
+    if (/[A-Za-z_À-ɏ]/.test(c)) { let j = i; while (j < src.length && /[\wÀ-ɏ]/.test(src[j])) j++; t.push({ k: "id", v: src.slice(i, j), line }); i = j; continue; }
+    const tw = src.substr(i, 2); if (two.includes(tw)) { t.push({ k: "op", v: tw, line }); i += 2; continue; }
+    t.push({ k: "op", v: c, line }); i++;
+  }
+  t.push({ k: "eof", v: "", line }); return t;
+}
+class Parser {
+  constructor(src) { this.t = lex(src); this.p = 0; }
+  get cur() { return this.t[this.p]; }
+  is(v) { return this.cur.v === v && this.cur.k !== "str"; }
+  eat(v) { if (!this.is(v)) this.fail(`se esperaba “${v}”`); return this.t[this.p++]; }
+  fail(m) { throw new Error(`Línea ${this.cur.line}: ${m} (encontrado “${this.cur.v || "fin"}”)`); }
+  program() {
+    const prog = { states: [], fns: {}, ui: null, imports: [] };
+    while (this.cur.k !== "eof") {
+      if (this.is("import")) { this.p++; prog.imports.push(this.t[this.p++].v); }
+      else if (this.is("state")) { this.p++; const n = this.t[this.p++].v; this.eat("="); prog.states.push([n, this.expr()]); }
+      else if (this.is("fn")) { this.p++; const n = this.t[this.p++].v; this.eat("("); const ps = []; while (!this.is(")")) { ps.push(this.t[this.p++].v); if (this.is(",")) this.p++; } this.eat(")"); prog.fns[n] = { ps, body: this.block() }; }
+      else if (this.is("ui")) { this.p++; prog.ui = this.uiBlock(); }
+      else if (this.is("let")) { this.p++; const n = this.t[this.p++].v; this.eat("="); prog.states.push([n, this.expr()]); }
+      else this.fail("instrucción no válida a nivel superior");
+    }
+    return prog;
+  }
+  uiBlock() { this.eat("{"); const out = []; while (!this.is("}")) out.push(this.uiNode()); this.eat("}"); return out; }
+  uiNode() {
+    const line = this.cur.line;
+    if (this.is("if")) { this.p++; const c = this.expr(); const a = this.uiBlock(); let b = null; if (this.is("else")) { this.p++; b = this.is("if") ? [this.uiNode()] : this.uiBlock(); } return { t: "if", c, a, b }; }
+    if (this.is("for")) { this.p++; const v = this.t[this.p++].v; this.eat("in"); const e = this.expr(); return { t: "for", v, e, body: this.uiBlock() }; }
+    if (this.cur.k !== "id") this.fail("se esperaba un componente de interfaz");
+    const name = this.t[this.p++].v; let args = []; const mods = [];
+    if (this.is("(")) { this.p++; while (!this.is(")")) { args.push(this.expr()); if (this.is(",")) this.p++; } this.eat(")"); }
+    this.mods(mods);
+    let kids = null, act = null;
+    if (this.is("{")) { if (name === "button" || name === "list_item") act = this.block(); else kids = this.uiBlock(); }
+    this.mods(mods);
+    return { t: "w", name, args, kids, act, line, mods };
+  }
+  mods(out) { // .clase  .class(expr)  .style("prop: valor; …")
+    while (this.is(".") && this.t[this.p + 1] && this.t[this.p + 1].k === "id") {
+      const n = this.t[this.p + 1].v; this.p += 2;
+      if ((n === "class" || n === "style") && this.is("(")) { this.p++; const e = this.expr(); this.eat(")"); out.push({ k: n, e }); }
+      else { let c = n; while (this.is("-") && this.t[this.p + 1] && this.t[this.p + 1].k === "id") { c += "-" + this.t[this.p + 1].v; this.p += 2; } out.push({ k: "cls", v: c }); }
+    }
+  }
+  block() { this.eat("{"); const out = []; while (!this.is("}")) out.push(this.stmt()); this.eat("}"); return out; }
+  stmt() {
+    if (this.is("let")) { this.p++; const n = this.t[this.p++].v; this.eat("="); return { t: "let", n, e: this.expr() }; }
+    if (this.is("if")) { this.p++; const c = this.expr(); const a = this.block(); let b = null; if (this.is("else")) { this.p++; b = this.is("if") ? [this.stmt()] : this.block(); } return { t: "if", c, a, b }; }
+    if (this.is("for")) { this.p++; const v = this.t[this.p++].v; this.eat("in"); const e = this.expr(); return { t: "for", v, e, body: this.block() }; }
+    if (this.is("while")) { this.p++; const c = this.expr(); return { t: "while", c, body: this.block() }; }
+    if (this.is("return")) { this.p++; return { t: "ret", e: this.is("}") ? null : this.expr() }; }
+    if (this.is("break")) { this.p++; return { t: "break" }; }
+    const e = this.expr();
+    if (["=", "+=", "-=", "*=", "/="].includes(this.cur.v) && this.cur.k === "op") { const op = this.t[this.p++].v; return { t: "set", target: e, op, e: this.expr() }; }
+    return { t: "expr", e };
+  }
+  expr(min = 0) {
+    const PREC = { "||": 1, "&&": 2, "==": 3, "!=": 3, "<": 4, ">": 4, "<=": 4, ">=": 4, "+": 5, "-": 5, "*": 6, "/": 6, "%": 6 };
+    let l = this.unary();
+    while (this.cur.k === "op" && PREC[this.cur.v] > min) { const op = this.t[this.p++].v; l = { t: "bin", op, l, r: this.expr(PREC[op]) }; }
+    return l;
+  }
+  unary() { if (this.is("!") || this.is("-")) { const op = this.t[this.p++].v; return { t: "un", op, e: this.unary() }; } return this.postfix(this.primary()); }
+  postfix(e) {
+    for (;;) {
+      if (this.is("(")) { this.p++; const a = []; while (!this.is(")")) { a.push(this.expr()); if (this.is(",")) this.p++; } this.eat(")"); e = { t: "call", f: e, a }; }
+      else if (this.is(".")) { this.p++; e = { t: "mem", o: e, n: this.t[this.p++].v }; }
+      else if (this.is("[")) { this.p++; const i = this.expr(); this.eat("]"); e = { t: "idx", o: e, i }; }
+      else return e;
+    }
+  }
+  primary() {
+    const c = this.cur;
+    if (c.k === "num") { this.p++; return { t: "lit", v: c.v }; }
+    if (c.k === "str") { this.p++; return { t: "tpl", v: c.v }; }
+    if (this.is("true") || this.is("false")) { this.p++; return { t: "lit", v: c.v === "true" }; }
+    if (this.is("null")) { this.p++; return { t: "lit", v: null }; }
+    if (this.is("(")) { this.p++; const e = this.expr(); this.eat(")"); return e; }
+    if (this.is("[")) { this.p++; const items = []; while (!this.is("]")) { items.push(this.expr()); if (this.is(",")) this.p++; } this.eat("]"); return { t: "list", items }; }
+    if (c.k === "id") { this.p++; return { t: "id", n: c.v }; }
+    this.fail("expresión no válida");
+  }
+}
+
+const RT = { states: {}, fns: {}, prog: null, logs: [], store: null };
+const BRK = { brk: 1 };
+class Ret { constructor(v) { this.v = v; } }
+function log(msg, err) { RT.logs.push({ msg: String(msg), err }); if (RT.logs.length > 200) RT.logs.shift(); renderConsole(); }
+function renderConsole() { $("#console").innerHTML = RT.logs.map(l => `<div class="${l.err ? "err" : ""}">${esc(l.msg)}</div>`).join(""); $("#console").scrollTop = 1e9; }
+function toast(m) { const d = document.createElement("div"); d.className = "o-toast"; d.textContent = m; document.body.appendChild(d); setTimeout(() => d.remove(), 1800); }
+function str(v) { if (v === null || v === undefined) return ""; if (Array.isArray(v)) return "[" + v.map(str).join(", ") + "]"; if (typeof v === "number") return Number.isInteger(v) ? String(v) : String(+v.toFixed(4)); return String(v); }
+const tplCache = new Map();
+function interp(s, env) {
+  if (!s.includes("{")) return s;
+  return s.replace(/\{([^{}]+)\}/g, (m, src) => { try { let ast = tplCache.get(src); if (!ast) { ast = new Parser(src).expr(); tplCache.set(src, ast); } return str(ev(ast, env)); } catch { return m; } });
+}
+function lookup(n, env) { for (let e = env; e; e = e.up) if (Object.prototype.hasOwnProperty.call(e.vars, n)) return e; return null; }
+function kitCall(kit, m, a) {
+  const key = "craft.kit." + (P ? P.meta.id || P.name : "x") + ".";
+  const S = RT.store;
+  switch (kit) {
+    case "SaveKit":
+      if (m === "get") { const v = S.getItem(key + "kv." + a[0]); return v === null ? (a[1] ?? "") : JSON.parse(v); }
+      if (m === "set") { S.setItem(key + "kv." + a[0], JSON.stringify(a[1])); return true; }
+      if (m === "save") { S.setItem(key + "f." + a[0], str(a[1])); return true; }
+      if (m === "append") { S.setItem(key + "f." + a[0], (S.getItem(key + "f." + a[0]) || "") + str(a[1])); return true; }
+      if (m === "load") return S.getItem(key + "f." + a[0]) || "";
+      if (m === "exists") return S.getItem(key + "f." + a[0]) !== null;
+      if (m === "delete") { S.removeItem(key + "f." + a[0]); return true; }
+      if (m === "list") return Object.keys(S).filter(k => k.startsWith(key + "f.")).map(k => k.slice(key.length + 2));
+      if (m === "dir") return "/Users/orbyt/.appdata/" + (P.meta.id || "app");
+      break;
+    case "SystemKit": return ({ cores: 4, heap_used: 42, ram_total: 1024, volume: 70, brightness: 85, uptime: Math.floor(performance.now() / 1000) })[m] ?? "";
+    case "ClipboardKit": if (m === "copy") { navigator.clipboard.writeText(str(a[0])); return true; } return "";
+    case "FileKit": if (m === "name") return str(a[0]).split("/").pop(); break;
+    case "StyleKit": {
+      const r = $("#render");
+      if (m === "set" || m === "var") { r.style.setProperty("--" + str(a[0]).replace(/^(\$|--)/, ""), orstValue(str(a[1]))); draw(); return true; }
+      if (m === "get") return r.style.getPropertyValue("--" + str(a[0]).replace(/^(\$|--)/, "")).trim();
+      if (m === "reset") { r.removeAttribute("style"); draw(); return true; }
+      if (m === "none" || m === "default") { $("#orstCss").textContent = ""; draw(); return true; }
+      if (m === "use" || m === "load") { const f = P.files.get(str(a[0])); if (typeof f === "string") { $("#orstCss").textContent = orstToCss(f, P.files); draw(); return true; } return false; }
+      if (m === "add" || m === "css") { $("#orstCss").textContent += orstToCss(str(a[0]), P.files); draw(); return true; }
+      if (m === "active") return orstFiles(RT.prog || { imports: [] })[0] || "";
+      if (m === "list") return [...P.files.keys()].filter(f => /\.orst$/i.test(f));
+      return false;
+    }
+    case "AppInfoKit": return m === "state" ? "focused" : true;
+  }
+  log(`(${kit}.${m}: solo funciona dentro de OrbytOS)`);
+  return kit === "SaveKit" ? "" : false;
+}
+const BUILTINS = {
+  len: a => (a[0] == null ? 0 : a[0].length ?? 0), str: a => str(a[0]), int: a => parseInt(a[0]) || 0, float: a => parseFloat(a[0]) || 0,
+  contains: a => (Array.isArray(a[0]) ? a[0].includes(a[1]) : str(a[0]).includes(str(a[1]))), upper: a => str(a[0]).toUpperCase(), lower: a => str(a[0]).toLowerCase(), trim: a => str(a[0]).trim(),
+  log: a => { log(a.map(str).join(" ")); return 0; }, toast: a => { toast(a.map(str).join(" ")); log(a.map(str).join(" ")); return 0; },
+  push: a => { a[0].push(a[1]); return a[0]; }, remove: a => { a[0].splice(a[1], 1); return a[0]; }, split: a => str(a[0]).split(str(a[1])), join: a => a[0].join(str(a[1] ?? "")),
+  rand: a => Math.floor(Math.random() * ((a[1] ?? a[0]) - (a[1] != null ? a[0] : 0) + 1)) + (a[1] != null ? a[0] : 0), now: () => Date.now(),
+};
+const MATH = { clamp: a => Math.min(Math.max(a[0], a[1]), a[2]), min: a => Math.min(...a), max: a => Math.max(...a), abs: a => Math.abs(a[0]), round: a => Math.round(a[0]), floor: a => Math.floor(a[0]), ceil: a => Math.ceil(a[0]), sqrt: a => Math.sqrt(a[0]), pow: a => Math.pow(a[0], a[1]), rand: a => Math.floor(Math.random() * (a[1] - a[0] + 1)) + a[0] };
+let steps = 0;
+function ev(e, env) {
+  if (++steps > 200000) throw new Error("Demasiados pasos (¿bucle infinito?)");
+  switch (e.t) {
+    case "lit": return e.v;
+    case "tpl": return interp(e.v, env);
+    case "list": return e.items.map(x => ev(x, env));
+    case "id": { const s = lookup(e.n, env); if (s) return s.vars[e.n]; if (e.n in RT.states) return RT.states[e.n]; return e.n; }
+    case "un": { const v = ev(e.e, env); return e.op === "!" ? !v : -v; }
+    case "bin": {
+      if (e.op === "&&") return ev(e.l, env) && ev(e.r, env);
+      if (e.op === "||") return ev(e.l, env) || ev(e.r, env);
+      const l = ev(e.l, env), r = ev(e.r, env);
+      switch (e.op) { case "+": return (typeof l === "string" || typeof r === "string") ? str(l) + str(r) : l + r; case "-": return l - r; case "*": return l * r; case "/": return r === 0 ? 0 : l / r; case "%": return l % r; case "==": return l == r; case "!=": return l != r; case "<": return l < r; case ">": return l > r; case "<=": return l <= r; case ">=": return l >= r; }
+      break;
+    }
+    case "idx": { const o = ev(e.o, env); return o == null ? null : o[ev(e.i, env)]; }
+    case "mem": return null;
+    case "call": {
+      const a = e.a.map(x => ev(x, env));
+      if (e.f.t === "mem" && e.f.o.t === "id") {
+        const obj = e.f.o.n;
+        if (obj === "math") return (MATH[e.f.n] || (() => 0))(a);
+        if (/Kit$/.test(obj)) return kitCall(obj, e.f.n, a);
+      }
+      if (e.f.t === "id") {
+        const fn = RT.fns[e.f.n];
+        if (fn) return callFn(fn, a);
+        if (BUILTINS[e.f.n]) return BUILTINS[e.f.n](a);
+        log(`Función desconocida: ${e.f.n}()`, true); return null;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+function callFn(fn, a) { const env = { vars: {}, up: null }; fn.ps.forEach((p, i) => env.vars[p] = a[i] ?? null); try { exec(fn.body, env); } catch (x) { if (x instanceof Ret) return x.v; throw x; } return null; }
+function assign(target, val, env) {
+  if (target.t === "id") { const s = lookup(target.n, env); if (s) s.vars[target.n] = val; else RT.states[target.n] = val; }
+  else if (target.t === "idx") { const o = ev(target.o, env); if (o) o[ev(target.i, env)] = val; }
+}
+function exec(stmts, env) {
+  for (const s of stmts) {
+    switch (s.t) {
+      case "let": env.vars[s.n] = ev(s.e, env); break;
+      case "set": { let v = ev(s.e, env); if (s.op !== "=") { const cur = ev(s.target, env); v = s.op === "+=" ? ((typeof cur === "string" || typeof v === "string") ? str(cur) + str(v) : cur + v) : s.op === "-=" ? cur - v : s.op === "*=" ? cur * v : cur / v; } assign(s.target, v, env); break; }
+      case "if": if (ev(s.c, env)) exec(s.a, { vars: {}, up: env }); else if (s.b) exec(s.b, { vars: {}, up: env }); break;
+      case "for": { const list = ev(s.e, env) || []; for (const it of (typeof list === "number" ? [...Array(list).keys()] : list)) { const inner = { vars: { [s.v]: it }, up: env }; try { exec(s.body, inner); } catch (x) { if (x === BRK) break; throw x; } } break; }
+      case "while": { let n = 0; while (ev(s.c, env) && n++ < 10000) { try { exec(s.body, { vars: {}, up: env }); } catch (x) { if (x === BRK) break; throw x; } } break; }
+      case "ret": throw new Ret(s.e ? ev(s.e, env) : null);
+      case "break": throw BRK;
+      case "expr": ev(s.e, env); break;
+    }
+  }
+}
+function act(block, env) { steps = 0; try { exec(block, env); } catch (x) { if (!(x instanceof Ret)) log(x.message, true); } draw(); }
+
+let focusKey = null, focusSel = 0;
+function widget(n, env, path) {
+  const A = n.args.map(a => ev(a, env)); const el = document.createElement("div"); const key = path;
+  const bindName = n.args[0] && n.args[0].t === "id" ? n.args[0].n : null;
+  const kids = (cls) => { el.className = cls; (n.kids || []).forEach((k, i) => render(k, env, el, path + "." + i)); return el; };
+  switch (n.name) {
+    case "vstack": el.style.gap = (A[0] ?? 8) + "px"; return kids("o-v");
+    case "hstack": el.style.gap = (A[0] ?? 8) + "px"; return kids("o-h");
+    case "grid": el.style.gridTemplateColumns = `repeat(${A[0] || 2},1fr)`; el.style.gap = (A[1] ?? 8) + "px"; return kids("o-grid");
+    case "scroll": el.style.overflow = "auto"; el.style.maxHeight = "260px"; return kids("o-v");
+    case "card": { el.className = "o-card"; if (A[0] != null) { const t = document.createElement("div"); t.className = "o-card-t"; t.textContent = str(A[0]); el.appendChild(t); } (n.kids || []).forEach((k, i) => render(k, env, el, path + "." + i)); return el; }
+    case "title": { const h = document.createElement("div"); h.className = "o-title"; h.textContent = str(A[0]); return h; }
+    case "text": { const p = document.createElement("p"); p.className = "o-text"; p.textContent = str(A[0]); return p; }
+    case "muted": { const p = document.createElement("p"); p.className = "o-muted"; p.textContent = str(A[0]); return p; }
+    case "badge": { const s = document.createElement("span"); s.className = "o-badge " + str(A[1] || ""); s.textContent = str(A[0]); return s; }
+    case "stat": { el.className = "o-stat"; el.innerHTML = `<b>${esc(str(A[1]))}</b><span>${esc(str(A[0]))}</span>`; return el; }
+    case "color_box": el.style.cssText = `background:${str(A[0])};height:${A[1] || 40}px;border-radius:10px`; return el;
+    case "divider": return document.createElement("hr");
+    case "spacer": el.style.height = (A[0] ?? 8) + "px"; return el;
+    case "progress": el.className = "o-prog"; el.innerHTML = `<div style="width:${Math.max(0, Math.min(100, +A[0] || 0))}%"></div>`; return el;
+    case "input": case "textarea": {
+      const i = document.createElement(n.name === "input" ? "input" : "textarea"); i.className = n.name === "input" ? "o-in" : "o-ta";
+      i.value = str(A[0]); i.placeholder = str(A[1] ?? ""); if (n.name === "textarea") i.style.height = (A[2] || 80) + "px"; i.dataset.key = key;
+      i.oninput = () => { if (bindName) assign({ t: "id", n: bindName }, i.value, env); focusKey = key; focusSel = i.selectionStart; draw(); };
+      return i;
+    }
+    case "tabs": { el.className = "o-seg"; A.slice(1).forEach(lbl => { const b = document.createElement("button"); b.textContent = str(lbl); if (A[0] == lbl) b.className = "on"; b.onclick = () => { if (bindName) assign({ t: "id", n: bindName }, lbl, env); draw(); }; el.appendChild(b); }); return el; }
+    case "toggle": { el.className = "o-tog" + (A[0] ? " on" : ""); el.innerHTML = `<span class="sw"></span><span>${esc(str(A[1] ?? ""))}</span>`; el.onclick = () => { if (bindName) assign({ t: "id", n: bindName }, !A[0], env); draw(); }; return el; }
+    case "slider": { const r = document.createElement("input"); r.type = "range"; r.min = A[1] ?? 0; r.max = A[2] ?? 100; r.value = A[0]; r.style.width = "100%"; r.oninput = () => { if (bindName) assign({ t: "id", n: bindName }, +r.value, env); draw(); }; return r; }
+    case "button": { const b = document.createElement("button"); b.className = "o-btn " + str(A[1] || ""); b.textContent = str(A[0]); b.onclick = () => n.act && act(n.act, { vars: {}, up: env }); return b; }
+    case "list_item": { el.className = "o-li"; el.innerHTML = `<b>${esc(str(A[0]))}</b>${A[1] != null ? `<span>${esc(str(A[1]))}</span>` : ""}`; el.onclick = () => n.act && act(n.act, { vars: {}, up: env }); return el; }
+    case "image": { const f = P.files.get(str(A[0])); if (f && typeof f !== "string") { const im = document.createElement("img"); im.src = URL.createObjectURL(new Blob([f])); im.style.cssText = `height:${A[1] || 48}px;width:auto;max-width:100%;object-fit:contain;align-self:flex-start;border-radius:8px`; im.onload = () => { if (im.naturalWidth <= 32 && im.naturalHeight <= 32) im.style.imageRendering = "pixelated"; }; return im; } el.className = "o-ph"; el.style.height = (A[1] || 48) + "px"; el.textContent = "Imagen: " + str(A[0]); return el; }
+    case "camera_view": el.className = "o-ph"; el.style.height = (A[0] || 90) + "px"; el.textContent = "📷 Cámara (solo en OrbytOS)"; return el;
+    case "mic_meter": el.className = "o-ph"; el.style.height = "26px"; el.textContent = "🎙 Medidor de micrófono"; return el;
+  }
+  el.className = "o-ph"; el.style.padding = "6px"; el.textContent = `${n.name}(): componente no disponible en la vista previa`; return el;
+}
+function render(n, env, parent, path) {
+  if (n.t === "if") { const b = ev(n.c, env) ? n.a : n.b; (b || []).forEach((k, i) => render(k, env, parent, path + (b === n.a ? ".a" : ".b") + i)); return; }
+  if (n.t === "for") { const list = ev(n.e, env) || []; (typeof list === "number" ? [...Array(list).keys()] : list).forEach((it, j) => n.body.forEach((k, i) => render(k, { vars: { [n.v]: it }, up: env }, parent, path + ".f" + j + "." + i))); return; }
+  const el = widget(n, env, path);
+  if (el.dataset) { el.dataset.w = n.name; if ((n.name === "input" || n.name === "textarea") && !el.value) el.dataset.empty = "1"; }
+  applyMods(el, n, env);
+  parent.appendChild(el);
+}
+function draw() {
+  const root = $("#render"); const keep = root.scrollTop;
+  root.innerHTML = "";
+  if (!RT.prog || !RT.prog.ui) { root.innerHTML = `<p class="o-muted">Añade un bloque <b>ui { … }</b> para ver la app.</p>`; return; }
+  steps = 0;
+  try { const wrap = document.createElement("div"); wrap.className = "o-v o-app"; wrap.dataset.w = "app"; wrap.style.gap = "8px"; RT.prog.ui.forEach((n, i) => render(n, { vars: {}, up: null }, wrap, "r" + i)); root.appendChild(wrap); }
+  catch (x) { root.innerHTML = `<div class="o-err">${esc(x.message)}</div>`; }
+  root.scrollTop = keep;
+  if (focusKey) { const f = root.querySelector(`[data-key="${focusKey}"]`); if (f) { f.focus(); try { f.setSelectionRange(focusSel, focusSel); } catch {} } focusKey = null; }
+}
+// ═════════════════ OrbytStyle (.orst) → CSS (vista previa aproximada) ═════════════════
+const ORST_ELEM = { body: "app", root: "app", window: "app", html: "app", listitem: "list_item", item: "list_item", li: "list_item", colorbox: "color_box", h1: "title", heading: "title", p: "text", label: "text", small: "muted", hr: "divider", img: "image", switch: "toggle", range: "slider", camera: "camera_view", mic: "mic_meter", column: "vstack", col: "vstack", stack: "vstack", row: "hstack" };
+const ORST_GROUPS = { container: ["vstack", "hstack", "grid", "card", "scroll"], control: ["button", "input", "textarea", "toggle", "slider", "tabs"] };
+const ORST_THEME = { accent: "var(--accent)", primary: "var(--accent)", surface: "var(--panel)", line: "var(--line)", muted: "var(--sub)", secondary: "var(--sub)", text: "var(--text)", danger: "var(--red)", success: "var(--green)", warning: "#ff9f0a", field: "var(--field)", window: "var(--bg)" };
+const ORST_VAR = { "accent-color": "--accent", "surface-color": "--panel", "line-color": "--line", "muted-color": "--sub", "secondary-color": "--sub", "danger-color": "--red", "success-color": "--green" };
+const ORST_FONT = { small: 12, xs: 12, sm: 12, medium: 14, md: 14, normal: 14, large: 32, lg: 32, big: 32, xlarge: 32, xl: 32, huge: 56, hero: 56, xxl: 56 };
+const ORST_SHADOW = { sm: "0 2px 6px rgba(0,0,0,.24)", small: "0 2px 6px rgba(0,0,0,.24)", md: "0 6px 16px rgba(0,0,0,.31)", medium: "0 6px 16px rgba(0,0,0,.31)", true: "0 6px 16px rgba(0,0,0,.31)", lg: "0 12px 30px rgba(0,0,0,.39)", large: "0 12px 30px rgba(0,0,0,.39)", none: "none" };
+const ORST_LEN = /^(width|height|min-width|max-width|min-height|gap|row-gap|letter-spacing|font-size|line-height|border-radius|padding(-\w+)?|margin(-\w+)?|border(-\w+)?-width|outline-width|outline-offset)$/;
+function orstSplitTop(s, sep) { const out = []; let d = 0, cur = "", q = false; for (const c of s) { if (c === '"') q = !q; if (!q && c === "(") d++; if (!q && c === ")") d--; if (!q && d === 0 && sep.test(c)) { if (cur.trim()) out.push(cur.trim()); cur = ""; } else cur += c; } if (cur.trim()) out.push(cur.trim()); return out; }
+function orstAlpha(a) { a = String(a).trim(); if (a.endsWith("%")) return parseFloat(a); const n = parseFloat(a); return isNaN(n) ? 100 : n <= 1 ? n * 100 : n / 2.55; }
+function orstValue(v) {
+  v = v.replace(/\$([\w-]+)/g, "var(--$1)").replace(/\bvar\(\s*(--[\w-]+)\s*\)/g, "var($1)");
+  // colour helpers → color-mix (innermost first)
+  for (let guard = 0; guard < 12; guard++) {
+    const m = /(?<![\w-])(lighten|darken|alpha|fade|opacity|with-alpha|mix)\(([^()]*(?:\([^()]*\)[^()]*)*)\)/.exec(v); if (!m) break;
+    const a = orstSplitTop(m[2], /,/).map(x => orstValue(x)); let r;
+    if (m[1] === "lighten") r = `color-mix(in srgb, ${a[0]}, white ${parseFloat(a[1] ?? 10)}%)`;
+    else if (m[1] === "darken") r = `color-mix(in srgb, ${a[0]}, black ${parseFloat(a[1] ?? 10)}%)`;
+    else if (m[1] === "mix") r = `color-mix(in srgb, ${a[0]}, ${a[1]} ${parseFloat(a[2] ?? 50)}%)`;
+    else r = `color-mix(in srgb, ${a[0]} ${orstAlpha(a[1] ?? 1).toFixed(0)}%, transparent)`;
+    v = v.slice(0, m.index) + r + v.slice(m.index + m[0].length);
+  }
+  v = v.replace(/(?<![\w-])(linear-gradient|lineal|gradient)\(\s*(-?\d+)(\s*,)/g, (m, f, n, c) => `linear-gradient(${n}deg${c}`).replace(/(?<![\w-])(lineal|gradient)\(/g, "linear-gradient(")
+    .replace(/(?<![\w-])radial\(/g, "radial-gradient(");
+  return orstSplitTop(v, /\s/).map(t => ORST_THEME[t.toLowerCase()] || t).join(" ");
+}
+function orstPx(v) { return v.split(/\s+/).map(t => /^-?\d+(\.\d+)?$/.test(t) && t !== "0" ? t + "px" : t === "full" ? "100%" : t).join(" "); }
+function orstShadow(v) { const k = v.trim().toLowerCase(); if (ORST_SHADOW[k]) return ORST_SHADOW[k]; return orstSplitTop(v, /,/).map(p => orstPx(orstValue(p))).join(", "); }
+// Translate one declaration → { decls: [css...], extra: [[suffix, css]] }
+function orstDecl(k, v, w) {
+  k = k.trim().toLowerCase(); v = v.trim().replace(/\s*!important$/, ""); const o = [], x = [];
+  const put = (p, val) => o.push(`${p}:${val}`);
+  const four = (p) => { const t = v.split(/\s+/).map(orstPx); const [a, b = a, c = a, d = b] = t; put(p + "-top", a); put(p + "-right", b); put(p + "-bottom", c); put(p + "-left", d); };
+  switch (k) {
+    case "bg": case "background": case "background-color": case "fill": put("background", orstValue(v)); break;
+    case "fg": case "color": case "text-color": case "foreground": put("color", orstValue(v)); break;
+    case "radius": case "rounded": case "corner-radius": case "border-radius": put("border-radius", orstPx(v)); break;
+    case "shadow": case "box-shadow": case "drop-shadow": put("box-shadow", orstShadow(v)); break;
+    case "glow": { const p = v.split(/\s+/); const blur = /^\d/.test(p[0]) ? p[0] : "12"; const col = p.find(t => !/^\d/.test(t)) || "accent"; put("box-shadow", `0 0 ${blur}px ${orstValue(col)}`); break; }
+    case "padding": four("padding"); break; case "margin": four("margin"); break;
+    case "padding-x": case "padding-inline": put("padding-left", orstPx(v)); put("padding-right", orstPx(v)); break;
+    case "padding-y": case "padding-block": put("padding-top", orstPx(v)); put("padding-bottom", orstPx(v)); break;
+    case "margin-x": case "margin-inline": put("margin-left", orstPx(v)); put("margin-right", orstPx(v)); break;
+    case "margin-y": case "margin-block": put("margin-top", orstPx(v)); put("margin-bottom", orstPx(v)); break;
+    case "size": put("width", orstPx(v)); put("height", orstPx(v)); break;
+    case "font": for (const t of v.split(/\s+/)) { const l = t.toLowerCase(); if (ORST_FONT[l] || /^\d/.test(l)) put("font-size", (ORST_FONT[l] || parseFloat(l)) + "px"); else if (/^(bold|normal|regular|[6-9]00)$/.test(l)) put("font-weight", l === "regular" ? "normal" : l); else put("font-family", /mono|code|consolas/.test(l) ? "Consolas, monospace" : l); } break;
+    case "font-size": put("font-size", (ORST_FONT[v.toLowerCase()] || parseFloat(v) || 14) + "px"); break;
+    case "font-family": put("font-family", /mono|code|consolas/i.test(v) ? "Consolas, monospace" : v); break;
+    case "border": case "border-top": case "border-bottom": case "underline": case "border-left": case "border-right": case "outline": {
+      const p = k === "underline" ? "border-bottom" : k; if (/^(none|0)$/.test(v)) { put(p, "none"); break; }
+      let wd = "1px", st = "solid", col = "var(--line)";
+      for (const t of orstSplitTop(v, /\s/)) { if (/^\d/.test(t)) wd = orstPx(t); else if (/^(solid|dashed|dotted|double)$/.test(t)) st = t; else col = orstValue(t); }
+      put(p, `${wd} ${st} ${col}`); break;
+    }
+    case "align": case "align-self": case "justify-self": { const l = v.toLowerCase(); const m = { left: "flex-start", start: "flex-start", leading: "flex-start", center: "center", middle: "center", right: "flex-end", end: "flex-end", trailing: "flex-end", stretch: "stretch" }[l]; if (m) put("align-self", m); if (/left|center|right/.test(l)) put("text-align", l); break; }
+    case "columns": put("grid-template-columns", /^\d+$/.test(v) ? `repeat(${v},1fr)` : v); break;
+    case "weights": break;
+    case "hidden": if (/^(true|yes|1)$/.test(v)) put("display", "none"); break;
+    case "visible": if (/^(false|no|0)$/.test(v)) put("visibility", "hidden"); break;
+    case "display": put("display", v === "none" ? "none" : ""); break;
+    case "transform": case "text-transform": put("text-transform", { upper: "uppercase", lower: "lowercase" }[v] || v); break;
+    case "text-decoration": case "text-decoration-line": put("text-decoration", { strike: "line-through" }[v] || v); break;
+    case "text-shadow": put("text-shadow", orstSplitTop(v, /,/).map(p => orstPx(orstValue(p))).join(", ")); break;
+    case "background-image": case "image": break;
+    case "placeholder-color": x.push(["::placeholder", `color:${orstValue(v)}`]); break;
+    case "caret-color": put("caret-color", orstValue(v)); break;
+    case "prefix": case "content-before": x.push(["::before", `content:${JSON.stringify(v.replace(/^"|"$/g, ""))}`]); break;
+    case "suffix": case "content-after": x.push(["::after", `content:${JSON.stringify(v.replace(/^"|"$/g, ""))}`]); break;
+    case "title-color": x.push([" > .o-card-t", `color:${orstValue(v)}`]); break;
+    case "title-size": x.push([" > .o-card-t", `font-size:${ORST_FONT[v] || parseFloat(v)}px`]); break;
+    case "track-color": if (w === "progress") put("background", orstValue(v)); else if (w === "toggle") x.push([" .sw", `background:${orstValue(v)}`]); else x.push(["", `accent-color:${orstValue(v)}`]); break;
+    case "bar-color": case "thumb-color": case "knob-color": case "on-color": case "active-background":
+      if (w === "progress") x.push([" > div", `background:${orstValue(v)}`]);
+      else if (w === "toggle") x.push([k === "knob-color" ? " .sw::after" : ".on .sw", `background:${orstValue(v)}`]);
+      else if (w === "tabs") x.push([" button.on", `background:${orstValue(v)}`]);
+      else put("accent-color", orstValue(v)); break;
+    case "active-color": x.push([" button.on", `color:${orstValue(v)}`]); break;
+    case "tab-color": x.push([" button", `color:${orstValue(v)}`]); break;
+    case "tab-radius": x.push([" button", `border-radius:${orstPx(v)}`]); break;
+    case "track-height": case "thickness": if (w === "progress") put("height", orstPx(v)); break;
+    case "subtitle-color": case "value-color": x.push([" span", `color:${orstValue(v)}`]); break;
+    case "label-color": x.push([" span:last-child", `color:${orstValue(v)}`]); x.push([" span", `color:${orstValue(v)}`]); break;
+    case "justify-content": case "align-items": case "opacity": case "overflow": case "white-space": case "text-align": case "font-weight": case "row-gap": case "line-height": case "letter-spacing":
+    default:
+      if (ORST_VAR[k]) { put(ORST_VAR[k], orstValue(v)); break; }
+      if (k === "accent") { put("--accent", orstValue(v)); break; }
+      if (k === "surface") { put("--panel", orstValue(v)); break; }
+      if (k === "muted") { put("--sub", orstValue(v)); break; }
+      if (k === "line") { put("--line", orstValue(v)); break; }
+      if (k.startsWith("--")) { put(k, orstValue(v)); break; }
+      if (/^[a-z-]+$/.test(k)) put(k, ORST_LEN.test(k) ? orstPx(orstValue(v)) : orstValue(v));
+  }
+  return { o, x };
+}
+function orstSelector(sel) {
+  const parts = sel.replace(/[>+~]/g, " ").trim().split(/\s+/); const out = [];
+  let w = null;
+  for (const p of parts) {
+    const m = /^([A-Za-z_][\w-]*|\*)?((?:[.:][\w-]+(?:\([^)]*\))?)*)$/.exec(p); if (!m) return null;
+    let el = m[1] ? m[1].toLowerCase().replace(/-/g, "_") : null; if (el === "*") el = null; if (el) el = ORST_ELEM[el] || el;
+    let base = el ? (ORST_GROUPS[el] ? `:is(${ORST_GROUPS[el].map(g => `[data-w="${g}"]`).join(",")})` : `[data-w="${el}"]`) : "";
+    for (const q of m[2].match(/[.:][\w-]+(?:\([^)]*\))?/g) || []) {
+      if (q[0] === ".") { base += ".u-" + q.slice(1); continue; }
+      const ps = q.slice(1).toLowerCase();
+      base += { hover: ":hover", active: ":active", pressed: ":active", focus: ":focus", focused: ":focus", on: ".on", checked: ".on", selected: ".on", off: ":not(.on)", unchecked: ":not(.on)", first: ":first-child", "first-child": ":first-child", last: ":last-child", "last-child": ":last-child", only: ":only-child", "only-child": ":only-child", odd: ":nth-child(odd)", even: ":nth-child(even)", empty: "[data-empty]", filled: ":not([data-empty])" }[ps] ?? (ps.startsWith("nth-child") ? ":" + ps : "");
+    }
+    if (el === "app") base = base.replace(`[data-w="app"]`, `.o-app`);
+    out.push(base || "*"); w = el;
+  }
+  return { css: "#render " + out.join(" "), w };
+}
+function orstToCss(src, files, seen = new Set()) {
+  src = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"])\/\/[^\n]*/g, "$1");
+  let css = "", rootVars = [];
+  const imports = []; src = src.replace(/@import\s+"?([^";\s]+)"?\s*;?/g, (m, f) => { imports.push(f); return ""; });
+  for (const f of imports) if (!seen.has(f) && typeof files.get(f) === "string") { seen.add(f); css += orstToCss(files.get(f), files, seen); }
+  // top-level variables
+  src = src.replace(/(^|[;}\n])\s*(\$|--)([\w-]+)\s*:\s*([^;{}]+);/g, (m, pre, s, n, v) => { rootVars.push(`--${n}:${orstValue(v)}`); return pre; });
+  if (rootVars.length) css += `#render{${rootVars.join(";")}}\n`;
+  const block = (body, wrapOpen = "", wrapClose = "") => {
+    let i = 0, out = "";
+    while (i < body.length) {
+      const open = body.indexOf("{", i); if (open < 0) break;
+      const head = body.slice(i, open).trim();
+      let d = 1, j = open + 1; while (j < body.length && d) { if (body[j] === "{") d++; else if (body[j] === "}") d--; j++; }
+      const inner = body.slice(open + 1, j - 1); i = j;
+      if (head.startsWith("@")) {
+        const h = head.toLowerCase(); let q = [];
+        if (h.includes("dark")) q.push("(prefers-color-scheme: dark)"); if (h.includes("light")) q.push("(prefers-color-scheme: light)");
+        const mx = /max-width\s*:?\s*(\d+)/.exec(h), mn = /min-width\s*:?\s*(\d+)/.exec(h);
+        if (h.includes("narrow")) out += `@container orst (max-width: 420px){${block(inner)}}\n`;
+        else if (h.includes("wide")) out += `@container orst (min-width: 700px){${block(inner)}}\n`;
+        else if (mx || mn) out += `@container orst (${mx ? "max-width: " + mx[1] : "min-width: " + mn[1]}px){${block(inner)}}\n`;
+        else if (q.length) out += `@media ${q.join(" and ")}{${block(inner)}}\n`;
+        continue;
+      }
+      for (const s of orstSplitTop(head, /,/)) {
+        const sel = orstSelector(s); if (!sel) continue; const own = [], extra = [];
+        for (const d of orstSplitTop(inner, /;/)) { const c = d.indexOf(":"); if (c < 0) continue; const r = orstDecl(d.slice(0, c), d.slice(c + 1), sel.w); own.push(...r.o); extra.push(...r.x); }
+        if (own.length) out += `${sel.css}{${own.join(";")}}\n`;
+        for (const [suf, decl] of extra) out += `${sel.css}${suf}{${decl}}\n`;
+      }
+    }
+    return out;
+  };
+  return css + block(src);
+}
+function orstFiles(prog) {
+  const imp = prog.imports.filter(f => /\.orst$/i.test(f) && typeof P.files.get(f) === "string");
+  if (imp.length) return imp;
+  if (typeof P.files.get("style.orst") === "string") return ["style.orst"];
+  return [...P.files.keys()].filter(f => /\.orst$/i.test(f)).sort();
+}
+function applyOrst(prog) {
+  let css = "";
+  try { const seen = new Set(); for (const f of orstFiles(prog)) { seen.add(f); css += orstToCss(P.files.get(f), P.files, seen); } }
+  catch (x) { log("OrbytStyle: " + x.message, true); }
+  $("#orstCss").textContent = css;
+}
+function applyMods(el, n, env) {
+  if (!n.mods || !el.classList) return;
+  for (const m of n.mods) {
+    if (m.k === "cls") el.classList.add("u-" + m.v);
+    else if (m.k === "class") str(ev(m.e, env)).split(/\s+/).filter(Boolean).forEach(c => el.classList.add("u-" + c.replace(/^\./, "")));
+    else if (m.k === "style") for (const d of orstSplitTop(str(ev(m.e, env)), /;/)) { const c = d.indexOf(":"); if (c < 0) continue; for (const decl of orstDecl(d.slice(0, c), d.slice(c + 1), n.name).o) { const i = decl.indexOf(":"); el.style.setProperty(decl.slice(0, i), decl.slice(i + 1)); } }
+  }
+}
+
+let pvTimer = 0;
+function schedulePreview() { clearTimeout(pvTimer); pvTimer = setTimeout(runPreview, 350); }
+function runPreview() {
+  stash(); RT.logs = []; RT.store = localStorage; tplCache.clear();
+  try {
+    const main = P.files.get("main.orb") || "";
+    const prog = new Parser(main).program();
+    for (const imp of prog.imports) { if (/\.orst$/i.test(imp)) continue; const src = P.files.get(imp); if (typeof src === "string") { const sub = new Parser(src).program(); Object.assign(prog.fns, sub.fns); prog.states.unshift(...sub.states); } }
+    RT.prog = prog; RT.fns = prog.fns; RT.states = {}; steps = 0;
+    for (const [n, e] of prog.states) RT.states[n] = ev(e, null);
+    applyOrst(prog);
+    $("#runDot").style.background = "var(--green)"; $("#runTxt").textContent = "Vista previa en vivo · " + (P.meta.name || P.name);
+    draw();
+  } catch (x) {
+    RT.prog = null; $("#render").innerHTML = `<div class="o-err">${esc(x.message)}</div>`;
+    $("#runDot").style.background = "var(--red)"; $("#runTxt").textContent = "Error de sintaxis"; log(x.message, true);
+  }
+  renderConsole();
+}
+
+// ─────────────── boot ───────────────
+(async () => {
+  try { await refreshList(); const last = localStorage.getItem("craft.last"); const names = [...$("#proj").options].map(o => o.value);
+    const pick = names.includes(last) ? last : names[0]; $("#proj").value = pick; await openProject(pick); }
+  catch (e) { setStatus("Error: " + e.message); }
+})();
+</script>
+</body>
+</html>

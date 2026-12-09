@@ -1,0 +1,8 @@
+[package]
+name = "orbyt-ui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+orbyt-gfx = { path = "../orbyt-gfx" }
+orbyt-kernel = { path = "../orbyt-kernel" }

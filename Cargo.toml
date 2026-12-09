@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/orbyt-gfx",
+    "crates/orbyt-kernel",
+    "crates/orbyt-ui",
+    "crates/orbyt-boot",
+]
+resolver = "2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 1

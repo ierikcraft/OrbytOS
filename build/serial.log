@@ -1,0 +1,42 @@
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[BOOT] OrbytOS UEFI entry
+[BOOT] GOP mode #5 selected: 1280x800 (stride=1280, fmt=Bgrx, fb=0xc0000000)
+[BOOT] ACPI RSDP 0xbed7e014
+[BOOT] ExitBootServices OK (heap=0x200000..0x60200000, RAM=3009 MiB)
+[KERNEL] OrbytOS 1.0 (Aether) kernel booting...
+[OK] GDT + TSS (IST1 double-fault stack) initialized
+[OK] IDT (256 vectors + SysV64 ISR stubs) initialized
+[OK] Heap allocator initialized (1536 MiB heap, 3009 MiB RAM)
+[OK] Paginación propia (68 tablas, NX activo)
+[OK] Página 0 sin mapear (punteros nulos)
+[OK] Página de guarda en la pila del kernel (0xbb6d8000)
+[OK] Modo usuario (ring 3, syscall/sysret)
+[OK] ACPI rev 2 (VBOX): 5 tablas, S5 Some((5, 5)), reset sí 0x4050, HPET 0xfed00000, 8042 sí
+[OK] HPET en 0xfed00000: 100 MHz, 3 temporizadores, modo legado
+[OK] 8259A PIC + 8254 PIT (250 Hz) initialized
+[OK] CPUID: 11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz (2 threads)
+[OK] PCI bus scan complete (10 devices)
+[OK] AHCI SATA disk ready (ABAR 0xc2e40000, port 0)
+[OK] Red: Intel e1000 ([8086:100e] MAC 08:00:27:90:ae:62, base 0xc2e00000)
+[OK] PS/2 mouse ID=4 (4-byte packets + wheel)
+[OK] 8042 PS/2 keyboard & mouse initialized
+[OK] VirtualBox VMMDev absolute mouse enabled (port 0xc000)
+[OK] CMOS RTC: 2026-12-08 19:01:17
+[OK] OrbytFS mounted & kernel task table ready
+[OK] Hardware interrupts enabled (STI)
+[OK] Reloj: el PIT funciona (15 ticks en 60 ms)
+[OK] SMP: 2 de 2 núcleos en marcha
+[OK] NVMe: ORCL-VBOX-NVME-VER12 (64 MiB, sectores de 512 bytes)
+[OK] Audio HDA: codec 8384:7680, 4 salida(s) → DAC [4, 3, 5, 2], micro pin 0xd → ADC 0x6
+[OK] Audio HDA: salida 426 ms reproducidos en 400 ms; micrófono capturando
+[USB] xHCI 00:0c.0 [8086:1e31] MMIO 0xc2e20000: 32 slots, 14 puertos, contexto 32 B
+[USB] puerto 1: dispositivo 80ee:0030 clase ef, Full-Speed (12 Mb/s) (slot 1)
+[UVC] cámara detectada: "VirtualBox Webcam - HD User Facing" (UVC 1.00, 3 modos MJPEG, 0 modos YUY2, 0 alt isócronos, bulk)
+[UVC]   Mjpeg #1/1 1280x720 (30 fps por defecto)
+[UVC]   Mjpeg #1/2 640x360 (30 fps por defecto)
+[UVC]   Mjpeg #1/3 640x480 (30 fps por defecto)
+[OK] USB xHCI listo (webcam UVC conectada)
+[OK] DHCP: IP 192.168.0.88 / 255.255.252.0 gw 192.168.0.1 dns 8.8.8.8
+[OK] WebP (libwebp): 16x16, alfa 100
+[OK] MP3 (minimp3): 16128 muestras, 44100 Hz, 1 canal(es)
+[BOOT_UI] Apple boot splash active
+[SETUP] OrbytOS Setup Assistant ready

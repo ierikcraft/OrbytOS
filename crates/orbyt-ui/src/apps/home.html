@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Inicio — Orbit</title>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background: %BG%;
+  color: %FG%;
+  min-height: 100vh;
+}
+.page { max-width: 860px; margin: 0 auto; padding: 48px 32px 40px; }
+.hero { text-align: center; margin-bottom: 26px; }
+.logo { display: block; margin: 0 auto 14px; }
+.greet { font-size: 32px; font-weight: 700; margin: 0; letter-spacing: -0.5px; }
+.date { font-size: 14px; color: %MUTED%; margin: 6px 0 0; }
+.search {
+  display: flex; align-items: center; gap: 10px;
+  background: %CARD%; border: 1px solid %BD%; border-radius: 999px;
+  padding: 6px 6px 6px 18px; max-width: 620px; margin: 0 auto 40px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, %SH%);
+}
+.search input {
+  flex: 1; border: 0; background: transparent; color: %FG%;
+  font-size: 15px; padding: 9px 0; outline: none;
+}
+.search button {
+  background: %ACCENT%; color: #ffffff; border: 0; border-radius: 999px;
+  padding: 10px 22px; font-weight: 600; font-size: 14px;
+}
+.sec { display: flex; align-items: baseline; justify-content: space-between; margin: 0 0 14px; }
+.sec h2 { font-size: 18px; font-weight: 700; margin: 0; }
+.sec small { font-size: 12px; color: %MUTED%; }
+.grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 20px 12px; margin-bottom: 38px; }
+.fav { display: flex; flex-direction: column; align-items: center; text-decoration: none; color: %FG%; }
+.ic {
+  width: 64px; height: 64px; border-radius: 16px;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+}
+.fav span { font-size: 12px; margin-top: 8px; color: %FG%; }
+.sugg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 38px; }
+.sc {
+  display: block; text-decoration: none; color: %FG%;
+  background: %CARD%; border: 1px solid %BD%; border-radius: 16px; overflow: hidden;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, %SH%);
+}
+.sc .ban { border-radius: 16px 16px 0 0; height: 86px; display: flex; align-items: center; justify-content: center; }
+.sc .txt { padding: 12px 14px 14px; }
+.sc b { display: block; font-size: 14px; margin-bottom: 4px; }
+.sc p { margin: 0; font-size: 12px; color: %MUTED%; line-height: 1.4; }
+.priv {
+  display: flex; align-items: center; gap: 16px;
+  background: %CARD%; border: 1px solid %BD%; border-radius: 16px; padding: 18px 20px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, %SH%);
+}
+.priv .t { font-size: 15px; font-weight: 700; margin: 0 0 3px; }
+.priv .s { font-size: 12px; color: %MUTED%; margin: 0; }
+.stats { display: flex; gap: 22px; margin-left: auto; }
+.stat { text-align: center; }
+.stat b { display: block; font-size: 20px; color: %ACCENT%; }
+.stat span { font-size: 11px; color: %MUTED%; }
+.foot { text-align: center; font-size: 11px; color: %MUTED%; margin-top: 28px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="hero">
+    <svg class="logo" width="60" height="60" viewBox="0 0 64 64">
+      <defs>
+        <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#5ac8fa"/><stop offset="1" stop-color="#0a5cff"/>
+        </linearGradient>
+      </defs>
+      <circle cx="32" cy="32" r="30" fill="url(#lg)"/>
+      <ellipse cx="32" cy="32" rx="27" ry="10" fill="none" stroke="#ffffff" stroke-width="3" transform="rotate(-28 32 32)" opacity="0.9"/>
+      <circle cx="32" cy="32" r="9" fill="#ffffff"/>
+      <circle cx="53" cy="20" r="4" fill="#ffffff"/>
+    </svg>
+    <h1 class="greet">%GREET%</h1>
+    <p class="date">%DATE%</p>
+  </div>
+
+  <form class="search" onsubmit="sfSearch()">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="%MUTED%" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+    <input id="sf-q" placeholder="Buscar en la web o escribir una dirección">
+    <button onclick="sfSearch()">Buscar</button>
+  </form>
+
+  <div class="sec"><h2>Favoritos</h2><small>Pulsa para abrir</small></div>
+  <div class="grid">
+    <a class="fav" href="https://www.youtube.com"><div class="ic" style="background:#ff0033"><svg width="34" height="34" viewBox="0 0 24 24"><path fill="#ffffff" d="M9 7.5v9l7.5-4.5z"/></svg></div><span>YouTube</span></a>
+    <a class="fav" href="https://es.wikipedia.org/wiki/Sistema_operativo"><div class="ic" style="background:#ffffff;border:1px solid %BD%"><svg width="40" height="40" viewBox="0 0 40 40"><text x="20" y="29" text-anchor="middle" font-size="26" font-family="Georgia, serif" fill="#111111">W</text></svg></div><span>Wikipedia</span></a>
+    <a class="fav" href="https://news.ycombinator.com"><div class="ic" style="background:#ff6600"><svg width="36" height="36" viewBox="0 0 40 40"><text x="20" y="29" text-anchor="middle" font-size="24" font-weight="700" fill="#ffffff">Y</text></svg></div><span>Hacker News</span></a>
+    <a class="fav" href="https://www.rust-lang.org"><div class="ic" style="background:#1f1f1f"><svg width="38" height="38" viewBox="0 0 40 40"><circle cx="20" cy="20" r="13" fill="none" stroke="#f74c00" stroke-width="4" stroke-dasharray="3 2.2"/><text x="20" y="26" text-anchor="middle" font-size="16" font-weight="700" fill="#ffffff">R</text></svg></div><span>Rust</span></a>
+    <a class="fav" href="https://github.com"><div class="ic" style="background:#24292f"><svg width="36" height="36" viewBox="0 0 16 16"><path fill="#ffffff" d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg></div><span>GitHub</span></a>
+    <a class="fav" href="https://example.com"><div class="ic" style="background:linear-gradient(135deg,#34d399,#059669)"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg></div><span>Example</span></a>
+    <a class="fav" href="orbyt://javakit"><div class="ic" style="background:linear-gradient(135deg,#a78bfa,#6d28d9)"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 7 3 12 8 17"/><polyline points="16 7 21 12 16 17"/></svg></div><span>JavaKit Lab</span></a>
+    <a class="fav" href="orbyt://hardware"><div class="ic" style="background:linear-gradient(135deg,#fbbf24,#d97706)"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" fill="#ffffff"/><line x1="9" y1="2" x2="9" y2="6"/><line x1="15" y1="2" x2="15" y2="6"/><line x1="9" y1="18" x2="9" y2="22"/><line x1="15" y1="18" x2="15" y2="22"/><line x1="2" y1="9" x2="6" y2="9"/><line x1="2" y1="15" x2="6" y2="15"/><line x1="18" y1="9" x2="22" y2="9"/><line x1="18" y1="15" x2="22" y2="15"/></svg></div><span>Hardware</span></a>
+    <a class="fav" href="file:///Users/orbyt"><div class="ic" style="background:linear-gradient(135deg,#60a5fa,#2563eb)"><svg width="32" height="32" viewBox="0 0 24 24"><path fill="#ffffff" d="M3 6.5A1.5 1.5 0 0 1 4.5 5h5l2 2h8A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg></div><span>Archivos</span></a>
+    <a class="fav" href="https://www.w3schools.com/html/html5_video.asp"><div class="ic" style="background:linear-gradient(135deg,#f472b6,#db2777)"><svg width="32" height="32" viewBox="0 0 24 24"><rect x="2" y="5" width="15" height="14" rx="3" fill="#ffffff"/><path fill="#ffffff" d="M18 10l4-3v10l-4-3z"/></svg></div><span>Vídeo HTML5</span></a>
+    <a class="fav" href="https://tailwindcss.com"><div class="ic" style="background:#0f172a"><svg width="38" height="38" viewBox="0 0 54 33"><path fill="#38bdf8" d="M27 0c-7.2 0-11.7 3.6-13.5 10.8 2.7-3.6 5.85-4.95 9.45-4.05 2.054.513 3.522 2.004 5.147 3.653C30.744 13.09 33.808 16.2 40.5 16.2c7.2 0 11.7-3.6 13.5-10.8-2.7 3.6-5.85 4.95-9.45 4.05-2.054-.513-3.522-2.004-5.147-3.653C36.756 3.11 33.692 0 27 0zM13.5 16.2C6.3 16.2 1.8 19.8 0 27c2.7-3.6 5.85-4.95 9.45-4.05 2.054.514 3.522 2.004 5.147 3.653C17.244 29.29 20.308 32.4 27 32.4c7.2 0 11.7-3.6 13.5-10.8-2.7 3.6-5.85 4.95-9.45 4.05-2.054-.513-3.522-2.004-5.147-3.653C23.256 19.31 20.192 16.2 13.5 16.2z"/></svg></div><span>Tailwind</span></a>
+    <a class="fav" href="https://developer.mozilla.org"><div class="ic" style="background:#000000"><svg width="36" height="36" viewBox="0 0 40 40"><text x="20" y="27" text-anchor="middle" font-size="17" font-weight="700" fill="#ffffff">MDN</text></svg></div><span>MDN</span></a>
+  </div>
+
+  <div class="sec"><h2>Sugerencias</h2><small>Para empezar</small></div>
+  <div class="sugg">
+    <a class="sc" href="https://es.wikipedia.org/wiki/Sistema_operativo">
+      <div class="ban" style="background:linear-gradient(135deg,#e0e7ff,#c7d2fe)"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#4338ca" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5z"/><path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5z"/></svg></div>
+      <div class="txt"><b>Sistema operativo</b><p>Lee en Wikipedia cómo funciona un sistema operativo.</p></div>
+    </a>
+    <a class="sc" href="https://news.ycombinator.com">
+      <div class="ban" style="background:linear-gradient(135deg,#ffedd5,#fed7aa)"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#c2410c" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H8l-4 4z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="12" x2="13" y2="12"/></svg></div>
+      <div class="txt"><b>Noticias tecnológicas</b><p>Lo más comentado hoy en Hacker News.</p></div>
+    </a>
+    <a class="sc" href="https://www.w3schools.com/html/html5_video.asp">
+      <div class="ban" style="background:linear-gradient(135deg,#fce7f3,#fbcfe8)"><svg width="44" height="44" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#db2777"/><path fill="#ffffff" d="M10 8v8l6-4z"/></svg></div>
+      <div class="txt"><b>Vídeo en la web</b><p>Prueba la reproducción de vídeo HTML5 real.</p></div>
+    </a>
+  </div>
+
+  <div class="priv">
+    <svg width="46" height="46" viewBox="0 0 24 24"><path fill="%ACCENT%" d="M12 2l8 3v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V5z"/><polyline points="8.5 12 11 14.5 15.5 9.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <div>
+      <p class="t">Informe de privacidad</p>
+      <p class="s">Conexiones cifradas y motor web propio, sin rastreadores.</p>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>TLS 1.3</b><span>Cifrado</span></div>
+      <div class="stat"><b>0</b><span>Rastreadores</span></div>
+    </div>
+  </div>
+
+  <p class="foot">Orbit · Navegador de OrbytOS</p>
+</div>
+<script>
+function sfSearch() {
+  const el = document.getElementById("sf-q");
+  const v = el ? el.value.trim() : "";
+  if (!v) return;
+  if (v.indexOf("://") >= 0 || (v.indexOf(".") >= 0 && v.indexOf(" ") < 0)) {
+    location.href = v.indexOf("://") >= 0 ? v : ("https://" + v);
+  } else {
+    location.href = "orbyt://search?q=" + encodeURIComponent(v);
+  }
+}
+</script>
+</body>
+</html>
