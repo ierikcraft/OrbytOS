@@ -1,8 +1,9 @@
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
 use orbyt_gfx::shapes::{
     draw_line_aa, fill_circle_aa, fill_rounded_rect, isqrt_u64, stroke_circle_subpixel,
@@ -10,12 +11,14 @@ use orbyt_gfx::shapes::{
 };
 use orbyt_gfx::{Canvas, Color, Rect};
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
-use orbyt_kernel::timer;
+use orbyt_kernel::{fs, memory::SpinLock, persist, thread, timer};
 
-use crate::apps::browser_engine::{load_url, HtmlDoc, NetFetcher};
-use crate::apps::{AppAction, AppContext};
+use crate::apps::browser_engine::{load_url, HtmlDoc, HISTORY_PATH};
+use crate::apps::{AppAction, AppContext, AppId};
 use crate::javakit::JsVal;
+use crate::keysafe::{self, EntryKind};
 use crate::orbit_engines::{self, JsEngineKind};
+use crate::prefs;
 use crate::script_engine::ScriptEngine;
 
 #[path = "engine_picker.rs"]
@@ -28,6 +31,8 @@ const BOOKMARKS_H: i32 = 28;
 const TAB_BAR_H: i32 = 28;
 const JS_CONSOLE_H: i32 = 128;
 
+const BOOKMARKS_PATH: &str = "/Users/orbyt/.orbit_bookmarks.txt";
+
 const BOOKMARKS: [(&str, &str); 8] = [
     ("Inicio", "orbyt://home"),
     ("JavaKit", "orbyt://javakit"),
@@ -39,6 +44,70 @@ const BOOKMARKS: [(&str, &str); 8] = [
     ("Archivos", "file:///Users/orbyt"),
 ];
 
+fn load_bookmarks() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(raw) = fs::read_to_string(BOOKMARKS_PATH) {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some((lbl, url)) = t.split_once('|') {
+                if !url.trim().is_empty() {
+                    out.push((String::from(lbl.trim()), String::from(url.trim())));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for &(lbl, url) in &BOOKMARKS {
+            out.push((String::from(lbl), String::from(url)));
+        }
+    }
+    out
+}
+
+fn save_bookmarks(list: &[(String, String)]) {
+    let mut s = String::new();
+    for (lbl, url) in list {
+        let cl = lbl.replace(['|', '\n', '\r'], " ");
+        let cu = url.replace(['|', '\n', '\r'], "");
+        s.push_str(&format!("{}|{}\n", cl, cu));
+    }
+    let _ = fs::mkdir("/Users/orbyt");
+    let _ = fs::write_file(BOOKMARKS_PATH, s.as_bytes());
+    persist::mark_dirty();
+}
+
+fn record_history(url: &str, title: &str) {
+    if url.is_empty() || url.starts_with("orbyt://history") {
+        return;
+    }
+    let clean_url = url.replace(['|', '\n', '\r'], "");
+    let clean_title = title.replace(['|', '\n', '\r'], " ");
+    let mut lines: Vec<String> = fs::read_to_string(HISTORY_PATH)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if let Some(last) = lines.last() {
+        let last_u = last.split_once('|').map(|(u, _)| u).unwrap_or(last.as_str());
+        if last_u == clean_url {
+            return;
+        }
+    }
+    lines.push(format!("{}|{}", clean_url, clean_title));
+    if lines.len() > 200 {
+        let drop_n = lines.len() - 200;
+        lines.drain(0..drop_n);
+    }
+    let out = lines.join("\n") + "\n";
+    let _ = fs::mkdir("/Users/orbyt");
+    let _ = fs::write_file(HISTORY_PATH, out.as_bytes());
+    persist::mark_dirty();
+}
+
 struct BrowserTab {
     doc: HtmlDoc,
     back_stack: Vec<String>,
@@ -47,6 +116,7 @@ struct BrowserTab {
     js: ScriptEngine,
     scripts_ran: usize,
     js_alert: Option<String>,
+    load_id: u64,
 }
 
 impl BrowserTab {
@@ -59,6 +129,7 @@ impl BrowserTab {
             js: ScriptEngine::new(orbit_engines::js_engine()),
             scripts_ran: 0,
             js_alert: None,
+            load_id: 0,
         };
         tab.run_page_scripts();
         tab
@@ -100,6 +171,40 @@ impl BrowserTab {
     }
 }
 
+struct PendingPageLoad {
+    tab: usize,
+    id: u64,
+    result: Arc<SpinLock<Option<HtmlDoc>>>,
+}
+
+struct PendingImageLoad {
+    tab: usize,
+    page_id: u64,
+    url: String,
+    result: Arc<SpinLock<Option<Option<crate::web::Img>>>>,
+}
+
+struct KsSavePrompt {
+    host: String,
+    url: String,
+    username: String,
+    password: String,
+    os_pass: String,
+    err: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KsBrowserHit {
+    BannerInput,
+    BannerSave,
+    BannerDismiss,
+    PopoverInput,
+    PopoverUnlock,
+    PopoverFill(u64),
+    PopoverSaveCurrent,
+    PopoverOpenApp,
+}
+
 pub struct BrowserApp {
     tabs: Vec<BrowserTab>,
     active_tab: usize,
@@ -110,6 +215,8 @@ pub struct BrowserApp {
     /// Ctrl+A selection of the focused page field / JS console input.
     field_sel_all: bool,
     last_vp: Cell<Rect>,
+    /// Viewport x/y and page y of the last press (for MouseEvent coordinates).
+    last_click: (f32, f32, f32),
     max_scroll: Cell<i32>,
     /// Navigation requested by script outside an input event (timers).
     timer_nav: Option<String>,
@@ -117,15 +224,38 @@ pub struct BrowserApp {
     js_console_focused: bool,
     js_input: String,
     show_bookmarks: bool,
+    bookmarks: Vec<(String, String)>,
     copy_toast_ms: u64,
+    find_open: bool,
+    find_query: String,
+    find_match_idx: usize,
+    find_match_count: usize,
     /// Engine picker (first launch, `orbyt://motores`, right-click › Motores de Orbit).
     engine_picker: Option<EnginePicker>,
+    next_load_id: u64,
+    pending_pages: Vec<PendingPageLoad>,
+    pending_images: Vec<PendingImageLoad>,
+    trust_notice_open: bool,
+    ks_save_prompt: Option<KsSavePrompt>,
+    ks_save_focused: bool,
+    ks_popover_open: bool,
+    ks_unlock_input: String,
+    ks_unlock_err: &'static str,
+    ks_unlock_focused: bool,
+    ks_hits: RefCell<Vec<(Rect, KsBrowserHit)>>,
 }
 
+/// A page to open in Chromium ("": just open it), for the window manager.
+pub static OPEN_IN_CHROMIUM: orbyt_kernel::memory::SpinLock<Option<String>> = orbyt_kernel::memory::SpinLock::new(None);
+
 impl BrowserApp {
+    pub fn ctx_open_in_chromium(&self) {
+        *OPEN_IN_CHROMIUM.lock() = Some(self.tabs[self.active_tab].doc.url.clone());
+    }
+
     pub fn new(initial_url: Option<&str>, ctx: &AppContext) -> Self {
         let start = initial_url.unwrap_or("orbyt://home");
-        let mut tab = BrowserTab::new(start, ctx);
+        let mut tab = BrowserTab::new("orbyt://home", ctx);
         let redir = tab.doc.pending_nav.take();
         if let Some(next_u) = redir {
             tab.doc = load_url(&next_u, ctx);
@@ -133,7 +263,7 @@ impl BrowserApp {
         }
         let url_str = tab.doc.url.clone();
         let url_len = url_str.chars().count();
-        Self {
+        let mut app = Self {
             tabs: vec![tab],
             active_tab: 0,
             url_input: url_str,
@@ -142,15 +272,36 @@ impl BrowserApp {
             url_select_all: false,
             field_sel_all: false,
             last_vp: Cell::new(Rect::new(0, 0, 860, 540)),
+            last_click: (0.0, 0.0, 0.0),
             max_scroll: Cell::new(0),
             timer_nav: None,
             js_console_open: false,
             js_console_focused: false,
             js_input: String::new(),
             show_bookmarks: true,
+            bookmarks: load_bookmarks(),
             copy_toast_ms: 0,
+            find_open: false,
+            find_query: String::new(),
+            find_match_idx: 0,
+            find_match_count: 0,
             engine_picker: if orbit_engines::chosen() { None } else { Some(EnginePicker::new(JsEngineKind::QuickJs, true)) },
+            next_load_id: 1,
+            pending_pages: Vec::new(),
+            pending_images: Vec::new(),
+            trust_notice_open: false,
+            ks_save_prompt: None,
+            ks_save_focused: false,
+            ks_popover_open: false,
+            ks_unlock_input: String::new(),
+            ks_unlock_err: "",
+            ks_unlock_focused: false,
+            ks_hits: RefCell::new(Vec::new()),
+        };
+        if start != "orbyt://home" {
+            app.navigate(start, ctx);
         }
+        app
     }
 
     pub fn open_url(&mut self, raw_url: &str, ctx: &AppContext) {
@@ -189,12 +340,26 @@ impl BrowserApp {
 
     fn navigate_inner_ex(&mut self, raw: &str, post: Option<&crate::web::FormSubmission>, ctx: &AppContext) {
         if matches!(raw.trim(), "orbyt://motores" | "orbyt://ajustes" | "orbyt://settings") {
+            self.invalidate_pending_navigation(self.active_tab);
             self.open_engine_settings();
             self.sync_url_bar();
             return;
         }
+        // "Open it in Chromium", from the start page and the ones that could not be loaded.
+        if let Some(rest) = raw.trim().strip_prefix("orbyt://chromium") {
+            *OPEN_IN_CHROMIUM.lock() = Some(String::from(rest.trim_start_matches('?')));
+            self.invalidate_pending_navigation(self.active_tab);
+            self.sync_url_bar();
+            return;
+        }
         let cur_url = self.tabs[self.active_tab].doc.url.clone();
-        let next_doc = crate::apps::browser_engine::load_url_ex(raw, ctx, post, Some(&cur_url));
+        let url = crate::apps::browser_engine::normalize_url(raw);
+        if crate::apps::browser_engine::requires_background_load(&url) {
+            self.start_page_load(url, post.cloned(), cur_url, true, ctx);
+            return;
+        }
+        self.invalidate_pending_navigation(self.active_tab);
+        let next_doc = crate::apps::browser_engine::load_url_ex(&url, ctx, post, Some(&cur_url));
         let tab = &mut self.tabs[self.active_tab];
         if next_doc.url != cur_url {
             tab.back_stack.push(cur_url);
@@ -203,7 +368,12 @@ impl BrowserApp {
         tab.doc = next_doc;
         tab.scroll_y = 0;
         tab.run_page_scripts();
+        record_history(&tab.doc.url, &tab.doc.title);
+        self.find_match_idx = 0;
         self.sync_url_bar();
+        if self.find_open && !self.find_query.is_empty() {
+            self.refresh_find(false);
+        }
     }
 
     fn navigate(&mut self, raw: &str, ctx: &AppContext) {
@@ -211,39 +381,108 @@ impl BrowserApp {
         self.follow_pending_nav(ctx);
     }
 
+    fn start_page_load(
+        &mut self,
+        url: String,
+        post: Option<crate::web::FormSubmission>,
+        referer: String,
+        add_history: bool,
+        ctx: &AppContext,
+    ) {
+        let tab_index = self.active_tab;
+        let id = self.next_load_id;
+        self.next_load_id = self.next_load_id.wrapping_add(1).max(1);
+        let tab = &mut self.tabs[tab_index];
+        if add_history && tab.doc.url != url {
+            tab.back_stack.push(tab.doc.url.clone());
+            tab.forward_stack.clear();
+        }
+        tab.load_id = id;
+        tab.scroll_y = 0;
+        self.url_input = url.clone();
+        self.url_cursor = url.chars().count();
+        self.url_focused = false;
+        self.url_select_all = false;
+        self.find_match_idx = 0;
+
+        let result = Arc::new(SpinLock::new(None));
+        let worker_result = result.clone();
+        let worker_ctx = *ctx;
+        if thread::spawn("orbit-carga-web", move || {
+            let page = crate::apps::browser_engine::load_url_ex(&url, &worker_ctx, post.as_ref(), Some(&referer));
+            *worker_result.lock() = Some(page);
+        }).is_ok() {
+            self.pending_pages.push(PendingPageLoad { tab: tab_index, id, result });
+        } else {
+            self.tabs[tab_index].load_id = 0;
+            self.sync_url_bar();
+        }
+    }
+
+    fn invalidate_pending_navigation(&mut self, tab_index: usize) {
+        let id = self.next_load_id;
+        self.next_load_id = self.next_load_id.wrapping_add(1).max(1);
+        if let Some(tab) = self.tabs.get_mut(tab_index) {
+            tab.load_id = id;
+        }
+    }
+
     fn go_back(&mut self, ctx: &AppContext) {
         if let Some(prev) = self.tabs[self.active_tab].back_stack.pop() {
-            let tab = &mut self.tabs[self.active_tab];
-            let cur = tab.doc.url.clone();
-            tab.forward_stack.push(cur);
-            tab.doc = load_url(&prev, ctx);
-            tab.scroll_y = 0;
-            tab.run_page_scripts();
-            self.sync_url_bar();
-            self.follow_pending_nav(ctx);
+            let tab_index = self.active_tab;
+            let cur = self.tabs[tab_index].doc.url.clone();
+            self.tabs[tab_index].forward_stack.push(cur.clone());
+            let normalized = crate::apps::browser_engine::normalize_url(&prev);
+            if crate::apps::browser_engine::requires_background_load(&normalized) {
+                self.start_page_load(normalized, None, cur, false, ctx);
+            } else {
+                self.invalidate_pending_navigation(tab_index);
+                let tab = &mut self.tabs[tab_index];
+                tab.doc = load_url(&prev, ctx);
+                tab.scroll_y = 0;
+                tab.run_page_scripts();
+                record_history(&tab.doc.url, &tab.doc.title);
+                self.sync_url_bar();
+                self.follow_pending_nav(ctx);
+            }
         }
     }
 
     fn go_forward(&mut self, ctx: &AppContext) {
         if let Some(next) = self.tabs[self.active_tab].forward_stack.pop() {
-            let tab = &mut self.tabs[self.active_tab];
-            let cur = tab.doc.url.clone();
-            tab.back_stack.push(cur);
-            tab.doc = load_url(&next, ctx);
-            tab.scroll_y = 0;
-            tab.run_page_scripts();
-            self.sync_url_bar();
-            self.follow_pending_nav(ctx);
+            let tab_index = self.active_tab;
+            let cur = self.tabs[tab_index].doc.url.clone();
+            self.tabs[tab_index].back_stack.push(cur.clone());
+            let normalized = crate::apps::browser_engine::normalize_url(&next);
+            if crate::apps::browser_engine::requires_background_load(&normalized) {
+                self.start_page_load(normalized, None, cur, false, ctx);
+            } else {
+                self.invalidate_pending_navigation(tab_index);
+                let tab = &mut self.tabs[tab_index];
+                tab.doc = load_url(&next, ctx);
+                tab.scroll_y = 0;
+                tab.run_page_scripts();
+                record_history(&tab.doc.url, &tab.doc.title);
+                self.sync_url_bar();
+                self.follow_pending_nav(ctx);
+            }
         }
     }
 
     fn reload(&mut self, ctx: &AppContext) {
-        let tab = &mut self.tabs[self.active_tab];
-        let cur = tab.doc.url.clone();
-        tab.doc = load_url(&cur, ctx);
-        tab.run_page_scripts();
-        self.sync_url_bar();
-        self.follow_pending_nav(ctx);
+        let tab_index = self.active_tab;
+        let cur = self.tabs[tab_index].doc.url.clone();
+        let normalized = crate::apps::browser_engine::normalize_url(&cur);
+        if crate::apps::browser_engine::requires_background_load(&normalized) {
+            self.start_page_load(normalized, None, cur, false, ctx);
+        } else {
+            self.invalidate_pending_navigation(tab_index);
+            let tab = &mut self.tabs[tab_index];
+            tab.doc = load_url(&cur, ctx);
+            tab.run_page_scripts();
+            self.sync_url_bar();
+            self.follow_pending_nav(ctx);
+        }
     }
 
     pub fn ctx_can_back(&self) -> bool {
@@ -410,10 +649,10 @@ impl BrowserApp {
             self.navigate(url, ctx);
             return;
         }
-        self.tabs.push(BrowserTab::new(url, ctx));
+        self.tabs.push(BrowserTab::new("orbyt://home", ctx));
         self.active_tab = self.tabs.len() - 1;
         self.sync_url_bar();
-        self.follow_pending_nav(ctx);
+        self.navigate(url, ctx);
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -421,6 +660,12 @@ impl BrowserApp {
             return;
         }
         self.tabs.remove(idx);
+        self.pending_pages.retain_mut(|p| {
+            if p.tab == idx { false } else { if p.tab > idx { p.tab -= 1; } true }
+        });
+        self.pending_images.retain_mut(|p| {
+            if p.tab == idx { false } else { if p.tab > idx { p.tab -= 1; } true }
+        });
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
@@ -459,9 +704,13 @@ impl BrowserApp {
         Rect::new(rect.right() - 102, rect.y + 10, 28, 28)
     }
 
+    fn btn_keysafe_rect(rect: Rect) -> Rect {
+        Rect::new(rect.right() - 134, rect.y + 10, 28, 28)
+    }
+
     fn addr_bar_rect(rect: Rect) -> Rect {
         let left_end = rect.x + 220;
-        let right_start = rect.right() - 114;
+        let right_start = rect.right() - 146;
         let avail = (right_start - left_end).max(140);
         let w = avail.min(460);
         let x = (rect.x + (rect.w - w) / 2).clamp(left_end, (right_start - w).max(left_end));
@@ -473,7 +722,53 @@ impl BrowserApp {
         Rect::new(a.right() - 26, a.y + 2, 24, 24)
     }
 
+    fn btn_star_rect(rect: Rect) -> Rect {
+        let a = Self::addr_bar_rect(rect);
+        Rect::new(a.right() - 50, a.y + 2, 24, 24)
+    }
+
+    fn is_bookmarked(&self, url: &str) -> bool {
+        self.bookmarks.iter().any(|(_, u)| u == url)
+    }
+
+    fn toggle_current_bookmark(&mut self) {
+        let cur_url = self.tabs[self.active_tab].doc.url.clone();
+        if let Some(pos) = self.bookmarks.iter().position(|(_, u)| u == &cur_url) {
+            self.bookmarks.remove(pos);
+        } else {
+            let raw_t = self.tabs[self.active_tab].doc.title.trim();
+            let lbl = if raw_t.is_empty() {
+                display_host(&cur_url)
+            } else {
+                raw_t.chars().take(18).collect::<String>()
+            };
+            self.bookmarks.push((lbl, cur_url));
+        }
+        save_bookmarks(&self.bookmarks);
+    }
+
+    fn refresh_find(&mut self, scroll_to: bool) {
+        let vp = self.last_vp.get();
+        let hits = self.tabs[self.active_tab]
+            .doc
+            .find_text_positions(vp.w as f32, vp.h as f32, &self.find_query);
+        self.find_match_count = hits.len();
+        if hits.is_empty() {
+            self.find_match_idx = 0;
+        } else {
+            self.find_match_idx %= hits.len();
+            if scroll_to {
+                let target_y = (hits[self.find_match_idx] - 48).clamp(0, (self.max_scroll.get()).max(0));
+                self.tabs[self.active_tab].scroll_y = target_y;
+            }
+        }
+    }
+
     pub fn is_drag_region(&self, rect: Rect, mx: i32, my: i32) -> bool {
+        Self::is_drag_region_rect(rect, mx, my)
+    }
+
+    pub fn is_drag_region_rect(rect: Rect, mx: i32, my: i32) -> bool {
         if my < rect.y || my >= rect.y + TOOLBAR_H {
             return false;
         }
@@ -483,6 +778,7 @@ impl BrowserApp {
             Self::btn_fwd_rect(rect),
             Self::btn_home_rect(rect),
             Self::addr_bar_rect(rect),
+            Self::btn_keysafe_rect(rect),
             Self::btn_share_rect(rect),
             Self::btn_js_rect(rect),
             Self::btn_plus_rect(rect),
@@ -491,28 +787,25 @@ impl BrowserApp {
         .any(|r| r.contains(mx, my))
     }
 
-    fn bookmark_rects(rect: Rect, bm_y: i32) -> Vec<(Rect, &'static str, &'static str)> {
-        let mut widths = [0i32; BOOKMARKS.len()];
-        let mut count = 0usize;
+    fn bookmark_rects(&self, rect: Rect, bm_y: i32) -> Vec<(Rect, String, String)> {
+        let mut widths = Vec::with_capacity(self.bookmarks.len());
         let mut total_w = 0i32;
         let max_row_w = (rect.w - 24).max(80);
-        for (i, &(label, _)) in BOOKMARKS.iter().enumerate() {
+        for (i, (label, _)) in self.bookmarks.iter().enumerate() {
             let (lw, _) = measure_text(label, FontStyle::Ui12);
             let pw = lw + 30;
-            let extra = if count == 0 { pw } else { pw + 6 };
-            if total_w + extra > max_row_w && count > 0 {
+            let extra = if i == 0 { pw } else { pw + 6 };
+            if total_w + extra > max_row_w && i > 0 {
                 break;
             }
-            widths[i] = pw;
+            widths.push(pw);
             total_w += extra;
-            count += 1;
         }
         let mut bx = rect.x + (rect.w - total_w) / 2;
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let pw = widths[i];
-            let (label, href) = BOOKMARKS[i];
-            out.push((Rect::new(bx, bm_y + 3, pw, 22), label, href));
+        let mut out = Vec::with_capacity(widths.len());
+        for (i, pw) in widths.into_iter().enumerate() {
+            let (ref label, ref href) = self.bookmarks[i];
+            out.push((Rect::new(bx, bm_y + 3, pw, 22), label.clone(), href.clone()));
             bx += pw + 6;
         }
         out
@@ -540,6 +833,7 @@ impl BrowserApp {
         mx: i32,
         my: i32,
     ) {
+        self.ks_hits.borrow_mut().clear();
         let dark = theme.mode == ThemeMode::Dark;
         let chrome_bg = if dark {
             Color::rgb(22, 24, 30)
@@ -639,10 +933,11 @@ impl BrowserApp {
         stroke_rounded_rect(canvas, addr_r.x, addr_r.y, addr_r.w, addr_r.h, 8, pill_border);
 
         let reload_r = Self::btn_reload_rect(rect);
+        let star_r = Self::btn_star_rect(rect);
         if self.url_focused {
             draw_icon_search(canvas, addr_r.x + 15, addr_r.y + addr_r.h / 2, theme.text_muted);
             let txt_x = addr_r.x + 28;
-            let max_txt_w = (reload_r.x - txt_x - 4).max(30);
+            let max_txt_w = (star_r.x - txt_x - 4).max(30);
             if self.url_select_all && !self.url_input.is_empty() {
                 let sel_w = measure_text(&self.url_input, FontStyle::Ui12).0.min(max_txt_w);
                 fill_rounded_rect(canvas, txt_x - 2, addr_r.y + 5, sel_w + 4, 18, 4, theme.accent.with_alpha(78));
@@ -680,10 +975,10 @@ impl BrowserApp {
             } else {
                 display_host(&cur_tab.doc.url)
             };
-            let max_txt_w = (reload_r.x - addr_r.x - 30).max(40);
+            let max_txt_w = (star_r.x - addr_r.x - 30).max(40);
             let (tw, _) = measure_text(&host_txt, FontStyle::Ui12);
             let show_w = tw.min(max_txt_w);
-            let group_x = addr_r.x + ((addr_r.w - 22 - show_w - 16) / 2).max(10);
+            let group_x = addr_r.x + ((addr_r.w - 48 - show_w - 16) / 2).max(10);
             let icon_cx = group_x + 7;
             let icon_cy = addr_r.y + addr_r.h / 2;
             if is_home {
@@ -705,6 +1000,18 @@ impl BrowserApp {
             );
         }
 
+        let bookmarked = self.is_bookmarked(&cur_tab.doc.url);
+        if star_r.contains(mx, my) {
+            fill_rounded_rect(canvas, star_r.x, star_r.y, star_r.w, star_r.h, 6, hover_bg);
+        }
+        draw_icon_star(
+            canvas,
+            star_r.x + star_r.w / 2,
+            star_r.y + star_r.h / 2,
+            bookmarked,
+            if bookmarked { Color::rgb(245, 180, 18) } else { theme.text_muted },
+        );
+
         if reload_r.contains(mx, my) {
             fill_rounded_rect(canvas, reload_r.x, reload_r.y, reload_r.w, reload_r.h, 6, hover_bg);
         }
@@ -715,7 +1022,28 @@ impl BrowserApp {
             if reload_r.contains(mx, my) { theme.text_primary } else { theme.text_secondary },
         );
 
-        // Right Safari buttons: Share, JavaKit </>, New Tab (+)
+        // Right Safari buttons: KeySafe, Share, JavaKit </>, New Tab (+)
+        let r_ks = Self::btn_keysafe_rect(rect);
+        let host_now = keysafe::extract_host(&cur_tab.doc.url);
+        let ks_has_match = !host_now.is_empty()
+            && keysafe::entries_for_host(&host_now).is_some_and(|v| !v.is_empty());
+        if self.ks_popover_open {
+            fill_rounded_rect(canvas, r_ks.x, r_ks.y, r_ks.w, r_ks.h, 7, theme.accent.with_alpha(44));
+        } else if r_ks.contains(mx, my) {
+            fill_rounded_rect(canvas, r_ks.x, r_ks.y, r_ks.w, r_ks.h, 7, hover_bg);
+        }
+        draw_icon_key(
+            canvas,
+            r_ks.x + r_ks.w / 2,
+            r_ks.y + r_ks.h / 2,
+            if self.ks_popover_open { theme.accent } else { theme.text_secondary },
+        );
+        if self.ks_save_prompt.is_some() {
+            fill_circle_aa(canvas, r_ks.right() - 5, r_ks.y + 6, 2, Color::rgb(245, 158, 11));
+        } else if ks_has_match {
+            fill_circle_aa(canvas, r_ks.right() - 5, r_ks.y + 6, 2, Color::rgb(74, 222, 128));
+        }
+
         let r_share = Self::btn_share_rect(rect);
         let toast_active = self.copy_toast_ms > 0 && timer::uptime_ms().saturating_sub(self.copy_toast_ms) < 1600;
         if toast_active {
@@ -761,20 +1089,20 @@ impl BrowserApp {
             canvas.fill_rect(rect.x, bm_y, rect.w, BOOKMARKS_H, bm_bg);
             canvas.fill_rect(rect.x, bm_y + BOOKMARKS_H - 1, rect.w, 1, theme.divider);
 
-            for (br, label, href) in Self::bookmark_rects(rect, bm_y) {
+            for (br, label, href) in self.bookmark_rects(rect, bm_y) {
                 let active = cur_tab.doc.url == href
                     || (href.contains("youtube.com") && cur_tab.doc.url.contains("youtube.com"));
                 if active {
-                    fill_rounded_rect(canvas, br.x, br.y, br.w, br.h, 6, theme.accent.with_alpha(40));
+                    crate::liquidkit::select(canvas, "browser.bookmarks", crate::liquidkit::id_of(&href), orbyt_gfx::Rect::new(br.x, br.y, br.w, br.h), 6, theme.accent.with_alpha(40));
                 } else if br.contains(mx, my) {
                     fill_rounded_rect(canvas, br.x, br.y, br.w, br.h, 6, hover_bg);
                 }
-                draw_site_favicon(canvas, br.x + 12, br.y + 11, href, theme);
+                draw_site_favicon(canvas, br.x + 12, br.y + 11, &href, theme);
                 draw_text(
                     canvas,
                     br.x + 22,
                     br.y + 4,
-                    label,
+                    &label,
                     FontStyle::Ui12,
                     if active { theme.accent } else { theme.text_secondary },
                 );
@@ -856,11 +1184,46 @@ impl BrowserApp {
             0
         };
         let alert_h = if cur_tab.js_alert.is_some() { 34 } else { 0 };
+        let find_h = if self.find_open { 32 } else { 0 };
+        let ks_bar_h = if self.ks_save_prompt.is_some() { 38 } else { 0 };
+        if self.find_open {
+            let fy = rect.y + hdr_h + alert_h;
+            canvas.fill_rect(rect.x, fy, rect.w, 31, theme.surface_elevated);
+            canvas.fill_rect(rect.x, fy + 31, rect.w, 1, theme.divider);
+            draw_text(canvas, rect.x + 14, fy + 8, "Buscar:", FontStyle::Ui12, theme.text_secondary);
+            let qbox = Rect::new(rect.x + 70, fy + 4, (rect.w - 230).max(90), 23);
+            fill_rounded_rect(canvas, qbox.x, qbox.y, qbox.w, qbox.h, 6, theme.window_bg);
+            stroke_rounded_rect(canvas, qbox.x, qbox.y, qbox.w, qbox.h, 6, theme.accent);
+            draw_text_clipped(
+                canvas,
+                qbox.x + 8,
+                qbox.y + 4,
+                qbox.w - 16,
+                &self.find_query,
+                FontStyle::Ui12,
+                theme.text_primary,
+            );
+            let cnt = if self.find_match_count == 0 {
+                String::from("0/0")
+            } else {
+                format!("{}/{}", (self.find_match_idx % self.find_match_count) + 1, self.find_match_count)
+            };
+            draw_text(canvas, rect.right() - 148, fy + 8, &cnt, FontStyle::Ui12, theme.text_muted);
+
+            let next_r = Rect::new(rect.right() - 96, fy + 4, 52, 23);
+            fill_rounded_rect(canvas, next_r.x, next_r.y, next_r.w, next_r.h, 6, theme.window_bg);
+            stroke_rounded_rect(canvas, next_r.x, next_r.y, next_r.w, next_r.h, 6, theme.divider);
+            draw_text(canvas, next_r.x + 12, next_r.y + 4, "Sig.", FontStyle::Ui12, theme.text_primary);
+
+            let x_r = Rect::new(rect.right() - 36, fy + 4, 22, 23);
+            fill_rounded_rect(canvas, x_r.x, x_r.y, x_r.w, x_r.h, 6, theme.window_bg);
+            draw_text(canvas, x_r.x + 7, x_r.y + 4, "x", FontStyle::Ui12, theme.text_secondary);
+        }
         let vp = Rect::new(
             rect.x,
-            rect.y + hdr_h + alert_h,
+            rect.y + hdr_h + alert_h + find_h + ks_bar_h,
             rect.w,
-            (rect.h - hdr_h - con_h - alert_h).max(20),
+            (rect.h - hdr_h - con_h - alert_h - find_h - ks_bar_h).max(20),
         );
         self.last_vp.set(vp);
         let doc_h = cur_tab.doc.paint(canvas, vp, cur_tab.scroll_y as f32, ctx.cursor_blink_on) as i32;
@@ -870,7 +1233,7 @@ impl BrowserApp {
         canvas.push_clip(vp);
         if max_scr > 0 && vp.h > 40 {
             let track_h = vp.h - 12;
-            let thumb_h = ((vp.h * track_h) / total_content_h.max(1)).clamp(28, track_h);
+            let thumb_h = ((vp.h * track_h) / total_content_h.max(1)).clamp(28, (track_h).max(28));
             let thumb_y = vp.y + 6 + ((cur_tab.scroll_y.min(max_scr) * (track_h - thumb_h)) / max_scr);
             fill_rounded_rect(canvas, vp.right() - 8, thumb_y, 5, thumb_h, 2, Color::rgba(0, 0, 0, 90));
         }
@@ -983,7 +1346,7 @@ impl BrowserApp {
 
         if toast_active {
             let tw = 86;
-            let tx = (r_share.x + r_share.w / 2 - tw / 2).clamp(rect.x + 8, rect.right() - tw - 8);
+            let tx = (r_share.x + r_share.w / 2 - tw / 2).clamp(rect.x + 8, (rect.right() - tw - 8).max(rect.x + 8));
             let ty = rect.y + TOOLBAR_H + 4;
             fill_rounded_rect(
                 canvas,
@@ -998,8 +1361,16 @@ impl BrowserApp {
             draw_text(canvas, tx + 9, ty + 4, "URL copiada", FontStyle::Ui12, Color::WHITE);
         }
 
+        if let Some(ref prompt) = self.ks_save_prompt {
+            self.render_ks_save_banner(canvas, rect, hdr_h + alert_h + find_h, prompt, theme, ctx);
+        }
+
         if let Some(ref p) = self.engine_picker {
             p.render(canvas, rect, theme, mx, my);
+        }
+
+        if self.ks_popover_open {
+            self.render_ks_popover(canvas, rect, theme, ctx, mx, my);
         }
     }
 
@@ -1033,6 +1404,19 @@ impl BrowserApp {
             self.finish_engine_picker(act, ctx);
             return AppAction::None;
         }
+        if self.ks_popover_open || self.ks_save_prompt.is_some() {
+            let hits = self.ks_hits.borrow().clone();
+            for (r, hit) in hits.into_iter().rev() {
+                if r.contains(mx, my) {
+                    return self.handle_ks_hit(hit, ctx);
+                }
+            }
+            if self.ks_popover_open && !Self::btn_keysafe_rect(rect).contains(mx, my) {
+                self.ks_popover_open = false;
+                self.ks_unlock_focused = false;
+            }
+            self.ks_save_focused = false;
+        }
         // 1. Unified Toolbar interactions
         if my >= rect.y && my < rect.y + TOOLBAR_H {
             self.js_console_focused = false;
@@ -1061,6 +1445,11 @@ impl BrowserApp {
                 self.reload(ctx);
                 return AppAction::None;
             }
+            if Self::btn_star_rect(rect).contains(mx, my) {
+                self.url_focused = false;
+                self.toggle_current_bookmark();
+                return AppAction::None;
+            }
             if Self::addr_bar_rect(rect).contains(mx, my) {
                 self.url_focused = true;
                 self.url_select_all = true;
@@ -1071,6 +1460,15 @@ impl BrowserApp {
                 self.url_focused = false;
                 self.ctx_copy_url();
                 self.copy_toast_ms = timer::uptime_ms().max(1);
+                return AppAction::None;
+            }
+            if Self::btn_keysafe_rect(rect).contains(mx, my) {
+                self.url_focused = false;
+                self.url_select_all = false;
+                self.js_console_focused = false;
+                self.ks_popover_open = !self.ks_popover_open;
+                self.ks_unlock_err = "";
+                self.ks_unlock_focused = self.ks_popover_open && prefs::has_password() && !keysafe::is_unlocked();
                 return AppAction::None;
             }
             if Self::btn_js_rect(rect).contains(mx, my) {
@@ -1097,9 +1495,9 @@ impl BrowserApp {
             if my >= bm_y && my < bm_y + BOOKMARKS_H {
                 self.url_focused = false;
                 self.js_console_focused = false;
-                for (br, _, href) in Self::bookmark_rects(rect, bm_y) {
+                for (br, _, href) in self.bookmark_rects(rect, bm_y) {
                     if br.contains(mx, my) {
-                        self.navigate(href, ctx);
+                        self.navigate(&href, ctx);
                         return AppAction::None;
                     }
                 }
@@ -1161,6 +1559,22 @@ impl BrowserApp {
             }
         }
 
+        if self.find_open {
+            let alert_h = if self.tabs[self.active_tab].js_alert.is_some() { 34 } else { 0 };
+            let fy = rect.y + self.chrome_h() + alert_h;
+            if my >= fy && my < fy + 32 {
+                let next_r = Rect::new(rect.right() - 96, fy + 4, 52, 23);
+                let x_r = Rect::new(rect.right() - 36, fy + 4, 22, 23);
+                if x_r.contains(mx, my) {
+                    self.find_open = false;
+                } else if next_r.contains(mx, my) {
+                    self.find_match_idx = self.find_match_idx.wrapping_add(1);
+                    self.refresh_find(true);
+                }
+                return AppAction::None;
+            }
+        }
+
         let vp = self.last_vp.get();
         if vp.contains(mx, my) {
             let px = (mx - vp.x) as f32;
@@ -1170,6 +1584,8 @@ impl BrowserApp {
                 let tab = &self.tabs[self.active_tab];
                 tab.doc.hit(vp.w as f32, vp.h as f32, px, py, scroll_y)
             };
+            self.tabs[self.active_tab].doc.set_active(hit);
+            self.last_click = (px, py, py + scroll_y);
             if let Some(n) = hit {
                 let vid_node = self.tabs[self.active_tab]
                     .doc
@@ -1235,6 +1651,22 @@ impl BrowserApp {
                     self.reload(ctx);
                     return AppAction::None;
                 }
+                KeyCode::Char('f') | KeyCode::Char('F') => {
+                    self.find_open = !self.find_open;
+                    self.url_focused = false;
+                    self.js_console_focused = false;
+                    self.tabs[self.active_tab].doc.set_focus(None);
+                    if self.find_open && !self.find_query.is_empty() {
+                        self.refresh_find(true);
+                    }
+                    return AppAction::None;
+                }
+                KeyCode::Char('h') | KeyCode::Char('H') => {
+                    self.url_focused = false;
+                    self.js_console_focused = false;
+                    self.navigate("orbyt://history", ctx);
+                    return AppAction::None;
+                }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
                     self.copy_to_clipboard();
                     return AppAction::None;
@@ -1263,6 +1695,55 @@ impl BrowserApp {
                 }
                 _ => {}
             }
+        }
+
+        if self.ks_popover_open && self.ks_unlock_focused {
+            match key.code {
+                KeyCode::Escape => {
+                    self.ks_popover_open = false;
+                    self.ks_unlock_focused = false;
+                }
+                KeyCode::Backspace => {
+                    self.ks_unlock_input.pop();
+                    self.ks_unlock_err = "";
+                }
+                KeyCode::Enter => {
+                    let _ = self.handle_ks_hit(KsBrowserHit::PopoverUnlock, ctx);
+                }
+                KeyCode::Char(c) if !key.ctrl && !key.alt && !c.is_control() && self.ks_unlock_input.len() < 64 => {
+                    self.ks_unlock_input.push(c);
+                    self.ks_unlock_err = "";
+                }
+                _ => {}
+            }
+            return AppAction::None;
+        }
+
+        if self.ks_save_prompt.is_some() && self.ks_save_focused {
+            match key.code {
+                KeyCode::Escape => {
+                    self.ks_save_focused = false;
+                }
+                KeyCode::Backspace => {
+                    if let Some(p) = self.ks_save_prompt.as_mut() {
+                        p.os_pass.pop();
+                        p.err = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let _ = self.handle_ks_hit(KsBrowserHit::BannerSave, ctx);
+                }
+                KeyCode::Char(c) if !key.ctrl && !key.alt && !c.is_control() => {
+                    if let Some(p) = self.ks_save_prompt.as_mut() {
+                        if p.os_pass.len() < 64 {
+                            p.os_pass.push(c);
+                            p.err = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return AppAction::None;
         }
 
         if self.url_focused {
@@ -1331,6 +1812,35 @@ impl BrowserApp {
                 _ => {}
             }
             return AppAction::None;
+        }
+
+        if self.find_open && !self.js_console_focused {
+            match key.code {
+                KeyCode::Escape => {
+                    self.find_open = false;
+                    return AppAction::None;
+                }
+                KeyCode::Backspace => {
+                    self.find_query.pop();
+                    self.find_match_idx = 0;
+                    self.refresh_find(true);
+                    return AppAction::None;
+                }
+                KeyCode::Enter => {
+                    self.find_match_idx = self.find_match_idx.wrapping_add(1);
+                    self.refresh_find(true);
+                    return AppAction::None;
+                }
+                KeyCode::Char(c) if !key.ctrl && !key.alt && !c.is_control() => {
+                    if self.find_query.len() < 48 {
+                        self.find_query.push(c);
+                        self.find_match_idx = 0;
+                        self.refresh_find(true);
+                    }
+                    return AppAction::None;
+                }
+                _ => {}
+            }
         }
 
         if self.js_console_open && self.js_console_focused {
@@ -1432,6 +1942,7 @@ impl BrowserApp {
                     }
                 }
                 if submit {
+                    self.maybe_prompt_save_password(Some(n));
                     self.submit_form_of(n, ctx);
                 }
                 return AppAction::None;
@@ -1457,17 +1968,75 @@ impl BrowserApp {
     pub fn is_loading(&self) -> bool {
         let tab = &self.tabs[self.active_tab];
         let doc = &tab.doc;
-        doc.has_pending_images() || doc.has_playing_video() || tab.js.has_timers() || !doc.pending_scripts.is_empty()
+        doc.has_pending_images()
+            || doc.has_playing_video()
+            || tab.js.has_timers()
+            || !doc.pending_scripts.is_empty()
+            || self.pending_pages.iter().any(|p| p.tab == self.active_tab && p.id == tab.load_id)
+            || self.pending_images.iter().any(|p| p.tab == self.active_tab && p.page_id == tab.load_id)
     }
 
     pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.pending_pages.len() {
+            let page = self.pending_pages[i].result.lock().take();
+            if let Some(page) = page {
+                let pending = self.pending_pages.remove(i);
+                if let Some(tab) = self.tabs.get_mut(pending.tab) {
+                    if tab.load_id == pending.id {
+                        tab.doc = page;
+                        tab.run_page_scripts();
+                        record_history(&tab.doc.url, &tab.doc.title);
+                        if pending.tab == self.active_tab {
+                            self.sync_url_bar();
+                        }
+                        changed = true;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        let mut i = 0;
+        while i < self.pending_images.len() {
+            let image = self.pending_images[i].result.lock().take();
+            if let Some(image) = image {
+                let pending = self.pending_images.remove(i);
+                if let Some(tab) = self.tabs.get_mut(pending.tab) {
+                    if tab.load_id == pending.page_id {
+                        changed |= tab.doc.finish_image_request(pending.url, image);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        // Keep image downloads off the UI thread too. A few workers provide progressive loading
+        // without letting a large page create an unbounded number of kernel threads.
+        while self.pending_images.len() < crate::apps::browser_engine::IMAGE_WORKERS {
+            let tab_index = self.active_tab;
+            let Some(url) = self.tabs[tab_index].doc.take_image_request() else { break };
+            let page_id = self.tabs[tab_index].load_id;
+            let result = Arc::new(SpinLock::new(None));
+            let worker_result = result.clone();
+            let worker_url = url.clone();
+            if thread::spawn("orbit-imagen-web", move || {
+                let image = crate::apps::browser_engine::fetch_image_abs(&worker_url);
+                *worker_result.lock() = Some(image);
+            }).is_ok() {
+                self.pending_images.push(PendingImageLoad { tab: tab_index, page_id, url, result });
+            } else {
+                self.tabs[tab_index].doc.finish_image_request(url, None);
+                changed = true;
+                break;
+            }
+        }
+
         let max_s = self.max_scroll.get();
         let tab = &mut self.tabs[self.active_tab];
-        let img_changed = if tab.doc.has_pending_images() {
-            tab.doc.pump_images(&NetFetcher, 4)
-        } else {
-            false
-        };
         let vid_changed = tab.doc.tick_videos();
         // JavaScript: due timers / animation frames, then scripts inserted at runtime
         let gen0 = tab.doc.gen;
@@ -1497,7 +2066,83 @@ impl BrowserApp {
             self.timer_nav = Some(u);
             js_changed = true;
         }
-        img_changed || vid_changed || js_changed
+        changed || vid_changed || js_changed
+    }
+
+    /// Pointer moved (no button held) to (mx, my): updates :hover and fires
+    /// mouseover / mouseout / mouseenter / mouseleave / mousemove. True if a repaint is needed.
+    pub fn on_hover(&mut self, mx: i32, my: i32) -> bool {
+        let vp = self.last_vp.get();
+        let tab = &mut self.tabs[self.active_tab];
+        let scroll_y = tab.scroll_y as f32;
+        let (px, py) = ((mx - vp.x) as f32, (my - vp.y) as f32);
+        let hit = if vp.contains(mx, my) { tab.doc.hit(vp.w as f32, vp.h as f32, px, py, scroll_y) } else { None };
+        let gen0 = tab.doc.gen;
+        let prev = tab.doc.hovered;
+        let mut changed = tab.doc.set_hover(hit);
+        let now = tab.doc.hovered;
+        if !vp.contains(mx, my) && prev.is_none() {
+            return changed;
+        }
+        let coords = [
+            ("clientX", JsVal::Num(px as f64)),
+            ("clientY", JsVal::Num(py as f64)),
+            ("pageX", JsVal::Num(px as f64)),
+            ("pageY", JsVal::Num((py + scroll_y) as f64)),
+            ("screenX", JsVal::Num(mx as f64)),
+            ("screenY", JsVal::Num(my as f64)),
+            ("x", JsVal::Num(px as f64)),
+            ("y", JsVal::Num(py as f64)),
+            ("button", JsVal::Num(0.0)),
+            ("buttons", JsVal::Num(0.0)),
+        ];
+        let ids_of = |doc: &crate::web::Page, n: usize| -> Vec<String> { doc.ancestors(n).iter().map(|a| format!("__o{}", a)).collect() };
+        if prev != now {
+            let old_chain: Vec<usize> = prev.map(|p| tab.doc.ancestors(p)).unwrap_or_default();
+            let new_chain: Vec<usize> = now.map(|p| tab.doc.ancestors(p)).unwrap_or_default();
+            if let Some(p) = prev {
+                if p < tab.doc.dom.nodes.len() {
+                    let ids = ids_of(&tab.doc, p);
+                    tab.js.dispatch_event(&ids, "pointerout", &coords, &mut tab.doc);
+                    tab.js.dispatch_event(&ids, "mouseout", &coords, &mut tab.doc);
+                }
+            }
+            // leave events (no bubbling) for nodes no longer under the pointer, innermost first
+            for &a in old_chain.iter().filter(|a| !new_chain.contains(a)) {
+                if a < tab.doc.dom.nodes.len() {
+                    let ids = alloc::vec![format!("__o{}", a)];
+                    tab.js.dispatch_event(&ids, "pointerleave", &coords, &mut tab.doc);
+                    tab.js.dispatch_event(&ids, "mouseleave", &coords, &mut tab.doc);
+                }
+            }
+            if let Some(n) = now {
+                let ids = ids_of(&tab.doc, n);
+                tab.js.dispatch_event(&ids, "pointerover", &coords, &mut tab.doc);
+                tab.js.dispatch_event(&ids, "mouseover", &coords, &mut tab.doc);
+            }
+            // enter events, outermost first
+            for &a in new_chain.iter().rev().filter(|a| !old_chain.contains(a)) {
+                let ids = alloc::vec![format!("__o{}", a)];
+                tab.js.dispatch_event(&ids, "pointerenter", &coords, &mut tab.doc);
+                tab.js.dispatch_event(&ids, "mouseenter", &coords, &mut tab.doc);
+            }
+        }
+        if let Some(n) = now {
+            let ids = ids_of(&tab.doc, n);
+            tab.js.dispatch_event(&ids, "pointermove", &coords, &mut tab.doc);
+            tab.js.dispatch_event(&ids, "mousemove", &coords, &mut tab.doc);
+        }
+        if let Some(a) = tab.js.take_alert() {
+            tab.js_alert = Some(a);
+            changed = true;
+        }
+        changed || tab.doc.gen != gen0
+    }
+
+    /// Mouse button released: clears :active.
+    pub fn on_mouse_up(&mut self) {
+        let tab = &mut self.tabs[self.active_tab];
+        tab.doc.set_active(None);
     }
 
     fn run_js(&mut self, code: &str) {
@@ -1561,10 +2206,24 @@ impl BrowserApp {
         {
             let ids: Vec<String> = chain.iter().map(|a| format!("__o{}", a)).collect();
             let tab = &mut self.tabs[self.active_tab];
+            let (cx, cy, pgy) = self.last_click;
+            let coords = [
+                ("clientX", JsVal::Num(cx as f64)),
+                ("clientY", JsVal::Num(cy as f64)),
+                ("pageX", JsVal::Num(cx as f64)),
+                ("pageY", JsVal::Num(pgy as f64)),
+                ("x", JsVal::Num(cx as f64)),
+                ("y", JsVal::Num(cy as f64)),
+                ("offsetX", JsVal::Num(cx as f64)),
+                ("offsetY", JsVal::Num(cy as f64)),
+                ("button", JsVal::Num(0.0)),
+                ("buttons", JsVal::Num(1.0)),
+                ("detail", JsVal::Num(1.0)),
+            ];
             for ev in ["pointerdown", "mousedown", "pointerup", "mouseup"] {
-                tab.js.dispatch_event(&ids, ev, &[], &mut tab.doc);
+                tab.js.dispatch_event(&ids, ev, &coords, &mut tab.doc);
             }
-            if tab.js.dispatch_event(&ids, "click", &[], &mut tab.doc) {
+            if tab.js.dispatch_event(&ids, "click", &coords, &mut tab.doc) {
                 cancel_default = true;
             }
             if let Some(al) = tab.js.take_alert() {
@@ -1657,10 +2316,11 @@ impl BrowserApp {
             if let Some(frag) = href.strip_prefix('#') {
                 let vp = self.last_vp.get();
                 let tab = &mut self.tabs[self.active_tab];
+                tab.doc.set_target_fragment(frag);
                 if frag.is_empty() {
                     tab.scroll_y = 0;
                 } else if let Some(y) = tab.doc.anchor_y(vp.w as f32, vp.h as f32, frag) {
-                    tab.scroll_y = (y as i32).clamp(0, self.max_scroll.get().max(y as i32));
+                    tab.scroll_y = (y as i32).clamp(0, (self.max_scroll.get().max(y as i32)).max(0));
                 }
                 return;
             }
@@ -1673,17 +2333,455 @@ impl BrowserApp {
         let is_submit = (tag == "button" && (ty.is_empty() || ty == "submit")) || (tag == "input" && (ty == "submit" || ty == "image"));
         let btn = if is_submit { Some(target) } else { chain.iter().copied().find(|&a| doc.dom.tag(a) == "button" && matches!(doc.dom.attr(a, "type").unwrap_or("submit"), "submit")) };
         if let Some(b) = btn {
-            if doc.form_of(b).is_some() {
+            self.maybe_prompt_save_password(Some(b));
+            if self.tabs[self.active_tab].doc.form_of(b).is_some() {
                 self.submit_form_of(b, ctx);
             }
+        } else if tag == "button" || (tag == "input" && ty == "button") {
+            self.maybe_prompt_save_password(Some(target));
         }
+    }
+
+    fn ks_hit(&self, r: Rect, hit: KsBrowserHit) {
+        self.ks_hits.borrow_mut().push((r, hit));
+    }
+
+    fn maybe_prompt_save_password(&mut self, near: Option<usize>) {
+        if !prefs::has_password() {
+            return;
+        }
+        let tab = &self.tabs[self.active_tab];
+        let host = keysafe::extract_host(&tab.doc.url);
+        if host.is_empty() {
+            return;
+        }
+        let Some((user, pass)) = extract_page_credentials(&tab.doc, near) else {
+            return;
+        };
+        if keysafe::has_exact_entry(&host, &user, &pass) {
+            return;
+        }
+        self.ks_save_prompt = Some(KsSavePrompt {
+            host,
+            url: tab.doc.url.clone(),
+            username: user,
+            password: pass,
+            os_pass: String::new(),
+            err: None,
+        });
+        self.ks_save_focused = false;
+    }
+
+    fn handle_ks_hit(&mut self, hit: KsBrowserHit, _ctx: &AppContext) -> AppAction {
+        match hit {
+            KsBrowserHit::BannerInput => {
+                self.ks_save_focused = true;
+                self.url_focused = false;
+                self.js_console_focused = false;
+            }
+            KsBrowserHit::BannerDismiss => {
+                self.ks_save_prompt = None;
+                self.ks_save_focused = false;
+            }
+            KsBrowserHit::BannerSave => {
+                if let Some(mut p) = self.ks_save_prompt.take() {
+                    let res = if keysafe::is_unlocked() {
+                        keysafe::upsert_entry(
+                            EntryKind::Web,
+                            &p.host,
+                            &p.url,
+                            &p.username,
+                            &p.password,
+                            "",
+                            "Orbit",
+                        )
+                    } else {
+                        keysafe::save_with_password(
+                            &p.os_pass,
+                            EntryKind::Web,
+                            &p.host,
+                            &p.url,
+                            &p.username,
+                            &p.password,
+                            "",
+                            "Orbit",
+                        )
+                    };
+                    if let Err(e) = res {
+                        p.os_pass.clear();
+                        p.err = Some(e);
+                        self.ks_save_prompt = Some(p);
+                        self.ks_save_focused = true;
+                    } else {
+                        self.ks_save_focused = false;
+                        crate::notifications::push_with_action(
+                            "orbit_keysafe",
+                            "Orbit · Llavero",
+                            "Contraseña guardada",
+                            &format!("Credencial de {} cifrada en Llavero.", p.host),
+                            crate::notifications::NotifKind::Success,
+                            Some(AppId::Vault),
+                            None,
+                        );
+                    }
+                }
+            }
+            KsBrowserHit::PopoverInput => {
+                self.ks_unlock_focused = true;
+                self.url_focused = false;
+                self.js_console_focused = false;
+            }
+            KsBrowserHit::PopoverUnlock => {
+                let pass = core::mem::take(&mut self.ks_unlock_input);
+                match keysafe::unlock(&pass) {
+                    Ok(()) => {
+                        self.ks_unlock_err = "";
+                        self.ks_unlock_focused = false;
+                    }
+                    Err(e) => {
+                        self.ks_unlock_err = e;
+                        self.ks_unlock_focused = true;
+                    }
+                }
+            }
+            KsBrowserHit::PopoverFill(id) => {
+                if let Some(entries) = keysafe::list_entries() {
+                    if let Some(e) = entries.into_iter().find(|x| x.id == id) {
+                        let tab = &mut self.tabs[self.active_tab];
+                        autofill_page_credentials(tab, &e.username, &e.password);
+                    }
+                }
+                self.ks_popover_open = false;
+                self.ks_unlock_focused = false;
+            }
+            KsBrowserHit::PopoverSaveCurrent => {
+                self.maybe_prompt_save_password(None);
+                self.ks_popover_open = false;
+            }
+            KsBrowserHit::PopoverOpenApp => {
+                self.ks_popover_open = false;
+                self.ks_unlock_focused = false;
+                return AppAction::OpenApp(AppId::Vault);
+            }
+        }
+        AppAction::None
+    }
+
+    fn render_ks_save_banner(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        top_y: i32,
+        prompt: &KsSavePrompt,
+        theme: &Theme,
+        ctx: &AppContext,
+    ) {
+        let r = Rect::new(rect.x + 12, rect.y + top_y + 4, (rect.w - 24).max(200), 30);
+        fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 8, theme.surface_elevated);
+        stroke_rounded_rect(
+            canvas,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            8,
+            if prompt.err.is_some() { Color::rgb(248, 113, 113) } else { theme.accent.with_alpha(180) },
+        );
+
+        let unlocked = keysafe::is_unlocked();
+        let right_reserved = if unlocked { 164 } else { 300 };
+        let label = if let Some(err) = prompt.err {
+            format!("Llavero: {}", err)
+        } else if prompt.username.is_empty() {
+            format!("Llavero: ¿Guardar contraseña para {}?", prompt.host)
+        } else {
+            format!("Llavero: ¿Guardar clave de {} ({})?", prompt.host, prompt.username)
+        };
+        draw_text_clipped(
+            canvas,
+            r.x + 10,
+            r.y + 8,
+            (r.w - right_reserved - 16).max(60),
+            &label,
+            FontStyle::Ui12,
+            if prompt.err.is_some() { Color::rgb(248, 113, 113) } else { theme.text_primary },
+        );
+
+        let dis_r = Rect::new(r.right() - 74, r.y + 4, 68, 22);
+        fill_rounded_rect(canvas, dis_r.x, dis_r.y, dis_r.w, dis_r.h, 6, theme.divider);
+        let dw = measure_text("Ahora no", FontStyle::Ui12).0;
+        draw_text(canvas, dis_r.x + (dis_r.w - dw) / 2, dis_r.y + 4, "Ahora no", FontStyle::Ui12, theme.text_primary);
+        self.ks_hit(dis_r, KsBrowserHit::BannerDismiss);
+
+        if unlocked {
+            let save_r = Rect::new(dis_r.x - 82, r.y + 4, 76, 22);
+            fill_rounded_rect(canvas, save_r.x, save_r.y, save_r.w, save_r.h, 6, theme.accent);
+            let sw = measure_text("Guardar", FontStyle::Ui12).0;
+            draw_text(canvas, save_r.x + (save_r.w - sw) / 2, save_r.y + 4, "Guardar", FontStyle::Ui12, Color::WHITE);
+            self.ks_hit(save_r, KsBrowserHit::BannerSave);
+        } else {
+            let save_r = Rect::new(dis_r.x - 100, r.y + 4, 94, 22);
+            fill_rounded_rect(canvas, save_r.x, save_r.y, save_r.w, save_r.h, 6, theme.accent);
+            let sw = measure_text("Desbl. y guardar", FontStyle::Ui12).0.min(save_r.w - 6);
+            draw_text_clipped(canvas, save_r.x + (save_r.w - sw) / 2, save_r.y + 4, save_r.w - 6, "Desbl. y guardar", FontStyle::Ui12, Color::WHITE);
+            self.ks_hit(save_r, KsBrowserHit::BannerSave);
+
+            let inp_r = Rect::new(save_r.x - 126, r.y + 4, 120, 22);
+            fill_rounded_rect(canvas, inp_r.x, inp_r.y, inp_r.w, inp_r.h, 6, theme.window_bg);
+            stroke_rounded_rect(
+                canvas,
+                inp_r.x,
+                inp_r.y,
+                inp_r.w,
+                inp_r.h,
+                6,
+                if self.ks_save_focused { theme.accent } else { theme.divider },
+            );
+            let dots = "•".repeat(prompt.os_pass.chars().count());
+            let shown = if dots.is_empty() { "Contraseña OS" } else { dots.as_str() };
+            draw_text_clipped(
+                canvas,
+                inp_r.x + 6,
+                inp_r.y + 4,
+                inp_r.w - 12,
+                shown,
+                FontStyle::Ui12,
+                if dots.is_empty() { theme.text_muted } else { theme.text_primary },
+            );
+            if self.ks_save_focused && ctx.cursor_blink_on {
+                let tw = if dots.is_empty() { 0 } else { measure_text(&dots, FontStyle::Ui12).0.min(inp_r.w - 12) };
+                canvas.fill_rect(inp_r.x + 6 + tw + 1, inp_r.y + 4, 2, 14, theme.accent);
+            }
+            self.ks_hit(inp_r, KsBrowserHit::BannerInput);
+        }
+    }
+
+    fn render_ks_popover(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        theme: &Theme,
+        ctx: &AppContext,
+        mx: i32,
+        my: i32,
+    ) {
+        let cur_tab = &self.tabs[self.active_tab];
+        let host = keysafe::extract_host(&cur_tab.doc.url);
+        let has_pw = prefs::has_password();
+        let unlocked = keysafe::is_unlocked();
+        let matches = if unlocked && !host.is_empty() {
+            keysafe::entries_for_host(&host).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let can_save_cur = unlocked && !host.is_empty() && extract_page_credentials(&cur_tab.doc, None).is_some();
+
+        let pw = 304;
+        let ph = if !has_pw {
+            116
+        } else if !unlocked {
+            162
+        } else {
+            let list_h = (matches.len().min(4) as i32) * 38;
+            let base = 96 + if list_h > 0 { list_h } else { 30 };
+            base + if can_save_cur { 34 } else { 0 }
+        };
+        let anchor = Self::btn_keysafe_rect(rect);
+        let px = (anchor.right() - pw).clamp(rect.x + 8, (rect.right() - pw - 8).max(rect.x + 8));
+        let py = rect.y + TOOLBAR_H + 4;
+        let card = Rect::new(px, py, pw, ph);
+
+        fill_rounded_rect(canvas, card.x + 2, card.y + 4, card.w, card.h, 12, Color::rgba(0, 0, 0, 95));
+        fill_rounded_rect(canvas, card.x, card.y, card.w, card.h, 12, theme.window_bg);
+        stroke_rounded_rect(canvas, card.x, card.y, card.w, card.h, 12, theme.divider);
+
+        let title = if host.is_empty() {
+            String::from("Llavero")
+        } else {
+            format!("Llavero • {}", host)
+        };
+        draw_text_clipped(canvas, card.x + 14, card.y + 12, card.w - 28, &title, FontStyle::Ui14Bold, theme.text_primary);
+        canvas.fill_rect(card.x + 12, card.y + 36, card.w - 24, 1, theme.divider);
+
+        let mut cy = card.y + 44;
+        if !has_pw {
+            draw_text_clipped(
+                canvas,
+                card.x + 14,
+                cy,
+                card.w - 28,
+                "Configura tu contraseña en Ajustes → Seguridad.",
+                FontStyle::Ui12,
+                theme.text_secondary,
+            );
+        } else if !unlocked {
+            draw_text(canvas, card.x + 14, cy, "Introduce tu contraseña de OrbytOS:", FontStyle::Ui12, theme.text_secondary);
+            cy += 20;
+            let inp_r = Rect::new(card.x + 14, cy, card.w - 28, 28);
+            fill_rounded_rect(canvas, inp_r.x, inp_r.y, inp_r.w, inp_r.h, 7, theme.surface_elevated);
+            stroke_rounded_rect(
+                canvas,
+                inp_r.x,
+                inp_r.y,
+                inp_r.w,
+                inp_r.h,
+                7,
+                if self.ks_unlock_focused { theme.accent } else { theme.divider },
+            );
+            let dots = "•".repeat(self.ks_unlock_input.chars().count());
+            let shown = if dots.is_empty() { "Contraseña" } else { dots.as_str() };
+            draw_text_clipped(
+                canvas,
+                inp_r.x + 8,
+                inp_r.y + 7,
+                inp_r.w - 16,
+                shown,
+                FontStyle::Ui12,
+                if dots.is_empty() { theme.text_muted } else { theme.text_primary },
+            );
+            if self.ks_unlock_focused && ctx.cursor_blink_on {
+                let tw = if dots.is_empty() { 0 } else { measure_text(&dots, FontStyle::Ui12).0.min(inp_r.w - 16) };
+                canvas.fill_rect(inp_r.x + 8 + tw + 1, inp_r.y + 6, 2, 16, theme.accent);
+            }
+            self.ks_hit(inp_r, KsBrowserHit::PopoverInput);
+            cy += 34;
+
+            let btn_r = Rect::new(card.x + 14, cy, card.w - 28, 26);
+            fill_rounded_rect(canvas, btn_r.x, btn_r.y, btn_r.w, btn_r.h, 7, theme.accent);
+            let bw = measure_text("Desbloquear Llavero", FontStyle::Ui12).0;
+            draw_text(canvas, btn_r.x + (btn_r.w - bw) / 2, btn_r.y + 6, "Desbloquear Llavero", FontStyle::Ui12, Color::WHITE);
+            self.ks_hit(btn_r, KsBrowserHit::PopoverUnlock);
+
+            if !self.ks_unlock_err.is_empty() {
+                draw_text_clipped(canvas, card.x + 14, cy + 30, card.w - 28, self.ks_unlock_err, FontStyle::Ui12, Color::rgb(248, 113, 113));
+            }
+        } else {
+            if matches.is_empty() {
+                let msg = if host.is_empty() {
+                    "Abre un sitio web para autocompletar"
+                } else {
+                    "Sin claves guardadas para este sitio"
+                };
+                draw_text_clipped(canvas, card.x + 14, cy + 4, card.w - 28, msg, FontStyle::Ui12, theme.text_muted);
+                cy += 30;
+            } else {
+                for e in matches.iter().take(4) {
+                    let rr = Rect::new(card.x + 10, cy, card.w - 20, 34);
+                    if rr.contains(mx, my) {
+                        fill_rounded_rect(canvas, rr.x, rr.y, rr.w, rr.h, 7, theme.accent.with_alpha(38));
+                    } else {
+                        fill_rounded_rect(canvas, rr.x, rr.y, rr.w, rr.h, 7, theme.surface_elevated);
+                    }
+                    let u_lbl = if e.username.is_empty() { "(sin usuario)" } else { e.username.as_str() };
+                    draw_text_clipped(canvas, rr.x + 10, rr.y + 4, rr.w - 90, &e.service, FontStyle::Ui12, theme.text_primary);
+                    draw_text_clipped(canvas, rr.x + 10, rr.y + 18, rr.w - 90, u_lbl, FontStyle::Ui12, theme.text_secondary);
+                    let fill_txt = "Rellenar";
+                    let fw = measure_text(fill_txt, FontStyle::Ui12).0;
+                    draw_text(canvas, rr.right() - fw - 10, rr.y + 10, fill_txt, FontStyle::Ui12, theme.accent);
+                    self.ks_hit(rr, KsBrowserHit::PopoverFill(e.id));
+                    cy += 38;
+                }
+            }
+            if can_save_cur {
+                let sv_r = Rect::new(card.x + 14, cy, card.w - 28, 26);
+                fill_rounded_rect(canvas, sv_r.x, sv_r.y, sv_r.w, sv_r.h, 7, theme.accent.with_alpha(34));
+                stroke_rounded_rect(canvas, sv_r.x, sv_r.y, sv_r.w, sv_r.h, 7, theme.accent.with_alpha(150));
+                let sl = "Guardar contraseña de esta página";
+                let sw = measure_text(sl, FontStyle::Ui12).0;
+                draw_text(canvas, sv_r.x + (sv_r.w - sw) / 2, sv_r.y + 6, sl, FontStyle::Ui12, theme.accent);
+                self.ks_hit(sv_r, KsBrowserHit::PopoverSaveCurrent);
+            }
+        }
+
+        let open_r = Rect::new(card.x + 14, card.bottom() - 34, card.w - 28, 24);
+        fill_rounded_rect(canvas, open_r.x, open_r.y, open_r.w, open_r.h, 7, theme.surface_elevated);
+        stroke_rounded_rect(canvas, open_r.x, open_r.y, open_r.w, open_r.h, 7, theme.divider);
+        let ol = "Abrir Llavero";
+        let ow = measure_text(ol, FontStyle::Ui12).0;
+        draw_text(canvas, open_r.x + (open_r.w - ow) / 2, open_r.y + 5, ol, FontStyle::Ui12, theme.text_primary);
+        self.ks_hit(open_r, KsBrowserHit::PopoverOpenApp);
     }
 
     pub fn on_scroll(&mut self, delta: i32) {
         let max_s = self.max_scroll.get();
         let tab = &mut self.tabs[self.active_tab];
-        tab.scroll_y = (tab.scroll_y + delta * 60).clamp(0, max_s);
+        tab.scroll_y = (tab.scroll_y + delta * 60).clamp(0, (max_s).max(0));
     }
+}
+
+fn find_credential_nodes(doc: &HtmlDoc, near: Option<usize>) -> (Option<usize>, Option<usize>) {
+    let scope = near.and_then(|n| doc.form_of(n)).unwrap_or(doc.dom.html);
+    let inputs = doc.dom.find_all(scope, &|d: &crate::web::dom::Dom, x| d.tag(x) == "input");
+    let pass_node = inputs.iter().copied().find(|&x| {
+        doc.dom
+            .attr(x, "type")
+            .unwrap_or("")
+            .eq_ignore_ascii_case("password")
+    });
+    let Some(pw_n) = pass_node else {
+        return (None, None);
+    };
+    let mut best_user: Option<(i32, usize)> = None;
+    for &x in &inputs {
+        if x == pw_n {
+            break;
+        }
+        let ty = doc.dom.attr(x, "type").unwrap_or("").to_ascii_lowercase();
+        if !matches!(ty.as_str(), "" | "text" | "email" | "tel" | "search") {
+            continue;
+        }
+        let mut score = 1i32;
+        if ty == "email" {
+            score += 4;
+        }
+        for attr in ["name", "id", "autocomplete", "placeholder"] {
+            if let Some(v) = doc.dom.attr(x, attr) {
+                let vl = v.to_ascii_lowercase();
+                if vl.contains("mail") || vl.contains("user") || vl.contains("login") || vl.contains("correo") || vl.contains("usuario") {
+                    score += 5;
+                }
+            }
+        }
+        if best_user.map_or(true, |(s, _)| score >= s) {
+            best_user = Some((score, x));
+        }
+    }
+    (best_user.map(|(_, n)| n), Some(pw_n))
+}
+
+fn extract_page_credentials(doc: &HtmlDoc, near: Option<usize>) -> Option<(String, String)> {
+    let (user_n, pass_n) = find_credential_nodes(doc, near);
+    let pw_n = pass_n?;
+    let pass = doc.value_of(pw_n);
+    if pass.is_empty() {
+        return None;
+    }
+    let user = user_n.map(|u| doc.value_of(u)).unwrap_or_default();
+    Some((String::from(user.trim()), pass))
+}
+
+fn autofill_page_credentials(tab: &mut BrowserTab, username: &str, password: &str) -> bool {
+    let (user_n, pass_n) = find_credential_nodes(&tab.doc, None);
+    let mut filled = false;
+    if let Some(un) = user_n {
+        if !username.is_empty() {
+            tab.doc.set_value(un, String::from(username));
+            let ids: Vec<String> = tab.doc.ancestors(un).iter().map(|a| format!("__o{}", a)).collect();
+            tab.js.dispatch_event(&ids, "input", &[], &mut tab.doc);
+            tab.js.dispatch_event(&ids, "change", &[], &mut tab.doc);
+            filled = true;
+        }
+    }
+    if let Some(pn) = pass_n {
+        if !password.is_empty() {
+            tab.doc.set_value(pn, String::from(password));
+            let ids: Vec<String> = tab.doc.ancestors(pn).iter().map(|a| format!("__o{}", a)).collect();
+            tab.js.dispatch_event(&ids, "input", &[], &mut tab.doc);
+            tab.js.dispatch_event(&ids, "change", &[], &mut tab.doc);
+            filled = true;
+        }
+    }
+    filled
 }
 
 #[allow(dead_code)]
@@ -1796,6 +2894,13 @@ fn draw_icon_home(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
     canvas.fill_rect_alpha(cx - 1, cy + 1, 3, 1, color);
 }
 
+fn draw_icon_key(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
+    stroke_circle_subpixel(canvas, (cx - 3) * 16 + 8, cy * 16 + 8, 3 * 16, 11, color);
+    draw_line_aa(canvas, cx, cy, cx + 6, cy, 20, color);
+    draw_line_aa(canvas, cx + 3, cy, cx + 3, cy + 3, 18, color);
+    draw_line_aa(canvas, cx + 6, cy, cx + 6, cy + 3, 18, color);
+}
+
 fn draw_icon_lock(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
     stroke_arc_aa(canvas, cx, cy - 2, 3, 10, false, true, color);
     fill_rounded_rect(canvas, cx - 4, cy - 1, 9, 6, 2, color);
@@ -1841,6 +2946,18 @@ fn draw_icon_code(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
 fn draw_icon_plus(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
     draw_line_aa(canvas, cx - 5, cy, cx + 5, cy, 22, color);
     draw_line_aa(canvas, cx, cy - 5, cx, cy + 5, 22, color);
+}
+
+fn draw_icon_star(canvas: &mut Canvas, cx: i32, cy: i32, filled: bool, color: Color) {
+    let arms = [(0, -5), (5, -1), (3, 5), (-3, 5), (-5, -1)];
+    for i in 0..5 {
+        let (x0, y0) = arms[i];
+        let (x1, y1) = arms[(i + 2) % 5];
+        draw_line_aa(canvas, cx + x0, cy + y0, cx + x1, cy + y1, 16, color);
+    }
+    if filled {
+        fill_circle_aa(canvas, cx, cy, 2, color);
+    }
 }
 
 fn draw_icon_close_x(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {

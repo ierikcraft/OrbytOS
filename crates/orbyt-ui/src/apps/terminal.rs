@@ -9,11 +9,15 @@ use orbyt_gfx::{Canvas, Color, Rect};
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
 use orbyt_kernel::{fs, io, memory, net, pci, persist, power, rtc, task, timer};
 
+use crate::appcheck;
+use crate::appcheck_model;
 use crate::apps::{craft, dolphin, oreo, shell, AppAction, AppContext, AppId};
 use crate::file_picker::{FilePickerModal, PickerResult};
 use crate::i18n::Language;
+use crate::keysign;
 use crate::orp::{self, AppInstallModal, InstallModalResult};
 use crate::orbytscript;
+use crate::prefs;
 use crate::theme::{Theme, ThemeMode};
 
 #[derive(Clone)]
@@ -46,6 +50,8 @@ pub struct TerminalApp {
     hist_idx: Option<usize>,
     scroll_offset: usize,
     rion_link: Option<crate::rion::LinkRequest>,
+    /// The local AI is answering `rion ask`.
+    rion_waiting: bool,
     from_app_console: bool,
     last_rect: Cell<Rect>,
     install_modal: Option<AppInstallModal>,
@@ -70,8 +76,8 @@ pub struct TerminalApp {
 /// Commands implemented directly by the terminal (used by `which` and Tab completion).
 pub const BUILTINS: &[&str] = &[
     "help", "clear", "rion", "uname", "neofetch", "sysinfo", "pwd", "cd", "mv", "write", "tree", "ps", "kill", "mem", "lspci", "cpu",
-    "uptime", "ifconfig", "net", "dhcp", "ip", "ping", "nslookup", "curl", "dolphin", "install", "lang", "theme", "open", "kit", "reboot", "shutdown",
-    "poweroff", "source", "repeat", "exit", "ring3", "ejecutar", "hilos", "nvme", "usb", "lsusb",
+    "uptime", "ifconfig", "net", "dhcp", "ip", "ping", "nslookup", "ntp", "curl", "dolphin", "keysign", "appcheck", "install", "lang", "theme", "open", "kit", "reboot", "shutdown",
+    "poweroff", "source", "repeat", "exit", "ring3", "ejecutar", "hilos", "nvme", "usb", "lsusb", "dmesg", "diag",
 ];
 
 impl Drop for TerminalApp {
@@ -96,6 +102,7 @@ impl TerminalApp {
             hist_idx: None,
             scroll_offset: 0,
             rion_link: None,
+            rion_waiting: false,
             from_app_console: false,
             last_rect: Cell::new(Rect::new(0, 0, 0, 0)),
             install_modal: None,
@@ -160,9 +167,23 @@ impl TerminalApp {
         }
     }
 
+    /// Each terminal has its own conversation with the local AI.
+    fn rion_session(&self) -> u64 {
+        0x7E57_0000_0000_0000 ^ self as *const Self as u64
+    }
+
     pub fn tick(&mut self) -> bool {
         let now = timer::uptime_ms();
         let mut dirty = false;
+        if self.rion_waiting {
+            if let Some(answer) = crate::rion::take_local(self.rion_session()) {
+                self.rion_waiting = false;
+                for line in answer.lines() {
+                    self.push_plain(Color::rgb(170, 200, 255), format!("RionAI: {}", line));
+                }
+                dirty = true;
+            }
+        }
         if self.cam_active && now.saturating_sub(self.cam_last_poll_ms) >= 120 {
             self.cam_last_poll_ms = now;
             let mut seq = self.cam_seq;
@@ -319,6 +340,64 @@ impl TerminalApp {
         }
     }
 
+    /// `curl [-I] [-i] [-o archivo] <url>`. Redirects are always followed.
+    fn exec_curl(&mut self, args: &[&str], fg: Color, dim: Color, ok_c: Color, err_c: Color) {
+        let (mut url, mut out) = (None, None);
+        let (mut head, mut include) = (false, false);
+        let mut it = args.iter();
+        while let Some(&a) = it.next() {
+            match a {
+                "-I" | "--head" => head = true,
+                "-i" | "--include" => include = true,
+                "-o" | "--output" => match it.next() {
+                    Some(&f) => out = Some(f),
+                    None => return self.push_plain(err_c, "curl: falta el archivo de -o"),
+                },
+                "--silent" | "--location" | "--fail" | "--show-error" => {}
+                _ if a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| "sLfS".contains(c)) => {}
+                _ if a.starts_with('-') => return self.push_plain(err_c, format!("curl: opción no soportada {}", a)),
+                _ => url = Some(a),
+            }
+        }
+        let Some(url) = url else {
+            return self.push_plain(dim, "Uso: curl [-I cabeceras] [-i] [-o archivo] <http://...|https://...>");
+        };
+        let url = if url.starts_with("http://") || url.starts_with("https://") { String::from(url) } else { format!("https://{}", url) };
+        let method = if head { "HEAD" } else { "GET" };
+        // A file may be bigger than what is worth printing.
+        let max = if out.is_some() { 8 * 1024 * 1024 } else { 120_000 };
+        let resp = match net::http_request(method, &url, "", None, 15_000, max) {
+            Ok(r) => r,
+            Err(e) => return self.push_plain(err_c, format!("curl: {}", e)),
+        };
+        if head || include {
+            self.push_plain(ok_c, format!("HTTP {}", resp.status_code));
+            for (k, v) in &resp.headers {
+                self.push_plain(fg, format!("{}: {}", k, v).chars().take(200).collect::<String>());
+            }
+            if head {
+                return;
+            }
+        } else {
+            self.push_plain(ok_c, format!("HTTP {} | {} | {} bytes", resp.status_code, resp.content_type, resp.body.len()));
+        }
+        if let Some(f) = out {
+            let path = fs::normalize_path(&self.cwd, f);
+            match fs::write_file(&path, &resp.body) {
+                Ok(()) => {
+                    orbyt_kernel::persist::mark_dirty();
+                    self.push_plain(fg, format!("{} bytes guardados en {}", resp.body.len(), path));
+                }
+                Err(e) => self.push_plain(err_c, format!("curl: {}", e)),
+            }
+            return;
+        }
+        let text = String::from_utf8_lossy(&resp.body);
+        for line in text.lines().take(20) {
+            self.push_plain(fg, line.chars().take(92).collect::<String>());
+        }
+    }
+
     fn run_neofetch(&mut self, ctx: &AppContext) {
         let cpu = io::cpu_info();
         let mem = memory::stats();
@@ -341,8 +420,9 @@ impl TerminalApp {
             "    '---'     ",
         ];
 
+        let os_name = orbyt_kernel::version::full_name();
         let info = [
-            ("OrbytOS 1.0 (Aether)", String::new()),
+            (os_name.as_str(), String::new()),
             ("OS: ", String::from("OrbytOS x86_64 UEFI")),
             ("Kernel: ", String::from("orbyt-kernel 0.1.0 (#[no_std])")),
             ("CPU: ", format!("{} ({} hilos)", cpu.brand_str(), cpu.logical_cores)),
@@ -490,6 +570,13 @@ impl TerminalApp {
 
     /// Runs one command. When `capture` is true its output is returned instead of printed.
     fn run_stage(&mut self, argv: &[String], stdin: Option<String>, capture: bool, ctx: &AppContext, depth: u32) -> (String, i32, AppAction) {
+        if let Some(bad) = appvault_blocked(argv) {
+            return (
+                format!("\x1b[38;2;248;113;113mAppVault: '{}' no está disponible para apps (toca el sistema u otras apps)\x1b[0m\n", bad),
+                126,
+                AppAction::None,
+            );
+        }
         let cmd = argv[0].as_str();
         match cmd {
             "source" | "." | "sh" | "bash" | "orbytsh" => {
@@ -597,17 +684,20 @@ impl TerminalApp {
                 self.push_plain(fg, "            date, uptime, theme <dark|light>, lang <es|en|ca>, open <app>");
                 self.push_plain(fg, "  Archivos: ls [ruta], cd [ruta], pwd, cat <f>, touch <f>, mkdir <d>");
                 self.push_plain(fg, "            rm <ruta>, write <f> <texto...>, tree [ruta]");
-                self.push_plain(fg, "  Red:      ifconfig, net, dhcp, ip set ..., ping <host|ip>, nslookup <dom>, curl <url>");
+                self.push_plain(fg, "  Red:      ifconfig, net, dhcp, ip set ..., ping <host|ip>, nslookup <dom>, ntp, curl <url>");
                 self.push_plain(fg, "  Procesos: ring3 [hola|memoria|privilegio|bucle], ejecutar <programa.elf>, hilos");
                 self.push_plain(fg, "  Discos:   nvme [sector], usb (teclado, ratón, memorias USB)");
                 self.push_plain(fg, "            dolphin - download <url|nombre|app> [-o nombre]");
                 self.push_plain(fg, "            dolphin - list [url.dl | update | rm <id>], install <archivo.orp|nombre>");
+                self.push_plain(fg, "            dolphin - keysign [url|ruta.ks | update | rm <id>]");
+                self.push_plain(fg, "  KeySign:  keysign <status|certs|programs|sign|verify|export>");
+                self.push_plain(fg, "  AppCheck: appcheck <status|scan|scan-all|selftest|sample|train|quarantine>");
                 self.push_plain(fg, "  Kits:     kit - <Kit> [args...] (ej: kit - CameraKit, kit - AppInstallKit <id>)");
                 self.push_plain(fg, "  RionAI:   rion toolbar <on|off|status>, rion ask <pregunta>");
                 self.push_plain(fg, "  Control:  clear, echo <texto>, reboot, shutdown, source <script>, repeat N <cmd>");
                 self.push_plain(Color::rgb(110, 180, 255), "Herramientas de texto y datos (combinables con | > >> < && || ;):");
                 self.push_plain(fg, "  Texto:    grep, sed, awk, sort, uniq, cut, tr, head, tail, wc, rev, tac, nl, fold, diff, jq");
-                self.push_plain(fg, "  Archivos: cp -r, rm -rf, mkdir -p, find, du, df, stat, file, tee, wget, basename, dirname");
+                self.push_plain(fg, "  Archivos: cp -r, rm -rf, mkdir -p, find, du, df, stat, file, tee, wget, zip, unzip [-l], basename, dirname");
                 self.push_plain(fg, "  Datos:    calc, factor, primes, conv, seq, base64, sha256sum, md5sum, xxd, uuidgen, random");
                 self.push_plain(fg, "  Sistema:  top, free, lscpu, lsblk, env, export, alias, history, which, cal, date +FMT");
                 self.push_plain(fg, "  Extras:   cowsay, figlet, lolcat, fortune, colors, matrix, weather <ciudad>");
@@ -642,6 +732,9 @@ impl TerminalApp {
                     ["status"] => {
                         let on = crate::prefs::rion_toolbar();
                         self.push_plain(fg, format!("RionAI toolbar: {}", if on { "on" } else { "off" }));
+                        if crate::aero::active() {
+                            self.push_plain(ok_c, "IA local: activada (RionSilicon Aero, sin Internet)");
+                        }
                         if crate::rion::is_linked() {
                             self.push_plain(ok_c, "RionAI: vinculado (conexión directa HTTPS a rionai.xyz)");
                         } else {
@@ -688,6 +781,15 @@ impl TerminalApp {
                     }
                     ["ask", rest @ ..] if !rest.is_empty() => {
                         let q = rest.join(" ");
+                        if self.rion_waiting {
+                            self.push_plain(dim, "RionAI todavía está contestando.");
+                            return AppAction::None;
+                        }
+                        if crate::aero::active() && crate::rion::ask_local_async(self.rion_session(), &q) {
+                            self.rion_waiting = true;
+                            self.push_plain(dim, "Aero está pensando… (en este equipo)");
+                            return AppAction::None;
+                        }
                         let answer = crate::rion::ask(0x7E57, &q);
                         for line in answer.lines() {
                             self.push_plain(Color::rgb(170, 200, 255), format!("RionAI: {}", line));
@@ -709,7 +811,42 @@ impl TerminalApp {
                 self.push_plain(fg, args.join(" "));
             }
             "uname" => {
-                self.push_plain(fg, "OrbytOS 1.0.0 Aether x86_64 bare-metal UEFI");
+                self.push_plain(
+                    fg,
+                    format!(
+                        "OrbytOS {} {} (compilación {}) x86_64 bare-metal UEFI",
+                        orbyt_kernel::version::VERSION,
+                        orbyt_kernel::version::CODENAME,
+                        orbyt_kernel::version::BUILD
+                    ),
+                );
+            }
+            "dmesg" | "diag" => {
+                // dmesg [palabras...]: líneas del registro de arranque que contienen alguna
+                // de las palabras (sin distinguir mayúsculas). diag: además, el estado actual
+                // y copia todo a BOOTLOG.TXT del pendrive.
+                let log = orbyt_kernel::serial::boot_log();
+                let words: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
+                let wanted = |l: &str| words.is_empty() || words.iter().any(|w| l.to_lowercase().contains(w.as_str()));
+                if cmd == "dmesg" {
+                    for line in log.lines().filter(|l| wanted(l)) {
+                        self.push_plain(fg, line);
+                    }
+                } else {
+                    for line in log.lines().filter(|l| {
+                        let l = l.to_lowercase();
+                        ["usb", "i2c", "hid", "touchpad", "ps/2", "pantalla", "err", "warn"].iter().any(|k| l.contains(k))
+                    }) {
+                        self.push_plain(fg, line);
+                    }
+                    for line in orbyt_kernel::diagnostics_text().lines() {
+                        self.push_plain(fg, line);
+                    }
+                    match orbyt_kernel::save_diagnostics() {
+                        Ok(_) => self.push_plain(dim, "Copiado a BOOTLOG.TXT del pendrive."),
+                        Err(e) => self.push_plain(err_c, format!("BOOTLOG.TXT: {}", e)),
+                    }
+                }
             }
             "usb" | "lsusb" => {
                 use orbyt_kernel::usb;
@@ -804,7 +941,10 @@ impl TerminalApp {
                 }
                 let deadline = timer::uptime_ms() + 5_000;
                 while !done.load(Ordering::Acquire) && timer::uptime_ms() < deadline {
-                    unsafe { core::arch::asm!("sti; hlt") };
+                    unsafe {
+                        orbyt_kernel::io::sti();
+                        orbyt_kernel::io::hlt();
+                    }
                 }
                 for (i, id) in ids.iter().enumerate() {
                     self.push_plain(
@@ -1200,34 +1340,92 @@ impl TerminalApp {
                     self.push_plain(dim, "Uso: nslookup <dominio>");
                 }
             }
-            "curl" => {
-                if let Some(&raw_url) = args.first() {
-                    let target_url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-                        String::from(raw_url)
-                    } else {
-                        format!("https://{}", raw_url)
-                    };
-                    match net::http_get(&target_url, 15_000, 120_000) {
-                        Ok(resp) => {
-                            self.push_plain(ok_c, format!("HTTP {} | {} | {} bytes", resp.status_code, resp.content_type, resp.body.len()));
-                            let text = String::from_utf8_lossy(&resp.body);
-                            for line in text.lines().take(20) {
-                                self.push_plain(fg, line.chars().take(92).collect::<String>());
-                            }
-                        }
-                        Err(e) => self.push_plain(err_c, format!("curl: {}", e)),
-                    }
-                } else {
-                    self.push_plain(dim, "Uso: curl <http://...|https://...>");
-                }
-            }
+            "curl" => self.exec_curl(args, fg, dim, ok_c, err_c),
             "dolphin" => {
                 return self.exec_dolphin(args, fg, dim, ok_c, err_c);
             }
+            "keysign" => {
+                return self.exec_keysign(args, fg, dim, ok_c, err_c);
+            }
+            "appcheck" => {
+                return self.exec_appcheck(args, fg, dim, ok_c, err_c);
+            }
             "install" | "instalar" => {
-                if let Some(&arg) = args.first() {
+                let mut force = false;
+                let mut target_arg: Option<&str> = None;
+                for &a in args {
+                    if matches!(a, "--force" | "-f") {
+                        force = true;
+                    } else if target_arg.is_none() {
+                        target_arg = Some(Self::strip_token_wrappers(a));
+                    }
+                }
+                if let Some(arg) = target_arg.filter(|s| !s.is_empty()) {
+                    if keysign::is_ks_source(arg) {
+                        self.apply_keysign_list(arg, fg, dim, ok_c, err_c);
+                        return AppAction::None;
+                    }
                     let norm = fs::normalize_path(&self.cwd, arg);
                     if fs::exists(&norm) {
+                        if keysign::is_ks_source(&norm) {
+                            self.apply_keysign_list(&norm, fg, dim, ok_c, err_c);
+                            return AppAction::None;
+                        }
+                        if let Ok(bytes) = fs::read_file(&norm) {
+                            if let Ok((pkg, ks)) = keysign::verify_orp_bytes(&bytes) {
+                                let ks_live = keysign::verify_package_online(&pkg);
+                                if ks_live.is_blocked() || ks.is_blocked() {
+                                    self.push_plain(
+                                        err_c,
+                                        format!("BLOQUEADO por KeySign: '{}' — {}", pkg.name, ks_live.detail_line()),
+                                    );
+                                    return AppAction::None;
+                                }
+                            }
+                        }
+                        if !force {
+                            if let Ok(bytes) = fs::read_file(&norm) {
+                                if let Ok((pkg, report)) = appcheck::inspect_orp_bytes(&bytes) {
+                                    if report.verdict != appcheck::Verdict::Trusted {
+                                        let col = if report.verdict == appcheck::Verdict::Malware {
+                                            err_c
+                                        } else {
+                                            Color::rgb(251, 191, 36)
+                                        };
+                                        self.push_plain(
+                                            col,
+                                            format!(
+                                                "AppCheck [{}]: '{}' (riesgo {}/100, firma {})",
+                                                report.verdict.short_label(),
+                                                pkg.name,
+                                                report.malware_score,
+                                                report.signature.short_label()
+                                            ),
+                                        );
+                                        for fnd in report.findings.iter().take(3) {
+                                            self.push_plain(dim, format!("  • [{}] {}: {}", fnd.severity.label(), fnd.title, fnd.detail));
+                                        }
+                                        if report.verdict != appcheck::Verdict::Malware {
+                                            self.push_plain(
+                                                dim,
+                                                "  Confirma en el diálogo o usa 'install --force <archivo.orp>'.",
+                                            );
+                                        }
+                                        self.install_modal = Some(AppInstallModal::new(pkg, bytes, norm));
+                                        return AppAction::None;
+                                    } else {
+                                        self.push_plain(
+                                            ok_c,
+                                            format!(
+                                                "AppCheck: Verificado y seguro (riesgo {}%, {})",
+                                                report.malware_score,
+                                                report.signature.short_label()
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         match orp::install_orp_file(&norm) {
                             Ok((dest, pkg, is_dolphin)) => {
                                 persist::mark_dirty();
@@ -1271,19 +1469,58 @@ impl TerminalApp {
                             ),
                         );
                         match dolphin::download_url(&ext.url, None) {
-                            Ok(res) => match orp::install_orp_file(&res.path) {
-                                Ok((dest, pkg, is_dolphin)) => {
-                                    persist::mark_dirty();
-                                    self.push_plain(
-                                        ok_c,
-                                        format!("Instalado {} v{} en {}", pkg.name, pkg.version, dest),
-                                    );
-                                    if is_dolphin {
-                                        return AppAction::InstallDolphin;
+                            Ok(res) => {
+                                if let Ok((pkg, ks_live)) = keysign::verify_orp_file_online(&res.path) {
+                                    if ks_live.is_blocked() {
+                                        self.push_plain(
+                                            err_c,
+                                            format!("BLOQUEADO por KeySign: '{}' — {}", pkg.name, ks_live.detail_line()),
+                                        );
+                                        return AppAction::None;
                                     }
                                 }
-                                Err(e) => self.push_plain(err_c, format!("install: {}", e)),
-                            },
+                                if !force {
+                                    if let Ok(bytes) = fs::read_file(&res.path) {
+                                        if let Ok((pkg, report)) = appcheck::inspect_orp_bytes(&bytes) {
+                                            if report.verdict != appcheck::Verdict::Trusted {
+                                                let col = if report.verdict == appcheck::Verdict::Malware {
+                                                    err_c
+                                                } else {
+                                                    Color::rgb(251, 191, 36)
+                                                };
+                                                self.push_plain(
+                                                    col,
+                                                    format!(
+                                                        "AppCheck [{}]: '{}' (riesgo {}/100, firma {})",
+                                                        report.verdict.short_label(),
+                                                        pkg.name,
+                                                        report.malware_score,
+                                                        report.signature.short_label()
+                                                    ),
+                                                );
+                                                for fnd in report.findings.iter().take(3) {
+                                                    self.push_plain(dim, format!("  • [{}] {}: {}", fnd.severity.label(), fnd.title, fnd.detail));
+                                                }
+                                                self.install_modal = Some(AppInstallModal::new(pkg, bytes, res.path));
+                                                return AppAction::None;
+                                            }
+                                        }
+                                    }
+                                }
+                                match orp::install_orp_file(&res.path) {
+                                    Ok((dest, pkg, is_dolphin)) => {
+                                        persist::mark_dirty();
+                                        self.push_plain(
+                                            ok_c,
+                                            format!("Instalado {} v{} en {}", pkg.name, pkg.version, dest),
+                                        );
+                                        if is_dolphin {
+                                            return AppAction::InstallDolphin;
+                                        }
+                                    }
+                                    Err(e) => self.push_plain(err_c, format!("install: {}", e)),
+                                }
+                            }
                             Err(e) => self.push_plain(err_c, format!("install: {}", e)),
                         }
                     } else {
@@ -1296,7 +1533,7 @@ impl TerminalApp {
                         );
                     }
                 } else {
-                    self.push_plain(dim, "Uso: install <archivo.orp | nombre_oficial | app_de_lista>");
+                    self.push_plain(dim, "Uso: install [--force] <archivo.orp | archivo.ks | nombre_oficial | app_de_lista>");
                 }
             }
             "lang" | "idioma" => {
@@ -1372,6 +1609,7 @@ impl TerminalApp {
                             }
                         }
                         "terminal" => return AppAction::OpenApp(AppId::Terminal),
+                        "rionai" => return AppAction::OpenApp(AppId::RionAi),
                         "notes" | "notas" => return AppAction::OpenApp(AppId::Notes),
                         "calendar" | "calendario" => return AppAction::OpenApp(AppId::Calendar),
                         "clock" | "reloj" => return AppAction::OpenApp(AppId::Clock),
@@ -1386,6 +1624,15 @@ impl TerminalApp {
                         "phone" | "mirroring" | "phonemirror" | "phone-mirroring" => {
                             return AppAction::OpenApp(AppId::PhoneMirror);
                         }
+                        "paint" | "dibujo" | "canvas" => {
+                            return AppAction::OpenApp(AppId::Paint);
+                        }
+                        "vault" | "llavero" | "keychain" | "passvault" | "keysafe" => {
+                            return AppAction::OpenApp(AppId::Vault);
+                        }
+                        "diskutil" | "discos" | "disks" => {
+                            return AppAction::OpenApp(AppId::DiskUtil);
+                        }
                         "launchpad" => return AppAction::ToggleLaunchpad,
                         _ => {
                             if let Some(app) = orp::find_by_id(arg) {
@@ -1394,14 +1641,26 @@ impl TerminalApp {
                             let norm = fs::normalize_path(&self.cwd, arg);
                             let lower = norm.to_ascii_lowercase();
                             if fs::exists(&norm) && !fs::is_dir(&norm) {
+                                if keysign::is_ks_source(&lower) {
+                                    return AppAction::OpenKsFile(norm);
+                                }
                                 if orp::is_orp_filename(&lower) {
                                     return AppAction::OpenOrpFile(norm);
                                 }
-                                if lower.ends_with(".png") {
+                                if lower.ends_with(".png")
+                                    || lower.ends_with(".avi")
+                                    || orbyt_gfx::image::is_image_filename(&lower)
+                                {
                                     return AppAction::OpenImageFile(norm);
                                 }
                                 if crate::apps::audiox::is_audio_filename(&lower) {
                                     return AppAction::OpenAudioFile(norm);
+                                }
+                                if crate::apps::pdfer::is_pdf_filename(&lower) {
+                                    return AppAction::OpenPdfFile(norm);
+                                }
+                                if crate::zipkit::is_zip_filename(&lower) {
+                                    return AppAction::OpenZipFile(norm);
                                 }
                                 if lower.ends_with(".html") || lower.ends_with(".htm") {
                                     return AppAction::OpenUrl(format!("file://{}", norm));
@@ -1417,6 +1676,38 @@ impl TerminalApp {
                 }
             }
             "kit" => return self.exec_kit(args, ctx, fg, dim, ok_c, err_c),
+            "ntp" => {
+                if !prefs::is_network_allowed() || !net::is_ready() {
+                    self.push_plain(err_c, "ntp: red no disponible");
+                } else {
+                    let srv = args.first().copied().unwrap_or("");
+                    match net::ntp::sync(srv, 3500) {
+                        Ok(unix) => {
+                            let p = prefs::snapshot();
+                            let adj = crate::i18n::adjust_datetime(rtc::read_datetime(), p.tz_offset_hours);
+                            self.push_plain(
+                                ok_c,
+                                format!(
+                                    "NTP sincronizado (unix {}): {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                                    unix, adj.year, adj.month, adj.day, adj.hour, adj.minute, adj.second
+                                ),
+                            );
+                        }
+                        Err(e) => self.push_plain(err_c, e),
+                    }
+                }
+            }
+            "arranque" => {
+                let l = orbyt_kernel::guard::level();
+                if args.first() == Some(&"normal") {
+                    match orbyt_kernel::guard::forget() {
+                        Ok(()) => self.push_plain(Color::WHITE, "El próximo arranque será normal."),
+                        Err(e) => self.push_plain(Color::WHITE, format!("No se pudo: {}", e)),
+                    }
+                } else {
+                    self.push_plain(Color::WHITE, format!("Arranque {}. «arranque normal» deja el modo seguro.", if l == 0 { "normal" } else { "en modo seguro" }));
+                }
+            }
             "reboot" => power::reboot(),
             "shutdown" | "poweroff" => power::shutdown(),
             other => {
@@ -1478,8 +1769,11 @@ impl TerminalApp {
                 self.push_plain(fg, "  kit - AudioxKit <play|open|pause|vol|tone|status>");
                 self.push_plain(fg, "  kit - AppInfoKit                             Estado de ventana en pantalla");
                 self.push_plain(fg, "  kit - ClipboardKit <get|set <texto>>         Portapapeles");
+                self.push_plain(fg, "  kit - EmojiKit [open|search <texto>|random]  Selector de emojis del sistema");
                 self.push_plain(fg, "  kit - PassKit | SystemKit                    Estado contraseña / sistema");
                 self.push_plain(fg, "  kit - AccountKit                             OrbytAccount y apps conectadas");
+                self.push_plain(fg, "  kit - KeySignKit [status|certs|sign|verify]  Certificados .ks y firmas");
+                self.push_plain(fg, "  kit - NotificationKit <send|list|clear|dnd>  Notificaciones del escritorio");
             }
             "camerakit" | "camera" | "cam" => {
                 let sub = kargs.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
@@ -1761,6 +2055,8 @@ impl TerminalApp {
                 }
             }
             "dolphinkit" | "dolphin" => return self.exec_dolphin(kargs, fg, dim, ok_c, err_c),
+            "keysignkit" | "keysign" => return self.exec_keysign(kargs, fg, dim, ok_c, err_c),
+            "appcheckkit" | "appcheck" => return self.exec_appcheck(kargs, fg, dim, ok_c, err_c),
             "rionkit" | "rion" => {
                 let q = kargs.join(" ");
                 if q.trim().is_empty() {
@@ -1863,6 +2159,31 @@ impl TerminalApp {
                     self.push_plain(fg, if txt.is_empty() { "(portapapeles vacío)" } else { &txt });
                 }
             }
+            "emojikit" | "emoji" => {
+                let sub = kargs.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| String::from("open"));
+                match sub.as_str() {
+                    "search" | "buscar" => {
+                        let q = kargs[1..].join(" ");
+                        let found: String = orbyt_gfx::emoji::search(&q, 60)
+                            .into_iter()
+                            .filter_map(orbyt_gfx::emoji::entry)
+                            .map(|(c, _, _)| c)
+                            .collect();
+                        self.push_plain(fg, if found.is_empty() { String::from("(sin resultados)") } else { found });
+                    }
+                    "random" | "aleatorio" => {
+                        let n = orbyt_gfx::emoji::count().max(1);
+                        let i = (orbyt_kernel::random::u32() as usize) % n;
+                        if let Some((c, _, name)) = orbyt_gfx::emoji::entry(i) {
+                            self.push_plain(fg, format!("{}  {}", c, name));
+                        }
+                    }
+                    _ => {
+                        crate::emojikit::open("terminal");
+                        self.push_plain(ok_c, "EmojiKit: selector abierto (el emoji se escribe aquí)");
+                    }
+                }
+            }
             "accountkit" | "account" | "orbytaccount" => {
                 for line in crate::account::status_lines() {
                     self.push_plain(fg, line);
@@ -1879,6 +2200,70 @@ impl TerminalApp {
             }
             "systemkit" | "system" | "sys" => {
                 self.run_neofetch(ctx);
+            }
+            "notificationkit" | "notify" | "notif" => {
+                let sub = kargs.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| String::from("list"));
+                match sub.as_str() {
+                    "send" | "notify" => {
+                        let mut kind = "info";
+                        let mut parts: Vec<&str> = Vec::new();
+                        let mut i = 1usize;
+                        while i < kargs.len() {
+                            if (kargs[i] == "--kind" || kargs[i] == "-k") && i + 1 < kargs.len() {
+                                kind = kargs[i + 1];
+                                i += 2;
+                            } else {
+                                parts.push(kargs[i]);
+                                i += 1;
+                            }
+                        }
+                        if parts.is_empty() {
+                            self.push_plain(dim, "Uso: kit - NotificationKit send [--kind info|success|warning|error|reminder] <título> [mensaje...]");
+                        } else {
+                            let title = parts[0];
+                            let body = if parts.len() > 1 { parts[1..].join(" ") } else { String::new() };
+                            let id = crate::notifications::push(
+                                "orbyt_terminal",
+                                "Terminal",
+                                title,
+                                &body,
+                                crate::notifications::NotifKind::from_str(kind),
+                            );
+                            self.push_plain(ok_c, format!("NotificationKit: enviada #{} \"{}\"", id, title));
+                        }
+                    }
+                    "clear" => {
+                        crate::notifications::clear_all();
+                        self.push_plain(ok_c, "NotificationKit: centro de notificaciones vacío");
+                    }
+                    "dnd" => {
+                        let arg = kargs.get(1).map(|s| s.to_ascii_lowercase());
+                        match arg.as_deref() {
+                            Some("on") | Some("1") | Some("true") => crate::notifications::set_dnd(true),
+                            Some("off") | Some("0") | Some("false") => crate::notifications::set_dnd(false),
+                            _ => {
+                                let _ = crate::notifications::toggle_dnd();
+                            }
+                        }
+                        self.push_plain(
+                            ok_c,
+                            format!("NotificationKit: No molestar {}", if crate::notifications::is_dnd() { "activado" } else { "desactivado" }),
+                        );
+                    }
+                    _ => {
+                        let list = crate::notifications::list();
+                        if list.is_empty() {
+                            self.push_plain(dim, "NotificationKit: sin notificaciones recientes");
+                        } else {
+                            for n in list.iter().take(12) {
+                                self.push_plain(
+                                    fg,
+                                    format!("#{} [{} {}] {}: {}", n.id, n.time_str, n.app_name, n.title, n.body),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             _ => {
                 self.push_plain(err_c, format!("kit: Kit desconocido '{}'. Usa: kit - list", kit));
@@ -1901,6 +2286,627 @@ impl TerminalApp {
             }
         }
         s
+    }
+
+    fn apply_keysign_list(
+        &mut self,
+        raw_src: &str,
+        fg: Color,
+        dim: Color,
+        ok_c: Color,
+        err_c: Color,
+    ) {
+        let clean = Self::strip_token_wrappers(raw_src);
+        self.push_plain(Color::rgb(56, 189, 248), format!("KeySign: instalando lista {}...", clean));
+        match keysign::install_ks_source(clean, Some(&self.cwd)) {
+            Ok(res) => {
+                let verb = if res.updated { "actualizada" } else { "instalada" };
+                self.push_plain(
+                    ok_c,
+                    format!(
+                        "  Lista '{}' ({}) {} — {} cert, {} programas",
+                        res.list.name,
+                        res.list.id,
+                        verb,
+                        res.list.certs.len(),
+                        res.list.programs.len()
+                    ),
+                );
+                for c in res.list.certs.iter().take(6) {
+                    let fp_short = &c.fingerprint[..16.min(c.fingerprint.len())];
+                    self.push_plain(fg, format!("    Cert [{}] {} ({}...)", c.id, c.issuer, fp_short));
+                }
+                for p in res.list.programs.iter().take(12) {
+                    let h_short = &p.sha256[..12.min(p.sha256.len())];
+                    self.push_plain(fg, format!("    Prog {:<14} v{:<8} sha256:{}...", p.id, p.version, h_short));
+                }
+                if res.list.programs.len() > 12 {
+                    self.push_plain(dim, format!("    ... y {} programas más (usa 'keysign programs')", res.list.programs.len() - 12));
+                }
+            }
+            Err(e) => {
+                self.push_plain(err_c, format!("keysign: {}", e));
+            }
+        }
+    }
+
+    fn exec_dolphin_keysign(
+        &mut self,
+        kargs: &[&str],
+        fg: Color,
+        dim: Color,
+        ok_c: Color,
+        err_c: Color,
+    ) -> AppAction {
+        if kargs.is_empty() {
+            let lists = keysign::load_ks_lists();
+            self.push_plain(Color::rgb(56, 189, 248), "KeySign • Certificados oficiales (.ks):");
+            self.push_plain(
+                ok_c,
+                format!(
+                    "  [Integrado] {} ({}) • {}...",
+                    keysign::OFFICIAL_CERT_ID,
+                    keysign::OFFICIAL_ISSUER,
+                    &keysign::official_fingerprint()[..16]
+                ),
+            );
+            if let Some((cid, iss, fp, craft, blocked)) = keysign::active_account_cert_info() {
+                let st_txt = if blocked {
+                    "BLOQUEADO (Malware)"
+                } else if craft == "approved" {
+                    "Craft Developer (aprobado)"
+                } else if craft == "pending" {
+                    "Craft Developer (pendiente)"
+                } else {
+                    "Independiente"
+                };
+                self.push_plain(
+                    if blocked { err_c } else { fg },
+                    format!("  [OrbytAccount] {} ({}) • {} • {}...", cid, iss, st_txt, &fp[..16.min(fp.len())]),
+                );
+            } else {
+                self.push_plain(dim, "  [OrbytAccount] Sin sesión activa (inicia sesión en Ajustes → OrbytAccount para firmar)");
+            }
+            let blocked_list = keysign::load_blocked_certs();
+            if !blocked_list.is_empty() {
+                self.push_plain(err_c, format!("  Certificados bloqueados por malware: {}", blocked_list.len()));
+            }
+            if lists.is_empty() {
+                self.push_plain(dim, "  (ninguna lista .ks instalada; usa: dolphin - keysign <url|ruta.ks>)");
+            } else {
+                self.push_plain(Color::rgb(56, 189, 248), format!("Listas .ks instaladas ({}):", lists.len()));
+                for (idx, l) in lists.iter().enumerate() {
+                    self.push_plain(
+                        ok_c,
+                        format!(
+                            "  [{}] {} ({}) — {} cert, {} apps • {}",
+                            idx + 1,
+                            l.id,
+                            l.name,
+                            l.certs.len(),
+                            l.programs.len(),
+                            l.source
+                        ),
+                    );
+                }
+            }
+            let signed = keysign::all_signed_programs();
+            self.push_plain(dim, format!("Total programas firmados registrados: {} (usa 'keysign programs' o 'keysign sign <app>')", signed.len()));
+            return AppAction::None;
+        }
+        let sub = kargs[0].to_ascii_lowercase();
+        match sub.as_str() {
+            "rm" | "remove" | "del" | "delete" | "borrar" | "eliminar" => {
+                let Some(&sel) = kargs.get(1) else {
+                    self.push_plain(dim, "Uso: dolphin - keysign rm <id|nº|url>");
+                    return AppAction::None;
+                };
+                match keysign::remove_ks_list(sel) {
+                    Ok(rem) => self.push_plain(ok_c, format!("Lista KeySign '{}' eliminada ({})", rem.id, rem.source)),
+                    Err(e) => self.push_plain(err_c, format!("dolphin keysign rm: {}", e)),
+                }
+            }
+            "update" | "refresh" | "actualizar" => {
+                let sel = kargs.get(1).copied().map(Self::strip_token_wrappers);
+                match keysign::refresh_ks_lists(sel) {
+                    Ok(results) => {
+                        for (id, res) in results {
+                            match res {
+                                Ok((cc, pc)) => self.push_plain(ok_c, format!("  [{}] actualizada ({} cert, {} apps)", id, cc, pc)),
+                                Err(e) => self.push_plain(err_c, format!("  [{}] error: {}", id, e)),
+                            }
+                        }
+                    }
+                    Err(e) => self.push_plain(err_c, format!("dolphin keysign update: {}", e)),
+                }
+            }
+            "add" | "install" | "instalar" | "añadir" | "anadir" => {
+                let Some(&src) = kargs.get(1) else {
+                    self.push_plain(dim, "Uso: dolphin - keysign <url|ruta.ks>");
+                    return AppAction::None;
+                };
+                self.apply_keysign_list(src, fg, dim, ok_c, err_c);
+            }
+            _ => {
+                self.apply_keysign_list(kargs[0], fg, dim, ok_c, err_c);
+            }
+        }
+        AppAction::None
+    }
+
+    fn exec_keysign(
+        &mut self,
+        args: &[&str],
+        fg: Color,
+        dim: Color,
+        ok_c: Color,
+        err_c: Color,
+    ) -> AppAction {
+        let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| String::from("status"));
+        match sub.as_str() {
+            "-h" | "--help" | "help" => {
+                self.push_plain(Color::rgb(56, 189, 248), "KeySign — Certificados oficiales (.ks) y firma de programas OrbytOS");
+                self.push_plain(fg, "  keysign status | certs                 Muestra autoridad oficial, certificado local y listas .ks");
+                self.push_plain(fg, "  keysign programs | list                Lista todos los programas firmados registrados");
+                self.push_plain(fg, "  keysign install <url|ruta.ks>          Instala una lista de certificados (.ks)");
+                self.push_plain(fg, "  keysign update [id|nº]                 Actualiza listas .ks instaladas");
+                self.push_plain(fg, "  keysign rm <id|nº|url>                 Elimina una lista .ks");
+                self.push_plain(fg, "  keysign sign <ruta.orp | id_app>       Firma un programa usando OrbytOS");
+                self.push_plain(fg, "  keysign unsign <id_app>                Elimina la firma local de un programa");
+                self.push_plain(fg, "  keysign verify <ruta.orp | id_app>     Verifica firma KeySign (consulta OrbytAccount)");
+                self.push_plain(fg, "  keysign accepted | blocked             Lista apps independientes aceptadas / certs bloqueados");
+                self.push_plain(fg, "  keysign export [ruta.ks]               Exporta tu certificado y firmas locales a .ks");
+            }
+            "status" | "certs" | "info" => {
+                return self.exec_dolphin_keysign(&[], fg, dim, ok_c, err_c);
+            }
+            "programs" | "programas" | "list" | "ls" => {
+                let all = keysign::all_signed_programs();
+                self.push_plain(Color::rgb(56, 189, 248), format!("Programas firmados en KeySign ({}):", all.len()));
+                for p in &all {
+                    let h_short = &p.sha256[..12.min(p.sha256.len())];
+                    self.push_plain(
+                        fg,
+                        format!("  {:<14} v{:<7} cert:{:<18} sha256:{}...", p.id, p.version, p.cert_id, h_short),
+                    );
+                }
+            }
+            "install" | "add" => {
+                let Some(&src) = args.get(1) else {
+                    self.push_plain(dim, "Uso: keysign install <url|ruta.ks>");
+                    return AppAction::None;
+                };
+                self.apply_keysign_list(src, fg, dim, ok_c, err_c);
+            }
+            "rm" | "remove" | "update" | "refresh" => {
+                return self.exec_dolphin_keysign(args, fg, dim, ok_c, err_c);
+            }
+            "sign" | "firmar" => {
+                let Some(&target) = args.get(1) else {
+                    self.push_plain(dim, "Uso: keysign sign <ruta.orp | id_app>");
+                    return AppAction::None;
+                };
+                match keysign::sign_installed_or_path(target, &self.cwd) {
+                    Ok((rec, path)) => {
+                        self.push_plain(
+                            ok_c,
+                            format!(
+                                "KeySign: '{}' v{} firmado con OrbytOS ({}) -> {}",
+                                rec.name, rec.version, rec.cert_id, path
+                            ),
+                        );
+                        self.push_plain(dim, format!("  SHA-256: {}", rec.sha256));
+                    }
+                    Err(e) => self.push_plain(err_c, format!("keysign sign: {}", e)),
+                }
+            }
+            "unsign" => {
+                let Some(&id) = args.get(1) else {
+                    self.push_plain(dim, "Uso: keysign unsign <id_app>");
+                    return AppAction::None;
+                };
+                match keysign::unsign_local_program(id) {
+                    Ok(rem) => self.push_plain(ok_c, format!("KeySign: firma local de '{}' eliminada", rem.id)),
+                    Err(e) => self.push_plain(err_c, format!("keysign unsign: {}", e)),
+                }
+            }
+            "verify" | "verificar" => {
+                let Some(&target) = args.get(1) else {
+                    self.push_plain(dim, "Uso: keysign verify <ruta.orp | id_app>");
+                    return AppAction::None;
+                };
+                let clean = Self::strip_token_wrappers(target);
+                let res = if !clean.contains('/') && !clean.contains('.') {
+                    if let Some(info) = orp::find_by_id(clean) {
+                        keysign::verify_orp_file_online(&info.pkg_path).map(|(p, s)| (p, s, info.pkg_path))
+                    } else {
+                        let norm = fs::normalize_path(&self.cwd, clean);
+                        keysign::verify_orp_file_online(&norm).map(|(p, s)| (p, s, norm))
+                    }
+                } else {
+                    let norm = fs::normalize_path(&self.cwd, clean);
+                    if fs::exists(&norm) {
+                        keysign::verify_orp_file_online(&norm).map(|(p, s)| (p, s, norm))
+                    } else if let Some(info) = orp::find_by_id(clean) {
+                        keysign::verify_orp_file_online(&info.pkg_path).map(|(p, s)| (p, s, info.pkg_path))
+                    } else {
+                        Err("Archivo o app no encontrado")
+                    }
+                };
+                match res {
+                    Ok((pkg, st, p)) => {
+                        let col = if st.is_blocked() {
+                            err_c
+                        } else if st.is_verified() {
+                            ok_c
+                        } else {
+                            Color::rgb(251, 191, 36)
+                        };
+                        self.push_plain(col, format!("KeySign [{}]: {} v{} ({})", st.short_label(), pkg.name, pkg.version, p));
+                        self.push_plain(fg, format!("  {}", st.detail_line()));
+                    }
+                    Err(e) => self.push_plain(err_c, format!("keysign verify: {}", e)),
+                }
+            }
+            "accepted" | "aceptados" => {
+                let list = keysign::load_accepted_independent();
+                self.push_plain(Color::rgb(56, 189, 248), format!("Apps de desarrolladores independientes aceptadas ({}):", list.len()));
+                for (aid, cid, sha) in list {
+                    self.push_plain(fg, format!("  {:<14} cert:{:<20} sha256:{}...", aid, cid, &sha[..12.min(sha.len())]));
+                }
+            }
+            "blocked" | "bloqueados" => {
+                let list = keysign::load_blocked_certs();
+                self.push_plain(Color::rgb(56, 189, 248), format!("Certificados bloqueados por malware ({}):", list.len()));
+                for (cid, uid, reason) in list {
+                    self.push_plain(err_c, format!("  {} (cuenta {}) — {}", cid, uid, reason));
+                }
+            }
+            "export" | "exportar" => {
+                let dest = args
+                    .get(1)
+                    .copied()
+                    .map(Self::strip_token_wrappers)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/Users/orbyt/Downloads/orbytos_cert.ks");
+                let norm = fs::normalize_path(&self.cwd, dest);
+                match keysign::export_local_ks(&norm) {
+                    Ok((out_path, count)) => {
+                        self.push_plain(ok_c, format!("KeySign: lista .ks exportada en {} ({} programas firmados)", out_path, count));
+                    }
+                    Err(e) => self.push_plain(err_c, format!("keysign export: {}", e)),
+                }
+            }
+            _ => {
+                self.push_plain(err_c, format!("keysign: subcomando '{}' desconocido (usa 'keysign help')", sub));
+            }
+        }
+        AppAction::None
+    }
+
+    fn print_appcheck_report(
+        &mut self,
+        report: &appcheck::AppCheckReport,
+        source_label: &str,
+        fg: Color,
+        dim: Color,
+        ok_c: Color,
+        err_c: Color,
+    ) {
+        let vcol = match report.verdict {
+            appcheck::Verdict::Trusted => ok_c,
+            appcheck::Verdict::UnverifiedClean => Color::rgb(251, 191, 36),
+            appcheck::Verdict::Suspicious => Color::rgb(251, 146, 60),
+            appcheck::Verdict::Malware => err_c,
+        };
+        self.push_plain(
+            vcol,
+            format!(
+                "AppCheck [{}]: {} v{} ({})",
+                report.verdict.short_label(),
+                report.app_name,
+                report.version,
+                source_label
+            ),
+        );
+        self.push_plain(
+            fg,
+            format!(
+                "  Firma KeySign: {} — {}",
+                report.signature.short_label(),
+                report.signature.detail_line()
+            ),
+        );
+        self.push_plain(
+            fg,
+            format!(
+                "  IA AppCheck: Riesgo {}/100 (ML {}%) • Familia: {} ({}%) • Archivos: {}",
+                report.malware_score,
+                report.ml_probability,
+                report.threat_family.label(),
+                report.family_confidence,
+                report.scanned_files
+            ),
+        );
+        self.push_plain(dim, format!("  SHA-256: {}", report.sha256));
+        for fnd in &report.findings {
+            let fcol = match fnd.severity {
+                appcheck::Severity::Critical => err_c,
+                appcheck::Severity::High => Color::rgb(251, 146, 60),
+                appcheck::Severity::Warning => Color::rgb(251, 191, 36),
+                appcheck::Severity::Info => ok_c,
+            };
+            self.push_plain(fcol, format!("  [{}] {}: {}", fnd.severity.label(), fnd.title, fnd.detail));
+        }
+    }
+
+    fn exec_appcheck(
+        &mut self,
+        args: &[&str],
+        fg: Color,
+        dim: Color,
+        ok_c: Color,
+        err_c: Color,
+    ) -> AppAction {
+        let sub = args
+            .first()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| String::from("status"));
+        match sub.as_str() {
+            "help" | "-h" | "--help" => {
+                self.push_plain(Color::rgb(56, 189, 248), "AppCheck — Escáner IA de malware y firma KeySign para OrbytOS:");
+                self.push_plain(fg, "  appcheck status                       Estado del modelo IA, entrenamiento y cuarentena");
+                self.push_plain(fg, "  appcheck scan <ruta|id_app>           Analiza paquete .orp, script .orb/.js o app");
+                self.push_plain(fg, "  appcheck scan-all                     Analiza todas las apps en /Applications");
+                self.push_plain(fg, "  appcheck selftest                     Prueba el modelo con muestras de malware OrbytOS");
+                self.push_plain(fg, "  appcheck sample <tipo>                Crea .orp de prueba inofensivo en Downloads");
+                self.push_plain(dim, "    Tipos: stealer | ransomware | spyware | shell | dropper | sabotage | tampered | clean");
+                self.push_plain(fg, "  appcheck train <malware|safe> <ruta>  Entrena AppCheck localmente con un ejemplo");
+                self.push_plain(fg, "  appcheck samples                      Lista los ejemplos entrenados localmente");
+                self.push_plain(fg, "  appcheck forget <hash_o_id>           Elimina un ejemplo del entrenamiento local");
+                self.push_plain(fg, "  appcheck quarantine [list|add|rm]     Gestiona la carpeta de cuarentena");
+            }
+            "status" | "info" => {
+                let samples = appcheck::load_local_samples();
+                let mal_local = samples.iter().filter(|s| s.is_malware).count();
+                let safe_local = samples.len() - mal_local;
+                let quar = appcheck::list_quarantined();
+                self.push_plain(Color::rgb(56, 189, 248), format!("AppCheck ({})", appcheck_model::MODEL_VERSION));
+                self.push_plain(
+                    fg,
+                    format!(
+                        "  Dataset base OrbytOS: {} ejemplos ({} malware, {} benignos) • train={} / test={}",
+                        appcheck_model::MALWARE_SAMPLES + appcheck_model::BENIGN_SAMPLES,
+                        appcheck_model::MALWARE_SAMPLES,
+                        appcheck_model::BENIGN_SAMPLES,
+                        appcheck_model::TRAIN_SAMPLES,
+                        appcheck_model::TEST_SAMPLES
+                    ),
+                );
+                self.push_plain(
+                    ok_c,
+                    format!(
+                        "  Métricas test: Precisión {}% • F1 {}% • Familias {}%",
+                        appcheck_model::TEST_ACCURACY_PCT,
+                        appcheck_model::TEST_F1_PCT,
+                        appcheck_model::FAMILY_ACCURACY_PCT
+                    ),
+                );
+                self.push_plain(
+                    fg,
+                    format!(
+                        "  Entrenamiento local: {} muestras ({} malware, {} seguras)",
+                        samples.len(),
+                        mal_local,
+                        safe_local
+                    ),
+                );
+                self.push_plain(fg, format!("  Cuarentena: {} archivo(s) en {}", quar.len(), appcheck::QUARANTINE_DIR));
+            }
+            "scan" | "check" | "analizar" => {
+                let Some(&target) = args.get(1) else {
+                    self.push_plain(dim, "Uso: appcheck scan <ruta.orp | ruta.orb | ruta.js | id_app>");
+                    return AppAction::None;
+                };
+                let clean = Self::strip_token_wrappers(target);
+                let norm = fs::normalize_path(&self.cwd, clean);
+                let lower = norm.to_ascii_lowercase();
+                if (lower.ends_with(".orb") || lower.ends_with(".js")) && fs::exists(&norm) {
+                    match appcheck::inspect_script_file(&norm) {
+                        Ok(rep) => self.print_appcheck_report(&rep, &norm, fg, dim, ok_c, err_c),
+                        Err(e) => self.push_plain(err_c, format!("appcheck scan: {}", e)),
+                    }
+                    return AppAction::None;
+                }
+                match appcheck::resolve_target_orp(clean, &self.cwd) {
+                    Ok((pkg, path)) => {
+                        let rep = appcheck::inspect_package(&pkg);
+                        self.print_appcheck_report(&rep, &path, fg, dim, ok_c, err_c);
+                    }
+                    Err(e) => self.push_plain(err_c, format!("appcheck scan: {}", e)),
+                }
+            }
+            "scan-all" | "all" | "scanall" => {
+                let results = appcheck::scan_all_installed();
+                self.push_plain(Color::rgb(56, 189, 248), format!("AppCheck: analizando {} apps instaladas...", results.len()));
+                let mut threats = 0usize;
+                for (app, rep) in &results {
+                    let col = match rep.verdict {
+                        appcheck::Verdict::Trusted => ok_c,
+                        appcheck::Verdict::UnverifiedClean => Color::rgb(251, 191, 36),
+                        appcheck::Verdict::Suspicious => {
+                            threats += 1;
+                            Color::rgb(251, 146, 60)
+                        }
+                        appcheck::Verdict::Malware => {
+                            threats += 1;
+                            err_c
+                        }
+                    };
+                    self.push_plain(
+                        col,
+                        format!(
+                            "  {:<18} {:<24} riesgo {:>3}/100  firma:{}",
+                            app.id,
+                            rep.verdict.short_label(),
+                            rep.malware_score,
+                            rep.signature.short_label()
+                        ),
+                    );
+                }
+                if threats == 0 {
+                    self.push_plain(ok_c, "Resumen AppCheck: 0 amenazas detectadas.");
+                } else {
+                    self.push_plain(err_c, format!("Resumen AppCheck: {} paquete(s) con alerta.", threats));
+                }
+            }
+            "selftest" | "test" => {
+                let cases = appcheck::run_selftest();
+                let mut passed = 0usize;
+                self.push_plain(Color::rgb(56, 189, 248), "AppCheck Self-Test (ejemplos de malware y apps oficiales de OrbytOS):");
+                for (name, expected, rep, ok) in &cases {
+                    if *ok {
+                        passed += 1;
+                    }
+                    let col = if *ok { ok_c } else { err_c };
+                    let tag = if *ok { "PASS" } else { "FAIL" };
+                    self.push_plain(
+                        col,
+                        format!(
+                            "  [{}] {:<18} -> {:<24} riesgo {:>3}/100 ({}) [esp: {}]",
+                            tag,
+                            name,
+                            rep.verdict.short_label(),
+                            rep.malware_score,
+                            rep.threat_family.short_label(),
+                            expected
+                        ),
+                    );
+                }
+                self.push_plain(
+                    if passed == cases.len() { ok_c } else { err_c },
+                    format!("Resultado Self-Test: {}/{} pruebas superadas.", passed, cases.len()),
+                );
+            }
+            "sample" | "ejemplo" | "demo" => {
+                let Some(&kind) = args.get(1) else {
+                    self.push_plain(dim, "Uso: appcheck sample <stealer|ransomware|spyware|shell|dropper|sabotage|tampered|clean>");
+                    return AppAction::None;
+                };
+                match appcheck::build_demo_sample(kind) {
+                    Ok((_, bytes)) => {
+                        let _ = fs::mkdir(dolphin::DOWNLOADS_DIR);
+                        let clean_k = kind.trim().to_ascii_lowercase();
+                        let out_p = format!("{}/test_{}.orp", dolphin::DOWNLOADS_DIR, clean_k);
+                        match fs::write_file(&out_p, &bytes) {
+                            Ok(()) => {
+                                persist::mark_dirty();
+                                self.push_plain(ok_c, format!("Muestra inofensiva '{}' guardada en {}", clean_k, out_p));
+                                self.push_plain(dim, format!("  Pruébala con: appcheck scan {}  o  install {}", out_p, out_p));
+                            }
+                            Err(e) => self.push_plain(err_c, format!("appcheck sample: {}", e)),
+                        }
+                    }
+                    Err(e) => self.push_plain(err_c, format!("appcheck sample: {}", e)),
+                }
+            }
+            "train" | "entrenar" => {
+                let (Some(&lbl), Some(&target)) = (args.get(1), args.get(2)) else {
+                    self.push_plain(dim, "Uso: appcheck train <malware|safe> <ruta.orp | id_app>");
+                    return AppAction::None;
+                };
+                let is_mal = match lbl.to_ascii_lowercase().as_str() {
+                    "malware" | "mal" | "bad" | "threat" => true,
+                    "safe" | "clean" | "benign" | "seguro" | "limpio" => false,
+                    _ => {
+                        self.push_plain(err_c, "Etiqueta inválida: usa 'malware' o 'safe'");
+                        return AppAction::None;
+                    }
+                };
+                match appcheck::train_local_sample(is_mal, target, &self.cwd) {
+                    Ok(s) => {
+                        let tag = if s.is_malware { "MALWARE" } else { "SEGURO" };
+                        self.push_plain(
+                            ok_c,
+                            format!(
+                                "AppCheck entrenado: '{}' ({}) marcado como {} [{}...]",
+                                s.name,
+                                s.app_id,
+                                tag,
+                                &s.sha256[..12.min(s.sha256.len())]
+                            ),
+                        );
+                    }
+                    Err(e) => self.push_plain(err_c, format!("appcheck train: {}", e)),
+                }
+            }
+            "samples" | "muestras" => {
+                let all = appcheck::load_local_samples();
+                self.push_plain(Color::rgb(56, 189, 248), format!("Muestras locales de AppCheck ({}):", all.len()));
+                if all.is_empty() {
+                    self.push_plain(dim, "  (ninguna todavía; usa 'appcheck train <malware|safe> <ruta.orp>')");
+                }
+                for s in &all {
+                    let tag = if s.is_malware { "malware" } else { "safe   " };
+                    let col = if s.is_malware { err_c } else { ok_c };
+                    self.push_plain(
+                        col,
+                        format!("  [{}] {:<16} {}  sha256:{}...", tag, s.app_id, s.name, &s.sha256[..12]),
+                    );
+                }
+            }
+            "forget" | "olvidar" => {
+                let Some(&pref) = args.get(1) else {
+                    self.push_plain(dim, "Uso: appcheck forget <hash_o_id>");
+                    return AppAction::None;
+                };
+                match appcheck::forget_local_sample(pref) {
+                    Ok(rem) => self.push_plain(ok_c, format!("AppCheck: eliminada muestra '{}'", rem.name)),
+                    Err(e) => self.push_plain(err_c, format!("appcheck forget: {}", e)),
+                }
+            }
+            "quarantine" | "cuarentena" => {
+                let qsub = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| String::from("list"));
+                match qsub.as_str() {
+                    "list" | "ls" => {
+                        let q = appcheck::list_quarantined();
+                        self.push_plain(Color::rgb(56, 189, 248), format!("Cuarentena AppCheck ({}):", q.len()));
+                        if q.is_empty() {
+                            self.push_plain(dim, "  (vacía)");
+                        }
+                        for (name, sz) in q {
+                            self.push_plain(fg, format!("  {} ({} B)", name, sz));
+                        }
+                    }
+                    "add" | "put" => {
+                        let Some(&target) = args.get(2) else {
+                            self.push_plain(dim, "Uso: appcheck quarantine add <ruta.orp>");
+                            return AppAction::None;
+                        };
+                        let norm = fs::normalize_path(&self.cwd, Self::strip_token_wrappers(target));
+                        match appcheck::quarantine_orp_file(&norm) {
+                            Ok(qp) => self.push_plain(ok_c, format!("Movido a cuarentena: {}", qp)),
+                            Err(e) => self.push_plain(err_c, format!("appcheck quarantine: {}", e)),
+                        }
+                    }
+                    "rm" | "del" | "delete" => {
+                        let Some(&name) = args.get(2) else {
+                            self.push_plain(dim, "Uso: appcheck quarantine rm <nombre>");
+                            return AppAction::None;
+                        };
+                        match appcheck::delete_quarantined(name) {
+                            Ok(()) => self.push_plain(ok_c, format!("Eliminado de cuarentena: {}", name)),
+                            Err(e) => self.push_plain(err_c, format!("appcheck quarantine: {}", e)),
+                        }
+                    }
+                    _ => self.push_plain(dim, "Uso: appcheck quarantine <list | add <ruta> | rm <nombre>>"),
+                }
+            }
+            _ => {
+                self.push_plain(err_c, format!("appcheck: subcomando '{}' desconocido (usa 'appcheck help')", sub));
+            }
+        }
+        AppAction::None
     }
 
     fn apply_dolphin_list(
@@ -1953,9 +2959,31 @@ impl TerminalApp {
             self.push_plain(fg, "  dolphin - list <url|ruta.dl>             Aplica o actualiza una lista externa (.dl)");
             self.push_plain(fg, "  dolphin - list update [id|nº]            Actualiza las listas externas (.dl)");
             self.push_plain(fg, "  dolphin - list rm <id|nº|url>            Elimina una lista externa (.dl)");
+            self.push_plain(fg, "  dolphin - keysign                        Muestra certificados KeySign y listas .ks");
+            self.push_plain(fg, "  dolphin - keysign <url|ruta.ks>          Instala o actualiza una lista de certificados (.ks)");
+            self.push_plain(fg, "  dolphin - keysign update | rm <id|nº>    Gestiona listas KeySign (.ks)");
             self.push_plain(fg, "  dolphin -I <url|nombre>                  Inspecciona estado, Content-Type y tamaño");
             self.push_plain(fg, "  dolphin ls                               Lista los archivos en Descargas");
             return AppAction::None;
+        }
+
+        let ks_args: Option<&[&str]> = if args[0] == "-"
+            && args
+                .get(1)
+                .map(|s| s.eq_ignore_ascii_case("keysign") || s.eq_ignore_ascii_case("ks"))
+                .unwrap_or(false)
+        {
+            Some(&args[2..])
+        } else if matches!(
+            args[0].to_ascii_lowercase().as_str(),
+            "-keysign" | "--keysign" | "-ks" | "--ks" | "keysign"
+        ) {
+            Some(&args[1..])
+        } else {
+            None
+        };
+        if let Some(kargs) = ks_args {
+            return self.exec_dolphin_keysign(kargs, fg, dim, ok_c, err_c);
         }
 
         let list_args: Option<&[&str]> = if args[0] == "-"
@@ -2006,6 +3034,16 @@ impl TerminalApp {
                     }
                     self.push_plain(dim, "Gestionar: dolphin - list <url.dl> | update | rm <id|nº>");
                 }
+                let ks_lists = keysign::load_ks_lists();
+                self.push_plain(Color::WHITE, "");
+                if ks_lists.is_empty() {
+                    self.push_plain(Color::rgb(56, 189, 248), "Listas KeySign (.ks): (ninguna instalada; usa 'dolphin - keysign <url.ks>')");
+                } else {
+                    self.push_plain(Color::rgb(56, 189, 248), format!("Listas KeySign (.ks) ({}):", ks_lists.len()));
+                    for (idx, kl) in ks_lists.iter().enumerate() {
+                        self.push_plain(ok_c, format!("  [{}] {} ({}) — {} cert, {} apps", idx + 1, kl.id, kl.name, kl.certs.len(), kl.programs.len()));
+                    }
+                }
                 self.push_plain(dim, "Instala cualquier app con: dolphin - download <nombre>");
                 return AppAction::None;
             }
@@ -2048,10 +3086,18 @@ impl TerminalApp {
                         self.push_plain(dim, "Uso: dolphin - list <url|ruta.dl>");
                         return AppAction::None;
                     };
-                    self.apply_dolphin_list(src, fg, dim, ok_c, err_c);
+                    if keysign::is_ks_source(src) {
+                        self.apply_keysign_list(src, fg, dim, ok_c, err_c);
+                    } else {
+                        self.apply_dolphin_list(src, fg, dim, ok_c, err_c);
+                    }
                 }
                 _ => {
-                    self.apply_dolphin_list(largs[0], fg, dim, ok_c, err_c);
+                    if keysign::is_ks_source(largs[0]) {
+                        self.apply_keysign_list(largs[0], fg, dim, ok_c, err_c);
+                    } else {
+                        self.apply_dolphin_list(largs[0], fg, dim, ok_c, err_c);
+                    }
                 }
             }
             return AppAction::None;
@@ -2145,6 +3191,11 @@ impl TerminalApp {
             return AppAction::None;
         }
 
+        if keysign::is_ks_source(target) {
+            self.apply_keysign_list(target, fg, dim, ok_c, err_c);
+            return AppAction::None;
+        }
+
         if let Some((pkg, bytes)) = orp::build_official_orp(target) {
             if pkg.native && pkg.id == "dolphin" {
                 let (pkg_path, pkg_bytes, already) = dolphin::install_desktop_app();
@@ -2235,17 +3286,66 @@ impl TerminalApp {
                     ),
                 );
                 self.push_plain(fg, format!("  Guardado en: {}", res.path));
-                if dolphin::is_orp_file_or_magic(&res.filename, &res.path) {
-                    match orp::install_orp_file(&res.path) {
-                        Ok((inst_path, pkg, is_dolphin)) => {
-                            persist::mark_dirty();
-                            self.push_plain(ok_c, format!("  Instalado paquete .orp '{}' -> {}", pkg.name, inst_path));
-                            if is_dolphin {
-                                return AppAction::InstallDolphin;
+                if keysign::is_ks_source(&res.filename) || keysign::is_ks_source(&res.path) {
+                    self.apply_keysign_list(&res.path, fg, dim, ok_c, err_c);
+                } else if dolphin::is_orp_file_or_magic(&res.filename, &res.path) {
+                    if let Ok((pkg, ks_live)) = keysign::verify_orp_file_online(&res.path) {
+                        if ks_live.is_blocked() {
+                            self.push_plain(
+                                err_c,
+                                format!("  BLOQUEADO por KeySign: '{}' — {}", pkg.name, ks_live.detail_line()),
+                            );
+                            if let Ok(bytes) = fs::read_file(&res.path) {
+                                self.install_modal = Some(AppInstallModal::new(pkg, bytes, res.path));
+                            }
+                            return AppAction::None;
+                        }
+                    }
+                    match appcheck::inspect_orp_file(&res.path) {
+                        Ok((_, report)) if report.verdict == appcheck::Verdict::Trusted => {
+                            self.push_plain(
+                                ok_c,
+                                format!(
+                                    "  AppCheck + KeySign: Verificado y seguro (riesgo {}%, {})",
+                                    report.malware_score,
+                                    report.signature.detail_line()
+                                ),
+                            );
+                            match orp::install_orp_file(&res.path) {
+                                Ok((inst_path, pkg, is_dolphin)) => {
+                                    persist::mark_dirty();
+                                    self.push_plain(ok_c, format!("  Instalado paquete .orp '{}' -> {}", pkg.name, inst_path));
+                                    if is_dolphin {
+                                        return AppAction::InstallDolphin;
+                                    }
+                                }
+                                Err(e) => {
+                                    self.push_plain(err_c, format!("  Error instalando .orp: {}", e));
+                                }
+                            }
+                        }
+                        Ok((pkg, report)) => {
+                            let col = if report.verdict == appcheck::Verdict::Malware {
+                                err_c
+                            } else {
+                                Color::rgb(251, 191, 36)
+                            };
+                            self.push_plain(
+                                col,
+                                format!(
+                                    "  AppCheck [{}]: '{}' (riesgo {}/100, firma {})",
+                                    report.verdict.short_label(),
+                                    pkg.name,
+                                    report.malware_score,
+                                    report.signature.short_label()
+                                ),
+                            );
+                            if let Ok(bytes) = fs::read_file(&res.path) {
+                                self.install_modal = Some(AppInstallModal::new(pkg, bytes, res.path));
                             }
                         }
                         Err(e) => {
-                            self.push_plain(err_c, format!("  Error instalando .orp: {}", e));
+                            self.push_plain(err_c, format!("  Error .orp: {}", e));
                         }
                     }
                 }
@@ -2371,15 +3471,7 @@ impl TerminalApp {
             if row_idx < self.lines.len() {
                 let mut cx = shell_rect.x + pad;
                 for (col, text) in &self.lines[row_idx].spans {
-                    let c = if theme.mode == ThemeMode::Light && *col == Color::rgb(220, 226, 236) {
-                        theme.text_primary
-                    } else if theme.mode == ThemeMode::Light && *col == Color::rgb(228, 234, 244) {
-                        theme.text_primary
-                    } else if theme.mode == ThemeMode::Light && *col == Color::rgb(240, 244, 250) {
-                        theme.text_primary
-                    } else {
-                        *col
-                    };
+                    let c = if theme.mode == ThemeMode::Light { on_light(*col, theme) } else { *col };
                     draw_text(canvas, cx, py, text, FontStyle::Mono14, c);
                     cx += measure_text(text, FontStyle::Mono14).0;
                 }
@@ -2496,7 +3588,7 @@ impl TerminalApp {
         let top = rect.y + dock_h + pad;
         let vis = if my < top { -1 } else { (my - top) / line_h };
         let total = self.lines.len() + 1;
-        let row = (self.view_start.get() as i64 + vis as i64).clamp(0, total as i64 - 1) as usize;
+        let row = (self.view_start.get() as i64 + vis as i64).clamp(0, (total as i64 - 1).max(0)) as usize;
         let cw = measure_text("M", FontStyle::Mono14).0.max(1);
         let col = ((mx - rect.x - pad + cw / 2) / cw).max(0) as usize;
         let len = self.row_text(row).chars().count();
@@ -2894,6 +3986,35 @@ impl TerminalApp {
 
 /// Runs a single OrbytShell command headlessly from a persistent working directory
 /// and returns its plain-text output (excluding the echoed shell prompt).
+/// Comandos que una app encerrada por AppVault (ConsoleKit) no puede usar: controlan
+/// otras apps (`kill`, `open`, `ps`), cambian el sistema (`theme`, `lang`, `ntp`, red),
+/// instalan software o acceden al hardware/kernel directamente.
+const APPVAULT_BLOCKED: &[&str] = &[
+    "kill", "open", "ps", "hilos", "top", "htop", "kit", "theme", "lang", "install", "dolphin", "keysign", "appcheck", "rion", "ring3",
+    "ejecutar", "nvme", "usb", "lsusb", "diag", "dmesg", "dhcp", "ntp", "net", "reboot", "shutdown", "poweroff",
+];
+
+/// Si el hilo está dentro de un sandbox AppVault y `argv` usa un comando vetado, lo devuelve.
+fn appvault_blocked(argv: &[String]) -> Option<String> {
+    if !fs::sandboxed() {
+        return None;
+    }
+    let mut i = 0;
+    while let Some(word) = argv.get(i) {
+        let w = word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
+        if matches!(w.as_str(), "sudo" | "doas" | "time" | "nohup" | "env" | "command" | "exec") {
+            i += 1;
+            continue;
+        }
+        if w == "repeat" {
+            i += 2; // repeat N COMANDO…
+            continue;
+        }
+        return if APPVAULT_BLOCKED.contains(&w.as_str()) { Some(w) } else { None };
+    }
+    None
+}
+
 pub fn run_command_capture(cwd: &mut String, cmdline: &str) -> String {
     let trimmed = cmdline.trim();
     if trimmed.is_empty() {
@@ -2927,6 +4048,7 @@ pub fn run_command_capture(cwd: &mut String, cmdline: &str) -> String {
         hist_idx: None,
         scroll_offset: 0,
         rion_link: None,
+        rion_waiting: false,
         from_app_console: true,
         last_rect: Cell::new(Rect::new(0, 0, 800, 500)),
         install_modal: None,
@@ -2978,6 +4100,21 @@ fn edit_distance(a: &str, b: &str) -> usize {
         prev = cur;
     }
     prev[b.len()]
+}
+
+/// Terminal colours are chosen for a dark background: on a light one, whites and pale greys
+/// become the normal text colour and the rest is darkened until it can be read.
+fn on_light(c: Color, theme: &Theme) -> Color {
+    let (r, g, b) = (c.r as u32, c.g as u32, c.b as u32);
+    let luma = (r * 299 + g * 587 + b * 114) / 1000;
+    if luma > 200 && r.max(g).max(b) - r.min(g).min(b) < 40 {
+        return theme.text_primary;
+    }
+    if luma <= 105 {
+        return c;
+    }
+    let k = |v: u32| (v * 105 / luma) as u8;
+    Color::rgba(k(r), k(g), k(b), c.a)
 }
 
 /// Applies an SGR parameter string (e.g. `38;2;r;g;b`, `0`, `31`, `1;92`) to a color.

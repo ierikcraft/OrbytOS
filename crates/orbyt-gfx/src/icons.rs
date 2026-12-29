@@ -1,9 +1,12 @@
+use crate::icon_data::*;
+#[allow(unused_imports)]
 use crate::icon_data::{
     ICON_BROWSER_24, ICON_BROWSER_48, ICON_BROWSER_64, ICON_CALCULATOR_24, ICON_CALCULATOR_48,
     ICON_CALCULATOR_64, ICON_CALENDAR_24, ICON_CALENDAR_48, ICON_CALENDAR_64, ICON_CLOCK_24,
     ICON_CLOCK_48, ICON_CLOCK_64, ICON_CODE_18, ICON_CODE_48, ICON_CONVERTER_24,
     ICON_CONVERTER_48, ICON_CONVERTER_64, ICON_DOLPHIN_24, ICON_DOLPHIN_48, ICON_DOLPHIN_64,
-    ICON_DRIVE_48, ICON_EXPLORER_24, ICON_EXPLORER_48, ICON_EXPLORER_64, ICON_FILE_18,
+    ICON_DOLPHIN_STORE_24, ICON_DOLPHIN_STORE_48, ICON_DOLPHIN_STORE_64, ICON_DRIVE_48,
+    ICON_EXPLORER_24, ICON_EXPLORER_48, ICON_EXPLORER_64, ICON_FILE_18,
     ICON_FILE_48, ICON_FOLDER_18, ICON_FOLDER_48, ICON_LAUNCHPAD_24, ICON_LAUNCHPAD_48,
     ICON_MONITOR_24, ICON_MONITOR_48, ICON_MONITOR_64, ICON_NOTES_24, ICON_NOTES_48,
     ICON_NOTES_64, ICON_SETTINGS_24, ICON_SETTINGS_48, ICON_SETTINGS_64, ICON_TASKS_24,
@@ -37,6 +40,19 @@ pub enum AppIconKind {
     Audiox,
     Oreo,
     PhoneMirror,
+    Paint,
+    Vault,
+    DiskUtil,
+    TranslateKit,
+    DolphinStore,
+    Messages,
+    OrbytDrop,
+    Backup,
+    Weather,
+    PdFer,
+    Chromium,
+    Zipper,
+    RionAi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +76,50 @@ pub fn draw_orbyt_logo(canvas: &mut Canvas, cx: i32, cy: i32, size: i32, color: 
     canvas.blit_alpha_mask(cx - dim / 2, cy - dim / 2, dim, dim, mask, color);
 }
 
+/// What the Calendar icon shows: language (0 es, 1 en, 2 ca) << 9 | month << 5 | day. 0 = no date yet.
+static CALENDAR_DATE: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
+/// Sets the date of the Calendar icon (`month` 1..=12, `day` 1..=31, `lang` 0 es, 1 en, 2 ca).
+pub fn set_calendar_date(month: u8, day: u8, lang: u8) {
+    if (1..=12).contains(&month) && (1..=31).contains(&day) && lang < 3 {
+        let v = (lang as u16) << 9 | (month as u16) << 5 | day as u16;
+        CALENDAR_DATE.store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Changes whenever the Calendar icon does: for caches of drawn icons.
+pub fn calendar_stamp() -> u16 {
+    CALENDAR_DATE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn draw_calendar_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    let (base, text) = match size {
+        64 => (ICON_CALENDAR_64, CALENDAR_TEXT_64),
+        48 => (ICON_CALENDAR_48, CALENDAR_TEXT_48),
+        _ => (ICON_CALENDAR_24, CALENDAR_TEXT_24),
+    };
+    canvas.blit_rgba(x, y, size, size, base);
+    let v = calendar_stamp() as usize;
+    if v == 0 {
+        return;
+    }
+    let (lang, month, day) = (v >> 9, (v >> 5) & 15, v & 31);
+    // The strips of save_calendar_text: 31 days, then 12 months per language.
+    let s = size as usize;
+    let (day_y, day_h) = (s * 3 / 8, s * 15 / 16 - s * 3 / 8);
+    let (mon_y, mon_h) = (s / 16, s * 3 / 8 - s / 16);
+    let day_at = (day - 1) * s * day_h;
+    let mon_at = 31 * s * day_h + (lang * 12 + month - 1) * s * mon_h;
+    canvas.blit_alpha_mask(x, y + mon_y as i32, size, mon_h as i32, &text[mon_at..], Color::rgba(255, 255, 255, 248));
+    canvas.blit_alpha_mask(x, y + day_y as i32, size, day_h as i32, &text[day_at..], Color::rgb(36, 40, 50));
+}
+
 fn draw_procedural_app_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32, kind: AppIconKind) -> bool {
     match kind {
+        AppIconKind::Calendar => {
+            draw_calendar_icon(canvas, x, y, size);
+            true
+        }
         AppIconKind::Craft => {
             draw_craft_icon(canvas, x, y, size);
             true
@@ -90,6 +148,54 @@ fn draw_procedural_app_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32, kind
             draw_phone_mirror_icon(canvas, x, y, size);
             true
         }
+        AppIconKind::Paint => {
+            draw_paint_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::Vault => {
+            draw_vault_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::DiskUtil => {
+            draw_diskutil_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::TranslateKit => {
+            draw_translatekit_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::Messages => {
+            draw_messages_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::OrbytDrop => {
+            draw_orbytdrop_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::Backup => {
+            draw_backup_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::Weather => {
+            draw_weather_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::PdFer => {
+            draw_pdfer_icon(canvas, x, y, size);
+            true
+        }
+        AppIconKind::Zipper => {
+            draw_bitmap_app_icon(canvas, x, y, size, &[ICON_ZIPPER_128, ICON_ZIPPER_64, ICON_ZIPPER_48, ICON_ZIPPER_24]);
+            true
+        }
+        AppIconKind::RionAi => {
+            draw_bitmap_app_icon(canvas, x, y, size, &[ICON_RIONAI_128, ICON_RIONAI_64, ICON_RIONAI_48, ICON_RIONAI_24]);
+            true
+        }
+        AppIconKind::Chromium => {
+            draw_chromium_icon(canvas, x, y, size);
+            true
+        }
         _ => false,
     }
 }
@@ -103,22 +209,35 @@ pub fn draw_app_icon_64(canvas: &mut Canvas, x: i32, y: i32, kind: AppIconKind) 
         AppIconKind::Explorer => ICON_EXPLORER_64,
         AppIconKind::Browser => ICON_BROWSER_64,
         AppIconKind::Dolphin => ICON_DOLPHIN_64,
+        AppIconKind::DolphinStore => ICON_DOLPHIN_STORE_64,
         AppIconKind::Terminal => ICON_TERMINAL_64,
         AppIconKind::Notes => ICON_NOTES_64,
-        AppIconKind::Calendar => ICON_CALENDAR_64,
         AppIconKind::Clock => ICON_CLOCK_64,
         AppIconKind::Tasks => ICON_TASKS_64,
         AppIconKind::Converter => ICON_CONVERTER_64,
         AppIconKind::Calculator => ICON_CALCULATOR_64,
         AppIconKind::ActivityMonitor => ICON_MONITOR_64,
         AppIconKind::Settings => ICON_SETTINGS_64,
-        AppIconKind::Craft
+        AppIconKind::Calendar
+        | AppIconKind::Craft
         | AppIconKind::PostIts
         | AppIconKind::Photos
         | AppIconKind::LookIn
         | AppIconKind::Audiox
         | AppIconKind::Oreo
-        | AppIconKind::PhoneMirror => unreachable!(),
+        | AppIconKind::PhoneMirror
+        | AppIconKind::Paint
+        | AppIconKind::Vault
+        | AppIconKind::DiskUtil
+        | AppIconKind::TranslateKit
+        | AppIconKind::Messages
+        | AppIconKind::OrbytDrop
+        | AppIconKind::Backup
+        | AppIconKind::Weather
+        | AppIconKind::PdFer
+        | AppIconKind::Chromium
+        | AppIconKind::Zipper
+        | AppIconKind::RionAi => unreachable!(),
     };
     canvas.blit_rgba(x, y, 64, 64, data);
 }
@@ -132,22 +251,35 @@ pub fn draw_app_icon(canvas: &mut Canvas, x: i32, y: i32, kind: AppIconKind) {
         AppIconKind::Explorer => ICON_EXPLORER_48,
         AppIconKind::Browser => ICON_BROWSER_48,
         AppIconKind::Dolphin => ICON_DOLPHIN_48,
+        AppIconKind::DolphinStore => ICON_DOLPHIN_STORE_48,
         AppIconKind::Terminal => ICON_TERMINAL_48,
         AppIconKind::Notes => ICON_NOTES_48,
-        AppIconKind::Calendar => ICON_CALENDAR_48,
         AppIconKind::Clock => ICON_CLOCK_48,
         AppIconKind::Tasks => ICON_TASKS_48,
         AppIconKind::Converter => ICON_CONVERTER_48,
         AppIconKind::Calculator => ICON_CALCULATOR_48,
         AppIconKind::ActivityMonitor => ICON_MONITOR_48,
         AppIconKind::Settings => ICON_SETTINGS_48,
-        AppIconKind::Craft
+        AppIconKind::Calendar
+        | AppIconKind::Craft
         | AppIconKind::PostIts
         | AppIconKind::Photos
         | AppIconKind::LookIn
         | AppIconKind::Audiox
         | AppIconKind::Oreo
-        | AppIconKind::PhoneMirror => unreachable!(),
+        | AppIconKind::PhoneMirror
+        | AppIconKind::Paint
+        | AppIconKind::Vault
+        | AppIconKind::DiskUtil
+        | AppIconKind::TranslateKit
+        | AppIconKind::Messages
+        | AppIconKind::OrbytDrop
+        | AppIconKind::Backup
+        | AppIconKind::Weather
+        | AppIconKind::PdFer
+        | AppIconKind::Chromium
+        | AppIconKind::Zipper
+        | AppIconKind::RionAi => unreachable!(),
     };
     canvas.blit_rgba(x, y, 48, 48, data);
 }
@@ -161,145 +293,49 @@ pub fn draw_app_icon_24(canvas: &mut Canvas, x: i32, y: i32, kind: AppIconKind) 
         AppIconKind::Explorer => ICON_EXPLORER_24,
         AppIconKind::Browser => ICON_BROWSER_24,
         AppIconKind::Dolphin => ICON_DOLPHIN_24,
+        AppIconKind::DolphinStore => ICON_DOLPHIN_STORE_24,
         AppIconKind::Terminal => ICON_TERMINAL_24,
         AppIconKind::Notes => ICON_NOTES_24,
-        AppIconKind::Calendar => ICON_CALENDAR_24,
         AppIconKind::Clock => ICON_CLOCK_24,
         AppIconKind::Tasks => ICON_TASKS_24,
         AppIconKind::Converter => ICON_CONVERTER_24,
         AppIconKind::Calculator => ICON_CALCULATOR_24,
         AppIconKind::ActivityMonitor => ICON_MONITOR_24,
         AppIconKind::Settings => ICON_SETTINGS_24,
-        AppIconKind::Craft
+        AppIconKind::Calendar
+        | AppIconKind::Craft
         | AppIconKind::PostIts
         | AppIconKind::Photos
         | AppIconKind::LookIn
         | AppIconKind::Audiox
         | AppIconKind::Oreo
-        | AppIconKind::PhoneMirror => unreachable!(),
+        | AppIconKind::PhoneMirror
+        | AppIconKind::Paint
+        | AppIconKind::Vault
+        | AppIconKind::DiskUtil
+        | AppIconKind::TranslateKit
+        | AppIconKind::Messages
+        | AppIconKind::OrbytDrop
+        | AppIconKind::Backup
+        | AppIconKind::Weather
+        | AppIconKind::PdFer
+        | AppIconKind::Chromium
+        | AppIconKind::Zipper
+        | AppIconKind::RionAi => unreachable!(),
     };
     canvas.blit_rgba(x, y, 24, 24, data);
 }
 
 fn draw_postits_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
-    let rad = (size * 22) / 100;
-    fill_rounded_rect_vgradient(
-        canvas, x, y, size, size, rad,
-        Color::rgb(46, 52, 68), Color::rgb(28, 32, 44),
-    );
-    stroke_rounded_rect(canvas, x, y, size, size, rad, Color::rgba(255, 255, 255, 55));
-
-    let note_w = (size * 52) / 100;
-    let note_h = (size * 50) / 100;
-    let nr = (size * 8) / 100;
-
-    // Pale sky-blue background sticky note
-    let bx = x + (size * 11) / 100;
-    let by = y + (size * 12) / 100;
-    fill_rounded_rect(canvas, bx, by, note_w, note_h, nr, Color::rgb(125, 211, 252));
-    fill_rounded_rect(canvas, bx, by, note_w, (note_h / 4).max(3), nr, Color::rgb(56, 189, 248));
-
-    // Coral pink middle sticky note
-    let px = x + (size * 34) / 100;
-    let py = y + (size * 18) / 100;
-    fill_rounded_rect(canvas, px - 1, py + 1, note_w, note_h, nr, Color::rgba(0, 0, 0, 55));
-    fill_rounded_rect(canvas, px, py, note_w, note_h, nr, Color::rgb(249, 168, 212));
-    fill_rounded_rect(canvas, px, py, note_w, (note_h / 4).max(3), nr, Color::rgb(244, 114, 182));
-
-    // Front sunny yellow Post-it with dog-ear corner & ruled ink lines
-    let fx = x + (size * 20) / 100;
-    let fy = y + (size * 34) / 100;
-    let fw = (size * 56) / 100;
-    let fh = (size * 52) / 100;
-    fill_rounded_rect(canvas, fx - 1, fy + 2, fw, fh, nr, Color::rgba(0, 0, 0, 70));
-    fill_rounded_rect(canvas, fx, fy, fw, fh, nr, Color::rgb(254, 240, 138));
-    fill_rounded_rect(canvas, fx, fy, fw, (fh / 4).max(3), nr, Color::rgb(250, 204, 21));
-
-    let fold = (size * 13) / 100;
-    let fex = fx + fw - fold;
-    let fey = fy + fh - fold;
-    for dy in 0..fold {
-        canvas.fill_rect(fex + dy, fey + dy, fold - dy, 1, Color::rgb(234, 179, 8));
-        if dy > 0 {
-            canvas.fill_rect(fex, fey + dy, dy, 1, Color::rgb(254, 249, 195));
-        }
-    }
-
-    if size >= 24 {
-        let lw = (fw * 64) / 100;
-        let lx = fx + (fw * 14) / 100;
-        let ly1 = fy + (fh * 44) / 100;
-        let ly2 = fy + (fh * 66) / 100;
-        canvas.fill_rect_alpha(lx, ly1, lw, (size / 24).max(1), Color::rgba(133, 77, 14, 135));
-        canvas.fill_rect_alpha(lx, ly2, (lw * 7) / 10, (size / 24).max(1), Color::rgba(133, 77, 14, 110));
-    }
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_POSTITS_128, ICON_POSTITS_64, ICON_POSTITS_48, ICON_POSTITS_24]);
 }
 
 fn draw_photos_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
-    let rad = (size * 22) / 100;
-    fill_rounded_rect_vgradient(
-        canvas, x, y, size, size, rad,
-        Color::rgb(252, 253, 255), Color::rgb(236, 240, 246),
-    );
-    stroke_rounded_rect(canvas, x, y, size, size, rad, Color::rgba(0, 0, 0, 38));
-
-    let cx = x + size / 2;
-    let cy = y + size / 2;
-    let pr = ((size * 13) / 100).max(3);
-    let dist = (size * 22) / 100;
-    let diag = (dist * 71) / 100;
-
-    let petals: [(i32, i32, Color); 8] = [
-        (0, -dist, Color::rgba(255, 69, 58, 215)),
-        (diag, -diag, Color::rgba(255, 149, 0, 215)),
-        (dist, 0, Color::rgba(255, 204, 0, 215)),
-        (diag, diag, Color::rgba(52, 199, 89, 215)),
-        (0, dist, Color::rgba(48, 176, 199, 215)),
-        (-diag, diag, Color::rgba(0, 122, 255, 215)),
-        (-dist, 0, Color::rgba(88, 86, 214, 215)),
-        (-diag, -diag, Color::rgba(175, 82, 222, 215)),
-    ];
-    for &(dx, dy, col) in &petals {
-        fill_circle_aa(canvas, cx + dx, cy + dy, pr, col);
-    }
-    fill_circle_aa(canvas, cx, cy, (pr / 2).max(2), Color::WHITE);
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_PHOTOS_128, ICON_PHOTOS_64, ICON_PHOTOS_48, ICON_PHOTOS_24]);
 }
 
 fn draw_lookin_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
-    let rad = (size * 22) / 100;
-    fill_rounded_rect_vgradient(
-        canvas, x, y, size, size, rad,
-        Color::rgb(30, 27, 75), Color::rgb(91, 33, 182),
-    );
-    stroke_rounded_rect(canvas, x, y, size, size, rad, Color::rgba(255, 255, 255, 72));
-
-    let cx = x + size / 2;
-    let cy = y + size / 2 + (size / 24);
-    let outer_r = (size * 30) / 100;
-    let mid_r = (size * 20) / 100;
-    let core_r = (size * 11) / 100;
-
-    fill_circle_aa(canvas, cx, cy, outer_r, Color::rgb(56, 189, 248));
-    fill_circle_aa(canvas, cx, cy, (outer_r * 86) / 100, Color::rgb(17, 24, 39));
-    fill_circle_aa(canvas, cx, cy, mid_r, Color::rgb(139, 92, 246));
-    fill_circle_aa(canvas, cx, cy, core_r, Color::rgb(15, 23, 42));
-
-    fill_circle_aa(
-        canvas,
-        cx - (core_r / 2).max(1),
-        cy - (core_r / 2).max(1),
-        (size / 14).max(1),
-        Color::rgba(224, 242, 254, 235),
-    );
-
-    let wx = x + (size * 72) / 100;
-    let wy = y + (size * 24) / 100;
-    fill_circle_aa(canvas, wx, wy, (size / 16).max(2), Color::rgb(52, 211, 153));
-    if size >= 24 {
-        let a1 = (size * 14) / 100;
-        let thick = (size * 3).clamp(14, 28);
-        draw_line_aa(canvas, wx - a1, wy - 2, wx + 2, wy + a1, thick, Color::rgba(52, 211, 153, 175));
-    }
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_LOOKIN_128, ICON_LOOKIN_64, ICON_LOOKIN_48, ICON_LOOKIN_24]);
 }
 
 /// Draws the Phone Mirroring app icon (pre-rendered 4x supersampled squircle).
@@ -364,81 +400,12 @@ fn draw_audiox_icon_old(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
 }
 
 fn draw_craft_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
-    let rad = (size * 22) / 100;
-    fill_rounded_rect_vgradient(
-        canvas,
-        x,
-        y,
-        size,
-        size,
-        rad,
-        Color::rgb(37, 99, 235),
-        Color::rgb(14, 165, 233),
-    );
-    stroke_rounded_rect(canvas, x, y, size, size, rad, Color::rgba(255, 255, 255, 75));
-    // Blueprint grid lines
-    let step = (size / 4).max(4);
-    for g in (step..size).step_by(step as usize) {
-        canvas.fill_rect_alpha(x + g, y + 3, 1, size - 6, Color::rgba(255, 255, 255, 28));
-        canvas.fill_rect_alpha(x + 3, y + g, size - 6, 1, Color::rgba(255, 255, 255, 28));
-    }
-    // Crisp white < / > code emblem + accent dot
-    let cy = y + size / 2;
-    let cx = x + size / 2;
-    let d = (size * 22) / 100;
-    let arm = (size * 14) / 100;
-    let thick = (size * 4).clamp(16, 42);
-    // Left '<'
-    draw_line_aa(canvas, cx - d, cy, cx - d + arm, cy - arm, thick, Color::WHITE);
-    draw_line_aa(canvas, cx - d, cy, cx - d + arm, cy + arm, thick, Color::WHITE);
-    // Right '>'
-    draw_line_aa(canvas, cx + d, cy, cx + d - arm, cy - arm, thick, Color::WHITE);
-    draw_line_aa(canvas, cx + d, cy, cx + d - arm, cy + arm, thick, Color::WHITE);
-    // Slash '/'
-    draw_line_aa(canvas, cx - 2, cy + arm, cx + 2, cy - arm, thick, Color::rgb(186, 230, 253));
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_CRAFT_128, ICON_CRAFT_64, ICON_CRAFT_48, ICON_CRAFT_24]);
 }
 
 /// Oreo (máquinas virtuales): pantallas anidadas, una dentro de otra.
 fn draw_oreo_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
-    let rad = (size * 22) / 100;
-    fill_rounded_rect_vgradient(
-        canvas,
-        x,
-        y,
-        size,
-        size,
-        rad,
-        Color::rgb(79, 70, 229),
-        Color::rgb(147, 51, 234),
-    );
-    stroke_rounded_rect(canvas, x, y, size, size, rad, Color::rgba(255, 255, 255, 75));
-    // Three nested screens = an OS running inside an OS.
-    let mut fx = x + (size * 16) / 100;
-    let mut fy = y + (size * 20) / 100;
-    let mut fw = (size * 68) / 100;
-    let mut fh = (size * 50) / 100;
-    let inset = (size * 9) / 100;
-    let fills = [
-        Color::rgba(15, 10, 45, 150),
-        Color::rgba(255, 255, 255, 60),
-        Color::rgb(255, 255, 255),
-    ];
-    for (i, fill) in fills.iter().enumerate() {
-        let r = ((size * (7 - i as i32 * 2)) / 100).max(1);
-        fill_rounded_rect(canvas, fx, fy, fw, fh, r, *fill);
-        if i < 2 {
-            stroke_rounded_rect(canvas, fx, fy, fw, fh, r, Color::rgba(255, 255, 255, 210));
-        }
-        fx += inset;
-        fy += (inset * 3) / 4;
-        fw -= inset * 2;
-        fh -= (inset * 3) / 2;
-    }
-    // Monitor stand
-    let sw = (size * 22) / 100;
-    let sy = y + (size * 20) / 100 + (size * 50) / 100;
-    fill_rounded_rect(canvas, x + size / 2 - 1 - size / 50, sy, (size / 25).max(2), (size * 8) / 100, 1, Color::rgba(255, 255, 255, 210));
-    fill_rounded_rect(canvas, x + (size - sw) / 2, sy + (size * 8) / 100, sw, (size / 20).max(2), 1, Color::rgba(255, 255, 255, 210));
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_OREO_128, ICON_OREO_64, ICON_OREO_48, ICON_OREO_24]);
 }
 
 /// Draws the 48x48 supersampled Launchpad Dock icon.
@@ -799,130 +766,7 @@ pub fn draw_volume_icon(canvas: &mut Canvas, cx: i32, cy: i32, volume: u8, muted
 
 /// Draws an anti-aliased macOS-style vector Camera app icon at `(x, y)` with side length `size`.
 pub fn draw_camera_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
-    let s = size.max(16);
-    let px = |num: i32| (num * s + 32) / 64;
-    let r = (s * 14 / 64).max(4);
-
-    // 1. Brushed silver-titanium squircle tile + top gloss + rim
-    fill_rounded_rect_vgradient(
-        canvas,
-        x,
-        y,
-        s,
-        s,
-        r,
-        Color::rgb(238, 242, 249),
-        Color::rgb(174, 184, 200),
-    );
-    fill_rounded_rect(
-        canvas,
-        x + 2,
-        y + 2,
-        (s - 4).max(4),
-        (s / 3).max(4),
-        (r - 2).max(2),
-        Color::rgba(255, 255, 255, 58),
-    );
-    stroke_rounded_rect(canvas, x, y, s, s, r, Color::rgba(255, 255, 255, 135));
-
-    // 2. Graphite camera chassis with top viewfinder prism & shutter button
-    let bx = x + px(9);
-    let bw = (s - px(18)).max(8);
-    let by = y + px(21);
-    let bh = px(28).max(8);
-    let br = px(6).max(2);
-
-    let hx = x + px(21);
-    let hw = px(22).max(6);
-    let hy = y + px(15);
-    let hh = px(10).max(4);
-    fill_rounded_rect_vgradient(
-        canvas,
-        hx,
-        hy,
-        hw,
-        hh,
-        px(4).max(2),
-        Color::rgb(72, 80, 96),
-        Color::rgb(34, 40, 52),
-    );
-    fill_rounded_rect(
-        canvas,
-        bx + px(5),
-        by - px(3).max(1),
-        px(7).max(2),
-        px(4).max(2),
-        2,
-        Color::rgb(200, 208, 222),
-    );
-
-    fill_rounded_rect(canvas, bx, by + px(2).max(1), bw, bh, br, Color::rgba(0, 0, 0, 55));
-    fill_rounded_rect_vgradient(
-        canvas,
-        bx,
-        by,
-        bw,
-        bh,
-        br,
-        Color::rgb(62, 68, 82),
-        Color::rgb(24, 28, 38),
-    );
-    stroke_rounded_rect(canvas, bx, by, bw, bh, br, Color::rgba(255, 255, 255, 45));
-
-    // Flash / indicator pill on top-right of body
-    fill_circle_aa(
-        canvas,
-        bx + bw - px(6).max(2),
-        by + px(6).max(2),
-        px(2).max(1),
-        Color::rgb(253, 224, 71),
-    );
-
-    // 3. Multi-layered 3D optical lens
-    let cx = x + s / 2;
-    let cy = by + bh / 2 + px(1);
-    let r_bezel = px(13).max(5);
-    let r_barrel = px(11).max(4);
-    let r_ring = px(9).max(3);
-    let r_glass = px(8).max(3);
-    let r_pupil = px(4).max(2);
-
-    fill_circle_aa(canvas, cx, cy, r_bezel, Color::rgb(208, 216, 228));
-    stroke_circle_subpixel(canvas, cx * 16 + 8, cy * 16 + 8, r_bezel * 16, 10, Color::rgba(255, 255, 255, 145));
-    fill_circle_aa(canvas, cx, cy, r_barrel, Color::rgb(20, 24, 34));
-    fill_circle_aa(canvas, cx, cy, r_ring, Color::rgb(48, 60, 84));
-    fill_circle_aa(canvas, cx, cy, r_glass, Color::rgb(16, 52, 128));
-    fill_circle_aa(
-        canvas,
-        cx + px(2),
-        cy + px(2),
-        px(5).max(2),
-        Color::rgba(56, 189, 248, 115),
-    );
-    fill_circle_aa(
-        canvas,
-        cx - px(1),
-        cy - px(1),
-        px(5).max(2),
-        Color::rgba(139, 92, 246, 85),
-    );
-    fill_circle_aa(canvas, cx, cy, r_pupil, Color::rgb(8, 14, 28));
-    fill_circle_aa(
-        canvas,
-        cx - px(3).max(1),
-        cy - px(3).max(1),
-        px(2).max(1),
-        Color::rgba(255, 255, 255, 215),
-    );
-    if s >= 36 {
-        fill_circle_aa(
-            canvas,
-            cx + px(2),
-            cy + px(2),
-            1,
-            Color::rgba(125, 211, 252, 190),
-        );
-    }
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_CAMERA_128, ICON_CAMERA_64, ICON_CAMERA_48, ICON_CAMERA_24]);
 }
 
 /// Draws a crisp anti-aliased PassKit security badge icon featuring a silver padlock
@@ -1039,6 +883,52 @@ pub fn draw_passkit_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32, warning
     fill_circle_aa(canvas, kbx, kby, px(2).max(1), hole_col);
 }
 
+fn draw_paint_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_PAINT_128, ICON_PAINT_64, ICON_PAINT_48, ICON_PAINT_24]);
+}
+
+fn draw_vault_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_VAULT_128, ICON_VAULT_64, ICON_VAULT_48, ICON_VAULT_24]);
+}
+
+fn draw_diskutil_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_DISKUTIL_128, ICON_DISKUTIL_64, ICON_DISKUTIL_48, ICON_DISKUTIL_24]);
+}
+
+fn draw_translatekit_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_TRANSLATEKIT_128, ICON_TRANSLATEKIT_64, ICON_TRANSLATEKIT_48, ICON_TRANSLATEKIT_24]);
+}
+
+/// Chromium (runs through TranslateKit/Soli): the three-part blue Chromium wheel on a light
+/// tile, with a small TranslateKit tile in the top-right corner like a notification badge.
+fn draw_chromium_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_CHROMIUM_128, ICON_CHROMIUM_64, ICON_CHROMIUM_48, ICON_CHROMIUM_24]);
+}
+
+fn draw_messages_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_MESSAGES_128, ICON_MESSAGES_64, ICON_MESSAGES_48, ICON_MESSAGES_24]);
+}
+
+/// OrbytDrop: ondas concéntricas sobre azul.
+fn draw_orbytdrop_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_ORBYTDROP_128, ICON_ORBYTDROP_64, ICON_ORBYTDROP_48, ICON_ORBYTDROP_24]);
+}
+
+/// Copias de seguridad: reloj dentro de una flecha circular.
+fn draw_backup_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_BACKUP_128, ICON_BACKUP_64, ICON_BACKUP_48, ICON_BACKUP_24]);
+}
+
+/// Tiempo: sol tras una nube sobre cielo azul.
+/// PDFer: hoja blanca con esquina doblada y banda roja sobre fondo rojo.
+pub fn draw_pdfer_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_PDFER_128, ICON_PDFER_64, ICON_PDFER_48, ICON_PDFER_24]);
+}
+
+fn draw_weather_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32) {
+    draw_bitmap_app_icon(canvas, x, y, size, &[ICON_WEATHER_128, ICON_WEATHER_64, ICON_WEATHER_48, ICON_WEATHER_24]);
+}
+
 /// Draws a crisp macOS-style black pointer cursor with a 1px white outline.
 pub fn draw_cursor(canvas: &mut Canvas, x: i32, y: i32) {
     #[rustfmt::skip]
@@ -1078,4 +968,51 @@ pub fn draw_cursor(canvas: &mut Canvas, x: i32, y: i32) {
             }
         }
     }
+}
+
+/// Draws a pre-rendered (supersampled) app icon. `set` holds the 128, 64, 48 and 24 px
+/// RGBA versions; other sizes are area-averaged from the next larger one.
+fn draw_bitmap_app_icon(canvas: &mut Canvas, x: i32, y: i32, size: i32, set: &[&[u8]; 4]) {
+    const SIZES: [i32; 4] = [128, 64, 48, 24];
+    if size <= 0 {
+        return;
+    }
+    if let Some(i) = SIZES.iter().position(|&s| s == size) {
+        canvas.blit_rgba(x, y, size, size, set[i]);
+        return;
+    }
+    // Smallest version that is still at least as big as the target (or the largest one).
+    let i = SIZES.iter().rposition(|&s| s >= size).unwrap_or(0);
+    let src = set[i];
+    let sw = SIZES[i] as usize;
+    let d = size as usize;
+    let mut out = alloc::vec![0u8; d * d * 4];
+    for dy in 0..d {
+        let y0 = dy * sw / d;
+        let y1 = ((dy + 1) * sw / d).max(y0 + 1).min(sw);
+        for dx in 0..d {
+            let x0 = dx * sw / d;
+            let x1 = ((dx + 1) * sw / d).max(x0 + 1).min(sw);
+            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let o = (sy * sw + sx) * 4;
+                    let pa = src[o + 3] as u32;
+                    r += src[o] as u32 * pa;
+                    g += src[o + 1] as u32 * pa;
+                    b += src[o + 2] as u32 * pa;
+                    a += pa;
+                    n += 1;
+                }
+            }
+            let o = (dy * d + dx) * 4;
+            if a > 0 {
+                out[o] = (r / a) as u8;
+                out[o + 1] = (g / a) as u8;
+                out[o + 2] = (b / a) as u8;
+                out[o + 3] = (a / n.max(1)) as u8;
+            }
+        }
+    }
+    canvas.blit_rgba(x, y, size, size, &out);
 }

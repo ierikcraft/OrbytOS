@@ -1,10 +1,13 @@
+#[cfg(not(target_arch = "wasm32"))]
 use core::arch::asm;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn outb(port: u16, val: u8) {
     asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn inb(port: u16) -> u8 {
     let val: u8;
@@ -12,11 +15,13 @@ pub unsafe fn inb(port: u16) -> u8 {
     val
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn outw(port: u16, val: u16) {
     asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn inw(port: u16) -> u16 {
     let val: u16;
@@ -24,11 +29,27 @@ pub unsafe fn inw(port: u16) -> u16 {
     val
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+/// Reads `buf` (an even number of bytes) from a 16-bit data port.
+#[inline]
+pub unsafe fn insw(port: u16, buf: &mut [u8]) {
+    asm!("rep insw", in("dx") port, inout("rdi") buf.as_mut_ptr() => _, inout("rcx") buf.len() / 2 => _, options(nostack, preserves_flags));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Writes `buf` (an even number of bytes) to a 16-bit data port.
+#[inline]
+pub unsafe fn outsw(port: u16, buf: &[u8]) {
+    asm!("rep outsw", in("dx") port, inout("rsi") buf.as_ptr() => _, inout("rcx") buf.len() / 2 => _, options(nostack, preserves_flags));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn outl(port: u16, val: u32) {
     asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn inl(port: u16) -> u32 {
     let val: u32;
@@ -41,21 +62,25 @@ pub unsafe fn io_wait() {
     outb(0x80, 0);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn cli() {
     asm!("cli", options(nomem, nostack));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn sti() {
     asm!("sti", options(nomem, nostack));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub unsafe fn hlt() {
     asm!("hlt", options(nomem, nostack));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub fn read_rflags() -> u64 {
     let flags: u64;
@@ -70,6 +95,7 @@ pub fn interrupts_enabled() -> bool {
     (read_rflags() & (1 << 9)) != 0
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub fn rdtsc() -> u64 {
     let lo: u32;
@@ -80,6 +106,7 @@ pub fn rdtsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub fn read_cr2() -> u64 {
     let val: u64;
@@ -90,6 +117,7 @@ pub fn read_cr2() -> u64 {
 }
 
 /// Ensures SSE / FXSAVE / FXRSTOR are enabled in CR0 and CR4.
+#[cfg(not(target_arch = "wasm32"))]
 pub unsafe fn enable_sse() {
     let mut cr0: u64;
     asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
@@ -101,6 +129,40 @@ pub unsafe fn enable_sse() {
     asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
     cr4 |= (1 << 9) | (1 << 10); // Set OSFXSR and OSXMMEXCPT
     asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+
+    // AVX, for programs: its registers are saved with XSAVE (interrupts and system calls),
+    // in an area of FX_BYTES that starts like FXSAVE's.
+    const XSAVE_AVX: u32 = (1 << 26) | (1 << 28);
+    if cpuid(1, 0).ecx & XSAVE_AVX == XSAVE_AVX {
+        asm!("mov cr4, {}", in(reg) cr4 | (1 << 18), options(nomem, nostack));
+        asm!("xsetbv", in("ecx") 0u32, in("eax") 7u32, in("edx") 0u32, options(nomem, nostack));
+        ORBYT_XSAVE = 1;
+    }
+}
+
+/// 1 when the extended state (AVX) is on and saved with XSAVE. Read by assembly.
+#[cfg(not(target_arch = "wasm32"))]
+#[no_mangle]
+pub static mut ORBYT_XSAVE: u32 = 0;
+
+/// Whether programs can use AVX.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn avx_on() -> bool {
+    unsafe { ORBYT_XSAVE != 0 }
+}
+
+/// Bytes of a saved FPU/SSE/AVX state; it goes at a multiple of 64.
+pub const FX_BYTES: usize = 896;
+
+/// Saves the current FPU/SSE/AVX state at `p` (FX_BYTES, multiple of 64).
+#[cfg(not(target_arch = "wasm32"))]
+pub unsafe fn save_fx(p: *mut u8) {
+    if avx_on() {
+        core::ptr::write_bytes(p.add(512), 0, 64);
+        asm!("xsave [{}]", in(reg) p, in("eax") 7u32, in("edx") 0u32, options(nostack));
+    } else {
+        asm!("fxsave [{}]", in(reg) p, options(nostack));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +173,7 @@ pub struct CpuIdResult {
     pub edx: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub fn cpuid(leaf: u32, subleaf: u32) -> CpuIdResult {
     let mut eax = leaf;
@@ -264,5 +327,73 @@ pub fn pc_speaker_beep(freq_hz: u32, duration_ms: u64) {
     unsafe {
         let tmp = inb(0x61) & 0xFC;
         outb(0x61, tmp);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// OrbytOS Web: the same functions on top of the browser (see `crate::web`).
+// ---------------------------------------------------------------------------------------
+
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn outb(port: u16, val: u8) {
+    crate::web::port_out(port, val as u32)
+}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn inb(_port: u16) -> u8 {
+    0xFF
+}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn outw(_port: u16, _val: u16) {}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn inw(_port: u16) -> u16 {
+    0xFFFF
+}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn insw(_port: u16, _buf: &mut [u8]) {}
+
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn outsw(_port: u16, _buf: &[u8]) {}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn outl(_port: u16, _val: u32) {}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn inl(_port: u16) -> u32 {
+    0xFFFF_FFFF
+}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn cli() {}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn sti() {}
+/// Waits for the next "interrupt": the browser's clock tick or user input.
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn hlt() {
+    crate::web::idle(crate::timer::MS_PER_TICK as u32)
+}
+#[cfg(target_arch = "wasm32")]
+pub fn read_rflags() -> u64 {
+    1 << 9
+}
+#[cfg(target_arch = "wasm32")]
+pub fn rdtsc() -> u64 {
+    crate::web::cycles()
+}
+#[cfg(target_arch = "wasm32")]
+pub fn read_cr2() -> u64 {
+    0
+}
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn enable_sse() {}
+#[cfg(target_arch = "wasm32")]
+pub fn cpuid(leaf: u32, _subleaf: u32) -> CpuIdResult {
+    let w = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let brand = crate::web::CPU_BRAND;
+    match leaf {
+        0 => CpuIdResult { eax: 1, ebx: w(b"Orby"), edx: w(b"tClo"), ecx: w(b"udPC") },
+        1 => CpuIdResult { eax: 0, ebx: (crate::web::vcpus() as u32) << 16, ecx: 0, edx: (1 << 25) | (1 << 26) },
+        0x8000_0000 => CpuIdResult { eax: 0x8000_0004, ebx: 0, ecx: 0, edx: 0 },
+        0x8000_0002..=0x8000_0004 => {
+            let o = ((leaf - 0x8000_0002) * 16) as usize;
+            CpuIdResult { eax: w(&brand[o..]), ebx: w(&brand[o + 4..]), ecx: w(&brand[o + 8..]), edx: w(&brand[o + 12..]) }
+        }
+        _ => CpuIdResult { eax: 0, ebx: 0, ecx: 0, edx: 0 },
     }
 }

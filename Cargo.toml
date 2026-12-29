@@ -3,6 +3,8 @@ members = [
     "crates/orbyt-gfx",
     "crates/orbyt-kernel",
     "crates/orbyt-ui",
+    "crates/soli",
+    "crates/wsoli",
     "crates/orbyt-boot",
 ]
 resolver = "2"

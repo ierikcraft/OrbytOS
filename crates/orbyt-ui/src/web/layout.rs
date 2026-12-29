@@ -74,6 +74,23 @@ pub struct Frag {
     pub baseline: Option<f32>,
     pub fixed: bool,
     pub z: Option<i64>,
+    /// `position: sticky` with a `top`: distance kept from the top of the viewport while
+    /// the parent box is on screen (applied when painting and hit-testing).
+    pub sticky_top: Option<f32>,
+}
+
+/// Extra downward offset of a sticky child `c` whose parent box spans `parent_y..+parent_h`
+/// (same coordinate space as `view_top`, the top edge of the viewport): it follows the
+/// viewport once scrolled past `top`, but never leaves its parent.
+pub fn sticky_shift(c: &Frag, parent_y: f32, parent_h: f32, view_top: f32) -> f32 {
+    let Some(top) = c.sticky_top else { return 0.0 };
+    let cy = parent_y + c.y + c.dy;
+    let want = view_top + top - cy;
+    if want <= 0.0 {
+        return 0.0;
+    }
+    let room = (parent_y + parent_h) - (cy + c.h);
+    want.min(room.max(0.0))
 }
 
 impl Frag {
@@ -93,6 +110,7 @@ impl Frag {
             baseline: None,
             fixed: false,
             z: None,
+            sticky_top: None,
         }
     }
 }
@@ -753,7 +771,7 @@ impl<'a> Layouter<'a> {
                 let num = |k: &str| d.attr(n, k).and_then(|v| v.trim().parse::<f32>().ok());
                 let mn = num("min").unwrap_or(0.0);
                 let mx = num("max").unwrap_or(1.0).max(mn + 1e-6);
-                let v = num("value").unwrap_or(0.0).clamp(mn, mx);
+                let v = num("value").unwrap_or(0.0).clamp(mn, (mx).max(mn));
                 let low = num("low").unwrap_or(mn);
                 let high = num("high").unwrap_or(mx);
                 let opt = num("optimum").unwrap_or((mn + mx) / 2.0);
@@ -1233,6 +1251,8 @@ impl<'a> Layouter<'a> {
             if s.position == Position::Relative {
                 frag.dx += l.or_else(|| r.map(|x| -x)).unwrap_or(0.0);
                 frag.dy += t.or_else(|| b.map(|x| -x)).unwrap_or(0.0);
+            } else {
+                frag.sticky_top = t;
             }
         }
         let tx = s.translate.0.resolve(Some(frag.w)).unwrap_or(0.0);

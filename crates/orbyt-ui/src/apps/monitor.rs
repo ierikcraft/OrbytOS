@@ -1,13 +1,14 @@
 use alloc::format;
 use alloc::vec::Vec;
-use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
+use orbyt_gfx::font::{draw_text, draw_text_clipped, FontStyle};
 use orbyt_gfx::shapes::{draw_line_aa, fill_rounded_rect, stroke_rounded_rect};
 use orbyt_gfx::{Canvas, Color, Rect};
-use orbyt_kernel::task::ProcessKind;
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
-use orbyt_kernel::{io, memory, pci, task, timer};
+use orbyt_kernel::task::ProcessKind;
+use orbyt_kernel::{io, memory, pci, smp, task, thread, timer};
 
 use crate::apps::{AppAction, AppContext};
+use crate::prefs::{self, PowerMode};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +16,7 @@ enum MonitorTab {
     Processes,
     Memory,
     Hardware,
+    Threads,
 }
 
 pub struct MonitorApp {
@@ -65,39 +67,23 @@ impl MonitorApp {
         canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, theme.window_bg);
 
         // Top segmented pill bar
-        let seg_w = 340;
+        let seg_w = 430.min(rect.w - 24);
         let seg_h = 28;
         let seg_x = rect.x + (rect.w - seg_w) / 2;
         let seg_y = rect.y + 12;
-        fill_rounded_rect(canvas, seg_x, seg_y, seg_w, seg_h, 8, theme.surface_elevated);
-        stroke_rounded_rect(canvas, seg_x, seg_y, seg_w, seg_h, 8, theme.divider);
-
-        let tabs = [
-            (MonitorTab::Processes, "Procesos"),
-            (MonitorTab::Memory, "Memoria"),
-            (MonitorTab::Hardware, "Hardware"),
-        ];
-        let tab_w = seg_w / 3;
-        for (i, &(t, label)) in tabs.iter().enumerate() {
-            let tx = seg_x + i as i32 * tab_w;
-            if self.tab == t {
-                fill_rounded_rect(canvas, tx + 2, seg_y + 2, tab_w - 4, seg_h - 4, 6, theme.accent);
-            }
-            let (lw, lh) = measure_text(label, FontStyle::Ui12);
-            let fg = if self.tab == t {
-                Color::WHITE
-            } else {
-                theme.text_primary
-            };
-            draw_text(
-                canvas,
-                tx + (tab_w - lw) / 2,
-                seg_y + (seg_h - lh) / 2,
-                label,
-                FontStyle::Ui12,
-                fg,
-            );
-        }
+        let active_tab = match self.tab {
+            MonitorTab::Processes => 0,
+            MonitorTab::Memory => 1,
+            MonitorTab::Hardware => 2,
+            MonitorTab::Threads => 3,
+        };
+        crate::widgets::draw_segmented(
+            canvas,
+            Rect::new(seg_x, seg_y, seg_w, seg_h),
+            &["Procesos", "Memoria", "Hardware", "Hilos/SMP"],
+            active_tab,
+            theme,
+        );
 
         let body = Rect::new(rect.x + 16, seg_y + seg_h + 14, rect.w - 32, rect.h - seg_h - 40);
 
@@ -108,7 +94,7 @@ impl MonitorApp {
                 draw_text(canvas, body.x + 12, body.y + 6, "PID", FontStyle::Ui12, theme.text_secondary);
                 draw_text(canvas, body.x + 74, body.y + 6, "Proceso", FontStyle::Ui12, theme.text_secondary);
                 draw_text(canvas, body.x + 280, body.y + 6, "Estado", FontStyle::Ui12, theme.text_secondary);
-                draw_text(canvas, body.x + 370, body.y + 6, "Memoria", FontStyle::Ui12, theme.text_secondary);
+                draw_text(canvas, body.x + 370, body.y + 6, "Est. Mem", FontStyle::Ui12, theme.text_secondary);
                 draw_text(canvas, body.x + 460, body.y + 6, "Actividad", FontStyle::Ui12, theme.text_secondary);
 
                 let procs = task::list_processes();
@@ -118,7 +104,7 @@ impl MonitorApp {
                     let ry = body.y + 32 + i as i32 * row_h;
                     let selected = self.selected_pid == Some(p.pid);
                     if selected {
-                        fill_rounded_rect(canvas, body.x, ry, body.w, row_h - 2, 6, theme.accent.with_alpha(45));
+                        crate::liquidkit::select(canvas, "monitor.procs", p.pid as u64, orbyt_gfx::Rect::new(body.x, ry, body.w, row_h - 2), 6, theme.accent.with_alpha(45));
                     } else if i % 2 == 1 {
                         fill_rounded_rect(canvas, body.x, ry, body.w, row_h - 2, 4, theme.surface_elevated.with_alpha(90));
                     }
@@ -148,19 +134,17 @@ impl MonitorApp {
                     .map(|p| p.kind == ProcessKind::App)
                     .unwrap_or(false);
                 let btn_x = body.right() - 126;
-                let btn_c = if can_kill {
-                    Color::rgb(228, 76, 76)
-                } else {
-                    theme.surface_elevated
-                };
-                fill_rounded_rect(canvas, btn_x, foot_y, 126, 28, 7, btn_c);
-                draw_text(
+                crate::widgets::draw_button(
                     canvas,
-                    btn_x + 16,
-                    foot_y + 6,
+                    Rect::new(btn_x, foot_y, 126, 28),
                     "Finalizar tarea",
-                    FontStyle::Ui12,
-                    if can_kill { Color::WHITE } else { theme.text_muted },
+                    if can_kill {
+                        crate::widgets::ButtonStyle::Danger
+                    } else {
+                        crate::widgets::ButtonStyle::Secondary
+                    },
+                    false,
+                    theme,
                 );
             }
             MonitorTab::Memory => {
@@ -171,8 +155,7 @@ impl MonitorApp {
                 let fb_mb = (ctx.fb_width * ctx.fb_height * 4) / (1024 * 1024);
 
                 // Memory bar card
-                fill_rounded_rect(canvas, body.x, body.y, body.w, 108, 10, theme.surface_elevated);
-                stroke_rounded_rect(canvas, body.x, body.y, body.w, 108, 10, theme.divider);
+                crate::widgets::draw_card(canvas, Rect::new(body.x, body.y, body.w, 108), 10, theme);
 
                 draw_text(canvas, body.x + 16, body.y + 14, "Uso de memoria del Kernel Heap", FontStyle::Ui14Bold, theme.text_primary);
                 let summary = format!(
@@ -187,7 +170,7 @@ impl MonitorApp {
                 fill_rounded_rect(canvas, bar_x, bar_y, bar_w, 18, 6, theme.window_bg);
                 let fill_w = if mem.heap_total_bytes > 0 {
                     ((mem.heap_used_bytes * bar_w as usize) / mem.heap_total_bytes)
-                        .clamp(12, bar_w as usize) as i32
+                        .clamp(12, (bar_w as usize).max(12)) as i32
                 } else {
                     12
                 };
@@ -196,8 +179,7 @@ impl MonitorApp {
                 // Sparkline history card
                 let sp_y = body.y + 124;
                 let sp_h = body.h - 124;
-                fill_rounded_rect(canvas, body.x, sp_y, body.w, sp_h, 10, theme.surface_elevated);
-                stroke_rounded_rect(canvas, body.x, sp_y, body.w, sp_h, 10, theme.divider);
+                crate::widgets::draw_card(canvas, Rect::new(body.x, sp_y, body.w, sp_h), 10, theme);
                 draw_text(canvas, body.x + 16, sp_y + 14, "Historial de carga de memoria (%)", FontStyle::Ui14Bold, theme.text_primary);
 
                 let gx = body.x + 16;
@@ -213,6 +195,21 @@ impl MonitorApp {
                         let x1 = gx + (i + 1) as i32 * step_x;
                         let y0 = gy + gh - 8 - ((self.history[i] as i32 * (gh - 16)) / 100);
                         let y1 = gy + gh - 8 - ((self.history[i + 1] as i32 * (gh - 16)) / 100);
+                        for px in x0..=x1 {
+                            let dx = (x1 - x0).max(1);
+                            let py = y0 + ((y1 - y0) * (px - x0)) / dx;
+                            let bot = gy + gh - 2;
+                            if bot > py {
+                                canvas.fill_rect_vgradient(
+                                    px,
+                                    py,
+                                    1,
+                                    bot - py,
+                                    Color::rgba(52, 211, 153, 72),
+                                    Color::rgba(52, 211, 153, 6),
+                                );
+                            }
+                        }
                         draw_line_aa(canvas, x0, y0, x1, y1, 24, Color::rgb(52, 211, 153));
                     }
                 }
@@ -259,21 +256,80 @@ impl MonitorApp {
                     draw_text_clipped(canvas, body.x + 10, ry + 4, body.w - 20, &line, FontStyle::Mono14, theme.text_primary);
                 }
             }
+            MonitorTab::Threads => {
+                fill_rounded_rect(canvas, body.x, body.y, body.w, 74, 10, theme.surface_elevated);
+                stroke_rounded_rect(canvas, body.x, body.y, body.w, 74, 10, theme.divider);
+                draw_text(
+                    canvas,
+                    body.x + 16,
+                    body.y + 10,
+                    "SMP y Planificador de Hilos del Kernel",
+                    FontStyle::Ui14Bold,
+                    theme.text_primary,
+                );
+                let smp_s = format!(
+                    "Núcleos online: {}   •   APs ocupados: {}   •   Trabajos SMP: {}",
+                    smp::cpus_online(),
+                    smp::busy(),
+                    smp::jobs_done()
+                );
+                draw_text_clipped(canvas, body.x + 16, body.y + 34, body.w - 32, &smp_s, FontStyle::Ui12, theme.text_secondary);
+                let pm_lbl = match prefs::power_mode() {
+                    PowerMode::PowerSaver => "Ahorro de energía",
+                    PowerMode::Balanced => "Equilibrado",
+                    PowerMode::Performance => "Alto rendimiento",
+                };
+                draw_text(
+                    canvas,
+                    body.x + 16,
+                    body.y + 52,
+                    &format!("Perfil de energía activo: {}", pm_lbl),
+                    FontStyle::Ui12,
+                    theme.accent,
+                );
+
+                let ty = body.y + 88;
+                fill_rounded_rect(canvas, body.x, ty, body.w, 26, 6, theme.surface_elevated);
+                draw_text(canvas, body.x + 12, ty + 6, "TID", FontStyle::Ui12, theme.text_secondary);
+                draw_text(canvas, body.x + 74, ty + 6, "Hilo", FontStyle::Ui12, theme.text_secondary);
+                draw_text(canvas, body.x + 280, ty + 6, "Estado", FontStyle::Ui12, theme.text_secondary);
+                draw_text(canvas, body.x + 410, ty + 6, "Ticks", FontStyle::Ui12, theme.text_secondary);
+
+                let threads = thread::list();
+                let row_h = 26;
+                let max_rows = ((body.bottom() - (ty + 32)) / row_h).max(1) as usize;
+                for (i, t) in threads.iter().take(max_rows).enumerate() {
+                    let ry = ty + 32 + i as i32 * row_h;
+                    if i % 2 == 1 {
+                        fill_rounded_rect(canvas, body.x, ry, body.w, row_h - 2, 4, theme.surface_elevated.with_alpha(90));
+                    }
+                    let (st_lbl, st_col) = match t.state {
+                        thread::State::Ready => ("Listo", Color::rgb(52, 211, 153)),
+                        thread::State::Sleeping(_) => ("Durmiendo", Color::rgb(250, 204, 21)),
+                        thread::State::Finished => ("Finalizado", theme.text_muted),
+                    };
+                    draw_text(canvas, body.x + 12, ry + 4, &format!("{}", t.id), FontStyle::Mono14, theme.text_secondary);
+                    draw_text_clipped(canvas, body.x + 74, ry + 4, 196, &t.name, FontStyle::Ui14, theme.text_primary);
+                    draw_text(canvas, body.x + 280, ry + 5, st_lbl, FontStyle::Ui12, st_col);
+                    draw_text(canvas, body.x + 410, ry + 5, &format!("{}", t.ticks), FontStyle::Mono14, theme.text_muted);
+                }
+            }
         }
     }
 
     pub fn on_mouse_down(&mut self, rect: Rect, mx: i32, my: i32) -> AppAction {
-        let seg_w = 340;
+        let seg_w = 430.min(rect.w - 24);
         let seg_h = 28;
         let seg_x = rect.x + (rect.w - seg_w) / 2;
         let seg_y = rect.y + 12;
         if mx >= seg_x && mx < seg_x + seg_w && my >= seg_y && my < seg_y + seg_h {
-            let tab_w = seg_w / 3;
+            let tab_w = seg_w / 4;
             let idx = (mx - seg_x) / tab_w;
             self.tab = match idx {
                 0 => MonitorTab::Processes,
                 1 => MonitorTab::Memory,
-                _ => MonitorTab::Hardware,
+                2 => MonitorTab::Hardware,
+                _ => MonitorTab::Threads,
             };
             return AppAction::None;
         }

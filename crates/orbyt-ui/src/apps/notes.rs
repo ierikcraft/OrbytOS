@@ -23,6 +23,11 @@ pub struct NotesApp {
     /// Selection anchor (line, col); the selection runs from here to the cursor.
     sel_anchor: Option<(usize, usize)>,
     mouse_selecting: bool,
+    undo_stack: Vec<(Vec<String>, usize, usize)>,
+    redo_stack: Vec<(Vec<String>, usize, usize)>,
+    find_open: bool,
+    find_query: String,
+    find_match_idx: usize,
 }
 
 impl NotesApp {
@@ -39,6 +44,11 @@ impl NotesApp {
             note_seq: 1,
             sel_anchor: None,
             mouse_selecting: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            find_open: false,
+            find_query: String::new(),
+            find_match_idx: 0,
         };
         app.refresh_list();
         if let Some(path) = initial_file {
@@ -82,6 +92,9 @@ impl NotesApp {
         self.cursor_col = 0;
         self.scroll_line = 0;
         self.sel_anchor = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.find_match_idx = 0;
         self.dirty = false;
         self.status_msg = if self.is_read_only() {
             String::from("Solo lectura (/System protegido)")
@@ -173,6 +186,105 @@ impl NotesApp {
         }
     }
 
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 64 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.lines.clone(), self.cursor_line, self.cursor_col));
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some((lines, cl, cc)) = self.undo_stack.pop() else {
+            self.status_msg = String::from("Nada que deshacer");
+            return;
+        };
+        if self.redo_stack.len() >= 64 {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push((self.lines.clone(), self.cursor_line, self.cursor_col));
+        self.lines = lines;
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = cl.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = cc.min(Self::line_char_len(&self.lines[self.cursor_line]));
+        self.sel_anchor = None;
+        self.dirty = true;
+        self.scroll_line = self.scroll_line.min(self.cursor_line);
+        self.status_msg = String::from("Deshacer");
+    }
+
+    fn redo(&mut self) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some((lines, cl, cc)) = self.redo_stack.pop() else {
+            self.status_msg = String::from("Nada que rehacer");
+            return;
+        };
+        if self.undo_stack.len() >= 64 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.lines.clone(), self.cursor_line, self.cursor_col));
+        self.lines = lines;
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = cl.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = cc.min(Self::line_char_len(&self.lines[self.cursor_line]));
+        self.sel_anchor = None;
+        self.dirty = true;
+        self.scroll_line = self.scroll_line.min(self.cursor_line);
+        self.status_msg = String::from("Rehacer");
+    }
+
+    fn find_matches(&self) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        if self.find_query.is_empty() {
+            return out;
+        }
+        let needle = self.find_query.to_ascii_lowercase();
+        let q_chars = self.find_query.chars().count();
+        for (li, line) in self.lines.iter().enumerate() {
+            let hay = line.to_ascii_lowercase();
+            let mut from = 0usize;
+            while from < hay.len() {
+                let Some(pos) = hay[from..].find(&needle) else {
+                    break;
+                };
+                let abs_b = from + pos;
+                let char_col = hay[..abs_b].chars().count();
+                out.push((li, char_col, q_chars));
+                from = abs_b + needle.len().max(1);
+            }
+        }
+        out
+    }
+
+    fn jump_find(&mut self, idx: usize) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find_match_idx = 0;
+            self.sel_anchor = None;
+            return;
+        }
+        let sel = idx % matches.len();
+        self.find_match_idx = sel;
+        let (line_i, col_start, q_chars) = matches[sel];
+        self.sel_anchor = Some((line_i, col_start));
+        self.cursor_line = line_i;
+        self.cursor_col = col_start + q_chars;
+        if self.cursor_line < self.scroll_line {
+            self.scroll_line = self.cursor_line;
+        } else if self.cursor_line >= self.scroll_line + 14 {
+            self.scroll_line = self.cursor_line.saturating_sub(12);
+        }
+    }
+
     pub fn cut_to_clipboard(&mut self) {
         if self.is_read_only() {
             self.status_msg = String::from("Solo lectura (/System protegido)");
@@ -181,6 +293,7 @@ impl NotesApp {
         match self.selected_text() {
             Some(txt) => {
                 crate::clipboard::set_text(&txt);
+                self.push_undo();
                 self.delete_selection();
                 self.status_msg = String::from("Cortado");
             }
@@ -201,6 +314,7 @@ impl NotesApp {
         if clip.is_empty() {
             return;
         }
+        self.push_undo();
         self.delete_selection();
         for ch in clip.chars() {
             if ch == '\r' {
@@ -224,9 +338,13 @@ impl NotesApp {
         self.status_msg = String::from("Pegado");
     }
 
+    fn editor_text_y(&self, rect: Rect) -> i32 {
+        rect.y + 38 + if self.find_open { 42 } else { 14 }
+    }
+
     fn hit_pos(&self, rect: Rect, mx: i32, my: i32) -> (usize, usize) {
         let ed_x = rect.x + 152 + 1;
-        let text_y = rect.y + 38 + 14;
+        let text_y = self.editor_text_y(rect);
         let line_h = FontStyle::Mono14.line_height() + 4;
         let row = if my < text_y { self.scroll_line.saturating_sub(1) } else { ((my - text_y) / line_h) as usize + self.scroll_line };
         let line_i = row.min(self.lines.len().saturating_sub(1));
@@ -240,7 +358,7 @@ impl NotesApp {
         if !self.mouse_selecting {
             return false;
         }
-        let text_y = rect.y + 38 + 14;
+        let text_y = self.editor_text_y(rect);
         if my < text_y && self.scroll_line > 0 {
             self.scroll_line -= 1;
         } else if my > rect.bottom() - 30 && self.scroll_line + 1 < self.lines.len() {
@@ -284,8 +402,6 @@ impl NotesApp {
 
     pub fn render(&self, canvas: &mut Canvas, rect: Rect, theme: &Theme, ctx: &AppContext) {
         let sidebar_w = 152;
-        canvas.fill_rect(rect.x, rect.y, sidebar_w, rect.h, theme.sidebar_bg);
-        canvas.fill_rect(rect.x + sidebar_w, rect.y, 1, rect.h, theme.divider);
         canvas.fill_rect(
             rect.x + sidebar_w + 1,
             rect.y,
@@ -293,19 +409,17 @@ impl NotesApp {
             rect.h,
             theme.window_bg,
         );
+        crate::widgets::draw_vibrant_sidebar(canvas, Rect::new(rect.x, rect.y, sidebar_w, rect.h), theme);
 
         // "+ Nueva nota" pill button
         let new_btn_w = sidebar_w - 24;
-        fill_rounded_rect(canvas, rect.x + 12, rect.y + 12, new_btn_w, 28, 7, theme.accent);
-        let new_lbl = "+ Nueva nota";
-        let (nlw, _) = measure_text(new_lbl, FontStyle::Ui12);
-        draw_text(
+        crate::widgets::draw_button(
             canvas,
-            rect.x + 12 + (new_btn_w - nlw) / 2,
-            rect.y + 18,
-            new_lbl,
-            FontStyle::Ui12,
-            Color::WHITE,
+            Rect::new(rect.x + 12, rect.y + 12, new_btn_w, 28),
+            "+ Nueva nota",
+            crate::widgets::ButtonStyle::Primary,
+            false,
+            theme,
         );
 
         if self.files.is_empty() {
@@ -317,26 +431,15 @@ impl NotesApp {
                 break;
             }
             let selected = path == &self.active_path;
-            if selected {
-                fill_rounded_rect(
-                    canvas,
-                    rect.x + 8,
-                    iy,
-                    sidebar_w - 16,
-                    26,
-                    6,
-                    theme.accent.with_alpha(45),
-                );
-            }
             let label = path.rsplit('/').next().unwrap_or(path);
-            draw_text_clipped(
+            crate::widgets::draw_sidebar_item(
                 canvas,
-                rect.x + 16,
-                iy + 5,
-                sidebar_w - 32,
+                Rect::new(rect.x + 8, iy, sidebar_w - 16, 26),
                 label,
-                FontStyle::Ui14,
-                if selected { theme.accent } else { theme.text_primary },
+                None,
+                None,
+                selected,
+                theme,
             );
         }
 
@@ -348,24 +451,13 @@ impl NotesApp {
 
         let save_w = 88;
         let save_x = ed_x + ed_w - save_w - 12;
-        fill_rounded_rect(
+        crate::widgets::draw_button(
             canvas,
-            save_x,
-            rect.y + 7,
-            save_w,
-            24,
-            6,
-            if self.dirty { theme.accent } else { theme.surface_elevated },
-        );
-        let save_lbl = "Guardar";
-        let (slw, _) = measure_text(save_lbl, FontStyle::Ui12);
-        draw_text(
-            canvas,
-            save_x + (save_w - slw) / 2,
-            rect.y + 12,
-            save_lbl,
-            FontStyle::Ui12,
-            if self.dirty { Color::WHITE } else { theme.text_primary },
+            Rect::new(save_x, rect.y + 7, save_w, 24),
+            "Guardar",
+            if self.dirty { crate::widgets::ButtonStyle::Primary } else { crate::widgets::ButtonStyle::Secondary },
+            false,
+            theme,
         );
 
         let name = self.active_path.rsplit('/').next().unwrap_or(&self.active_path);
@@ -382,14 +474,53 @@ impl NotesApp {
             fill_circle_aa(canvas, save_x - 14, rect.y + 19, 4, Color::rgb(245, 166, 35));
         }
 
+        // Find bar (Ctrl+F)
+        if self.find_open {
+            let fb_y = rect.y + hdr_h + 1;
+            canvas.fill_rect(ed_x, fb_y, ed_w, 30, theme.surface_elevated);
+            canvas.fill_rect(ed_x, fb_y + 30, ed_w, 1, theme.divider);
+            draw_text(canvas, ed_x + 12, fb_y + 8, "Buscar:", FontStyle::Ui12, theme.text_secondary);
+            let qbox = Rect::new(ed_x + 68, fb_y + 4, (ed_w - 220).max(80), 22);
+            fill_rounded_rect(canvas, qbox.x, qbox.y, qbox.w, qbox.h, 5, theme.window_bg);
+            stroke_rounded_rect(canvas, qbox.x, qbox.y, qbox.w, qbox.h, 5, theme.accent);
+            draw_text_clipped(
+                canvas,
+                qbox.x + 8,
+                qbox.y + 4,
+                qbox.w - 14,
+                &self.find_query,
+                FontStyle::Ui12,
+                theme.text_primary,
+            );
+
+            let matches = self.find_matches();
+            let cnt_lbl = if self.find_query.is_empty() || matches.is_empty() {
+                String::from("0/0")
+            } else {
+                format!("{}/{}", (self.find_match_idx % matches.len()) + 1, matches.len())
+            };
+            draw_text(canvas, ed_x + ed_w - 140, fb_y + 8, &cnt_lbl, FontStyle::Ui12, theme.text_muted);
+
+            let next_r = Rect::new(ed_x + ed_w - 92, fb_y + 4, 52, 22);
+            fill_rounded_rect(canvas, next_r.x, next_r.y, next_r.w, next_r.h, 5, theme.window_bg);
+            stroke_rounded_rect(canvas, next_r.x, next_r.y, next_r.w, next_r.h, 5, theme.divider);
+            draw_text(canvas, next_r.x + 12, next_r.y + 4, "Sig.", FontStyle::Ui12, theme.text_primary);
+
+            let x_r = Rect::new(ed_x + ed_w - 34, fb_y + 4, 22, 22);
+            fill_rounded_rect(canvas, x_r.x, x_r.y, x_r.w, x_r.h, 5, theme.window_bg);
+            draw_text(canvas, x_r.x + 7, x_r.y + 4, "x", FontStyle::Ui12, theme.text_secondary);
+        }
+
         // Editor body (scrollable monospace lines)
         let pad_x = 14;
-        let text_y = rect.y + hdr_h + 14;
+        let text_y = self.editor_text_y(rect);
         let line_h = FontStyle::Mono14.line_height() + 4;
         let visible_lines = ((rect.bottom() - text_y - 28) / line_h).max(1) as usize;
 
         let sel = self.sel_range();
-        canvas.push_clip(Rect::new(ed_x, rect.y + hdr_h + 1, ed_w, rect.h - hdr_h - 24));
+        let clip_y = rect.y + hdr_h + if self.find_open { 32 } else { 1 };
+        let clip_h = (rect.bottom() - 24 - clip_y).max(20);
+        canvas.push_clip(Rect::new(ed_x, clip_y, ed_w, clip_h));
         for (vis_idx, line_idx) in (self.scroll_line..self.lines.len()).take(visible_lines).enumerate() {
             let py = text_y + vis_idx as i32 * line_h;
             let line = &self.lines[line_idx];
@@ -457,8 +588,20 @@ impl NotesApp {
             return AppAction::None;
         }
 
+        if self.find_open && my >= rect.y + 39 && my < rect.y + 70 {
+            let next_r = Rect::new(ed_x + ed_w - 92, rect.y + 43, 52, 22);
+            let x_r = Rect::new(ed_x + ed_w - 34, rect.y + 43, 22, 22);
+            if x_r.contains(mx, my) {
+                self.find_open = false;
+            } else if next_r.contains(mx, my) {
+                let next_i = self.find_match_idx.wrapping_add(1);
+                self.jump_find(next_i);
+            }
+            return AppAction::None;
+        }
+
         // Click inside editor text to move caret
-        let text_y = rect.y + 38 + 14;
+        let text_y = self.editor_text_y(rect);
         let line_h = FontStyle::Mono14.line_height() + 4;
         let _ = line_h;
         if my >= text_y {
@@ -481,6 +624,25 @@ impl NotesApp {
             self.save();
             return AppAction::None;
         }
+        if key.ctrl && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F')) {
+            self.find_open = !self.find_open;
+            self.find_match_idx = 0;
+            if self.find_open && !self.find_query.is_empty() {
+                self.jump_find(0);
+            }
+            return AppAction::None;
+        }
+        if key.ctrl && !key.shift && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z')) {
+            self.undo();
+            return AppAction::None;
+        }
+        if key.ctrl
+            && (matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'))
+                || (key.shift && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z'))))
+        {
+            self.redo();
+            return AppAction::None;
+        }
         if key.ctrl && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
             self.sel_anchor = Some((0, 0));
             self.cursor_line = self.lines.len().saturating_sub(1);
@@ -499,6 +661,35 @@ impl NotesApp {
         if key.ctrl && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
             self.paste_from_clipboard();
             return AppAction::None;
+        }
+
+        if self.find_open {
+            match key.code {
+                KeyCode::Escape => {
+                    self.find_open = false;
+                    return AppAction::None;
+                }
+                KeyCode::Backspace => {
+                    self.find_query.pop();
+                    self.find_match_idx = 0;
+                    self.jump_find(0);
+                    return AppAction::None;
+                }
+                KeyCode::Enter => {
+                    let next_i = self.find_match_idx.wrapping_add(1);
+                    self.jump_find(next_i);
+                    return AppAction::None;
+                }
+                KeyCode::Char(c) if !key.ctrl && !key.alt && !c.is_control() => {
+                    if self.find_query.len() < 48 {
+                        self.find_query.push(c);
+                        self.find_match_idx = 0;
+                        self.jump_find(0);
+                    }
+                    return AppAction::None;
+                }
+                _ => {}
+            }
         }
 
         let nav = matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End);
@@ -526,10 +717,15 @@ impl NotesApp {
             } else {
                 self.sel_anchor = None;
             }
-        } else if !self.is_read_only() && !key.ctrl && matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::Enter | KeyCode::Backspace | KeyCode::Delete) {
-            // typing replaces the selection; Backspace/Delete just remove it
-            if self.delete_selection() && matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
-                return AppAction::None;
+        } else if !self.is_read_only()
+            && !key.ctrl
+            && matches!(key.code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::Enter | KeyCode::Backspace | KeyCode::Delete)
+        {
+            if self.has_selection() {
+                self.push_undo();
+                if self.delete_selection() && matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+                    return AppAction::None;
+                }
             }
         }
 
@@ -578,6 +774,9 @@ impl NotesApp {
 
         match key.code {
             KeyCode::Char(c) if !key.ctrl && !key.alt => {
+                if !self.sel_anchor.is_some() {
+                    self.push_undo();
+                }
                 let line = &mut self.lines[self.cursor_line];
                 let idx = Self::char_byte_idx(line, self.cursor_col);
                 line.insert(idx, c);
@@ -585,6 +784,7 @@ impl NotesApp {
                 self.dirty = true;
             }
             KeyCode::Tab => {
+                self.push_undo();
                 let line = &mut self.lines[self.cursor_line];
                 let idx = Self::char_byte_idx(line, self.cursor_col);
                 line.insert_str(idx, "  ");
@@ -592,6 +792,7 @@ impl NotesApp {
                 self.dirty = true;
             }
             KeyCode::Enter => {
+                self.push_undo();
                 let cur = &mut self.lines[self.cursor_line];
                 let idx = Self::char_byte_idx(cur, self.cursor_col);
                 let tail = cur.split_off(idx);
@@ -602,6 +803,7 @@ impl NotesApp {
             }
             KeyCode::Backspace => {
                 if self.cursor_col > 0 {
+                    self.push_undo();
                     let line = &mut self.lines[self.cursor_line];
                     let end_b = Self::char_byte_idx(line, self.cursor_col);
                     let start_b = Self::char_byte_idx(line, self.cursor_col - 1);
@@ -609,6 +811,7 @@ impl NotesApp {
                     self.cursor_col -= 1;
                     self.dirty = true;
                 } else if self.cursor_line > 0 {
+                    self.push_undo();
                     let removed = self.lines.remove(self.cursor_line);
                     self.cursor_line -= 1;
                     self.cursor_col = Self::line_char_len(&self.lines[self.cursor_line]);
@@ -619,12 +822,14 @@ impl NotesApp {
             KeyCode::Delete => {
                 let len = Self::line_char_len(&self.lines[self.cursor_line]);
                 if self.cursor_col < len {
+                    self.push_undo();
                     let line = &mut self.lines[self.cursor_line];
                     let start_b = Self::char_byte_idx(line, self.cursor_col);
                     let end_b = Self::char_byte_idx(line, self.cursor_col + 1);
                     line.drain(start_b..end_b);
                     self.dirty = true;
                 } else if self.cursor_line + 1 < self.lines.len() {
+                    self.push_undo();
                     let next = self.lines.remove(self.cursor_line + 1);
                     self.lines[self.cursor_line].push_str(&next);
                     self.dirty = true;

@@ -12,7 +12,10 @@ use crate::timer;
 
 const INTEL_VENDOR_ID: u16 = 0x8086;
 /// Classic discrete/emulated e1000 and e1000e cards (82540EM, 82545EM, 82574L, 82571...).
-const E1000_DEV_IDS: [u16; 16] = [
+const E1000_DEV_IDS: [u16; 50] = [
+    0x1008, 0x100C, 0x1015, 0x1016, 0x1017, 0x101E, 0x1012, 0x1013, 0x1014, 0x1018, 0x1019,
+    0x101D, 0x1027, 0x1028, 0x1077, 0x1078, 0x107A, 0x107B, 0x108A, 0x1099, 0x10B5,
+    0x105F, 0x1060, 0x10A4, 0x10BC, 0x107D, 0x107E, 0x107F, 0x108B, 0x108C, 0x10F6, 0x150C, 0x1096, 0x10BA,
     0x100E, 0x100F, 0x1004, 0x1000, 0x1001, 0x1010, 0x1011, 0x1026, 0x1075, 0x1076, 0x1079,
     0x107C, 0x10D3, 0x105E, 0x10B9, 0x109A,
 ];
@@ -30,12 +33,84 @@ const PCH_DEV_IDS: [u16; 70] = [
 const DRV_NONE: u8 = 0;
 const DRV_INTEL: u8 = 1;
 const DRV_RTL: u8 = 2;
+const DRV_USB: u8 = 3;
+const DRV_OTHER: u8 = 4;
+const DRV_WIFI: u8 = 5;
 static DRIVER: AtomicU8 = AtomicU8::new(DRV_NONE);
 
 #[inline]
 fn rtl() -> bool {
     DRIVER.load(Ordering::Relaxed) == DRV_RTL
 }
+
+#[inline]
+fn other() -> bool {
+    DRIVER.load(Ordering::Relaxed) == DRV_OTHER
+}
+
+#[inline]
+fn usb() -> bool {
+    DRIVER.load(Ordering::Relaxed) == DRV_USB
+}
+
+#[inline]
+fn wifi() -> bool {
+    DRIVER.load(Ordering::Relaxed) == DRV_WIFI
+}
+
+/// Chooses the card to use: the current one while it has a cable, else any other that does.
+/// Called when USB adapters come and go, and now and then. True if the card changed.
+pub fn reselect() -> bool {
+    let cur = DRIVER.load(Ordering::Relaxed);
+    let link = |d: u8| match d {
+        DRV_INTEL => intel_link(),
+        DRV_RTL => super::rtl8169::link_up(),
+        DRV_OTHER => super::other::link_up(),
+        DRV_USB => crate::usb::net::link_up(),
+        DRV_WIFI => super::wifi::link_up(),
+        _ => false,
+    };
+    let ready = |d: u8| match d {
+        DRV_INTEL => E1000.lock().ready,
+        DRV_RTL => super::rtl8169::is_ready(),
+        DRV_OTHER => super::other::is_ready(),
+        DRV_USB => crate::usb::net::is_ready(),
+        DRV_WIFI => super::wifi::is_ready(),
+        _ => false,
+    };
+    // A cable is better than the Wi-Fi.
+    if cur != DRV_WIFI && link(cur) {
+        return false;
+    }
+    let all = [DRV_INTEL, DRV_RTL, DRV_OTHER, DRV_USB, DRV_WIFI];
+    let new = all.into_iter().find(|&d| link(d)).unwrap_or_else(|| {
+        if ready(cur) { cur } else { all.into_iter().find(|&d| ready(d)).unwrap_or(DRV_NONE) }
+    });
+    DRIVER.store(new, Ordering::Relaxed);
+    new != cur
+}
+
+/// Something was just plugged in: the network goes through another card, or the cable of the
+/// same one is back. Asked from the desktop loop every now and then.
+pub fn plugged() -> bool {
+    static LAST: AtomicU8 = AtomicU8::new(0xFF);
+    reselect();
+    let now = if link_up() { DRIVER.load(Ordering::Relaxed) } else { 0 };
+    let last = LAST.swap(now, Ordering::Relaxed);
+    now != 0 && last != 0xFF && last != now
+}
+
+/// Intel I210/I211/I350/82576... (Linux: igb) and I225/I226 (igc). They keep the e1000
+/// registers and its descriptors; their queues have to be switched on one by one.
+const SERVER_DEV_IDS: [u16; 47] = [
+    0x10A7, 0x10A9, 0x10D6, 0x10C9, 0x10E6, 0x10E7, 0x10E8, 0x1526, 0x150A, 0x150D, 0x1518,
+    0x150E, 0x150F, 0x1510, 0x1511, 0x1516, 0x1527, 0x1521, 0x1522, 0x1523, 0x1524, 0x1F40,
+    0x1F41, 0x1F45, 0x1533, 0x1536, 0x1537, 0x1538, 0x157B, 0x157C, 0x1539, 0x15F2, 0x15F3,
+    0x15F7, 0x15F8, 0x3100, 0x3101, 0x3102, 0x5502, 0x0D9F, 0x125B, 0x125C, 0x125D, 0x125E,
+    0x125F, 0x5503, 0x1546,
+];
+const REG_RXDCTL0: usize = 0x2828;
+const DCTL_ENABLE: u32 = 1 << 25;
 
 /// LAN of the Intel PCH: by ID, or by its fixed place on bus 0 (00:19.0 up to I218,
 /// 00:1F.6 from I219 on).
@@ -118,7 +193,10 @@ const TX_CMD_IFCS: u8 = 1 << 1;
 const TX_CMD_RS: u8 = 1 << 3;
 const TX_STA_DD: u8 = 1 << 0;
 
-const NUM_RX_DESC: usize = 128;
+/// Receive descriptors. Several downloads at once (a page's stylesheets, scripts and
+/// images) each have up to a 64 KiB window in flight; 512 frames hold about 750 KB, so a
+/// burst is not dropped while the threads that read it wait for their time slice.
+const NUM_RX_DESC: usize = 512;
 const NUM_TX_DESC: usize = 64;
 const PKT_BUF_SIZE: usize = 2048;
 
@@ -191,11 +269,15 @@ struct E1000State {
     mmio_base: usize,
     mac: [u8; 6],
     rx_cur: usize,
+    /// Last place read and not yet given back to the card.
+    rx_free: Option<u32>,
     tx_cur: usize,
     tx_packets: u64,
     rx_packets: u64,
     device_id: u16,
     pch: bool,
+    /// Descriptors in the form of the server family ("advanced").
+    server: bool,
 }
 
 impl E1000State {
@@ -205,12 +287,26 @@ impl E1000State {
             mmio_base: 0,
             mac: [0; 6],
             rx_cur: 0,
+            rx_free: None,
             tx_cur: 0,
             tx_packets: 0,
             rx_packets: 0,
             device_id: 0,
             pch: false,
+            server: false,
         }
+    }
+
+    /// What the card says of a place, in the old form.
+    unsafe fn arrived(&self, d: *const RxDesc) -> RxDesc {
+        let mut v = read_volatile(d);
+        if self.server {
+            let note = read_volatile((d as *const u64).add(1));
+            v.length = (note >> 32) as u16;
+            v.status = note as u8;
+            v.errors = (note >> 24) as u8;
+        }
+        v
     }
 
     #[inline]
@@ -332,40 +428,42 @@ static E1000: SpinLock<E1000State> = SpinLock::new(E1000State::uninit());
 
 /// Probe PCI bus for an Intel e1000 compatible NIC and initialize DMA rings.
 pub fn init() -> bool {
-    if init_intel() {
-        DRIVER.store(DRV_INTEL, Ordering::Relaxed);
-        return true;
-    }
-    if super::rtl8169::init() {
-        DRIVER.store(DRV_RTL, Ordering::Relaxed);
-        return true;
-    }
-    false
+    // A board may have both; `reselect` moves to the one with a cable.
+    let intel = init_intel();
+    let rtl = super::rtl8169::init();
+    let other = super::other::init();
+    let first = if intel { DRV_INTEL } else if rtl { DRV_RTL } else if other { DRV_OTHER } else { DRV_NONE };
+    DRIVER.store(first, Ordering::Relaxed);
+    first != DRV_NONE
 }
 
 /// "Intel e1000", "Intel PCH (I219…)" or "Realtek RTL8111/8168".
 pub fn driver_name() -> &'static str {
     match DRIVER.load(Ordering::Relaxed) {
         DRV_INTEL if E1000.lock().pch => "Intel PCH (82577..I219)",
+        DRV_INTEL if SERVER_DEV_IDS.contains(&E1000.lock().device_id) => "Intel I210/I225 (igb/igc)",
         DRV_INTEL => "Intel e1000",
+        DRV_USB => crate::usb::net::kind_name(),
+        DRV_WIFI => super::wifi::chip_name(),
         DRV_RTL => super::rtl8169::chip_name(),
+        DRV_OTHER => super::other::chip_name(),
         _ => "ninguna",
     }
 }
 
 pub fn vendor_id() -> u16 {
-    if rtl() { 0x10EC } else { INTEL_VENDOR_ID }
+    if wifi() { super::wifi::ids().0 } else if usb() { crate::usb::net::ids().0 } else if other() { super::other::ids().0 } else if rtl() { 0x10EC } else { INTEL_VENDOR_ID }
 }
 
 fn init_intel() -> bool {
     let devs = pci::devices();
     let ethernet = |d: &&pci::PciDevice| d.class_code == 0x02 && d.subclass == 0x00;
     let Some(nic) = devs.iter().filter(ethernet).find(|d| {
-        d.vendor_id == INTEL_VENDOR_ID && (E1000_DEV_IDS.contains(&d.device_id) || is_pch(d))
+        d.vendor_id == INTEL_VENDOR_ID && (E1000_DEV_IDS.contains(&d.device_id) || SERVER_DEV_IDS.contains(&d.device_id) || is_pch(d))
     }) else {
-        for d in devs.iter().filter(ethernet).filter(|d| d.vendor_id == INTEL_VENDOR_ID) {
+        for d in devs.iter().filter(ethernet).filter(|d| d.vendor_id == INTEL_VENDOR_ID && !super::cards::known(d)) {
             crate::serial_println!(
-                "[INFO] Red Intel [8086:{:04x}] no soportada (familia igb/igc: I210/I211/I225/I226)",
+                "[INFO] Red Intel [8086:{:04x}] no soportada",
                 d.device_id
             );
         }
@@ -374,20 +472,18 @@ fn init_intel() -> bool {
     let pch = is_pch(nic);
     let spt = is_spt(nic);
 
-    let bar0 = pci::read_bar0(nic);
-    if bar0 == 0 {
-        return false;
-    }
-    pci::enable_bus_master_mmio(nic);
+    let server = SERVER_DEV_IDS.contains(&nic.device_id);
+    let Some(bar0) = pci::open(nic, 0, 0x2_0000) else { return false };
 
     let mut nic_state = E1000.lock();
     nic_state.mmio_base = bar0 as usize;
     nic_state.device_id = nic.device_id;
     nic_state.pch = pch;
+    nic_state.server = server;
 
     unsafe {
         // The address the firmware loaded, before the reset can lose it.
-        let fw_mac = if pch { nic_state.rar_mac() } else { None };
+        let fw_mac = if pch || server { nic_state.rar_mac() } else { None };
         if pch {
             nic_state.pch_wake_phy();
         }
@@ -416,7 +512,9 @@ fn init_intel() -> bool {
         // Configure Full Duplex + Auto-Speed + Set Link Up cleanly
         let ctrl_after = nic_state.read_reg(REG_CTRL);
         let cleaned = ctrl_after & !(CTRL_LRST | CTRL_ILOS | CTRL_PHY_RST);
-        nic_state.write_reg(REG_CTRL, cleaned | CTRL_FD | CTRL_ASDE | CTRL_SLU);
+        // On the server family bits 11 and 12 force speed and duplex, and ASDE is reserved.
+        let up = if server { (cleaned & !(3 << 11 | CTRL_ASDE)) | CTRL_FD | CTRL_SLU } else { cleaned | CTRL_FD | CTRL_ASDE | CTRL_SLU };
+        nic_state.write_reg(REG_CTRL, up);
         timer::sleep_ms(4);
 
         // Read and program MAC into RAL0/RAH0
@@ -463,6 +561,7 @@ fn init_intel() -> bool {
         nic_state.write_reg(REG_RDH, 0);
         nic_state.write_reg(REG_RDT, (NUM_RX_DESC - 1) as u32);
         nic_state.rx_cur = 0;
+        nic_state.rx_free = None;
 
         // Initialize TX descriptor ring
         let tx_descs_ptr = (*addr_of_mut!(TX_RING)).0.as_mut_ptr();
@@ -522,14 +621,66 @@ fn init_intel() -> bool {
             TCTL_EN | TCTL_PSP | TCTL_CT_VAL | TCTL_COLD_VAL,
         );
 
+        if server {
+            // Buffers of 2 KB, one per frame.
+            nic_state.write_reg(0x280C, 1 << 25 | 2);
+            for reg in [REG_RXDCTL0, REG_TXDCTL0] {
+                let v = nic_state.read_reg(reg);
+                nic_state.write_reg(reg, v | DCTL_ENABLE);
+                for _ in 0..1_000_000 {
+                    if nic_state.read_reg(reg) & DCTL_ENABLE != 0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            // The tail only counts once the queue runs.
+            nic_state.write_reg(REG_RDT, (NUM_RX_DESC - 1) as u32);
+            // Without a word from the cable part, it may be asleep: up, and agree on a speed.
+            if nic_state.read_reg(REG_STATUS) & 2 == 0 {
+                const MDIC: usize = 0x20;
+                nic_state.write_reg(MDIC, 1 << 26 | 1 << 21 | 0x1200);
+                for _ in 0..200 {
+                    if nic_state.read_reg(MDIC) & (3 << 28) != 0 {
+                        break;
+                    }
+                    super::wifi::delay_us(50);
+                }
+            }
+        }
         nic_state.ready = true;
     }
 
     true
 }
 
+/// Whether a wired card of these has a driver running, and then whether it has a cable: also
+/// when the network goes through another one.
+pub fn wired(vendor: u16, device: u16) -> Option<bool> {
+    let intel = {
+        let nic = E1000.lock();
+        nic.ready && (vendor, device) == (INTEL_VENDOR_ID, nic.device_id)
+    };
+    if intel {
+        return Some(intel_link());
+    }
+    if super::other::is_ready() && super::other::ids() == (vendor, device) {
+        return Some(super::other::link_up());
+    }
+    (super::rtl8169::is_ready() && device == super::rtl8169::stats().2).then(super::rtl8169::link_up)
+}
+
 /// Returns true if the e1000 NIC is initialized and ready.
 pub fn is_ready() -> bool {
+    if wifi() {
+        return super::wifi::is_ready();
+    }
+    if usb() {
+        return crate::usb::net::is_ready();
+    }
+    if other() {
+        return super::other::is_ready();
+    }
     if rtl() {
         return super::rtl8169::is_ready();
     }
@@ -538,9 +689,16 @@ pub fn is_ready() -> bool {
 
 /// Returns true if the physical link bit in STATUS is active.
 pub fn link_up() -> bool {
-    if rtl() {
-        return super::rtl8169::link_up();
+    match DRIVER.load(Ordering::Relaxed) {
+        DRV_USB => crate::usb::net::link_up(),
+        DRV_WIFI => super::wifi::link_up(),
+        DRV_RTL => super::rtl8169::link_up(),
+        DRV_OTHER => super::other::link_up(),
+        _ => intel_link(),
     }
+}
+
+fn intel_link() -> bool {
     let nic = E1000.lock();
     if !nic.ready {
         return false;
@@ -550,6 +708,15 @@ pub fn link_up() -> bool {
 
 /// Returns the NIC MAC address.
 pub fn mac_addr() -> [u8; 6] {
+    if wifi() {
+        return super::wifi::mac_addr();
+    }
+    if usb() {
+        return crate::usb::net::mac_addr();
+    }
+    if other() {
+        return super::other::mac_addr();
+    }
     if rtl() {
         return super::rtl8169::mac_addr();
     }
@@ -558,6 +725,15 @@ pub fn mac_addr() -> [u8; 6] {
 
 /// Returns (tx_packets, rx_packets, device_id, mmio_base).
 pub fn stats() -> (u64, u64, u16, usize) {
+    if wifi() {
+        return super::wifi::stats();
+    }
+    if usb() {
+        return crate::usb::net::stats();
+    }
+    if other() {
+        return super::other::stats();
+    }
     if rtl() {
         return super::rtl8169::stats();
     }
@@ -565,10 +741,29 @@ pub fn stats() -> (u64, u64, u16, usize) {
     (nic.tx_packets, nic.rx_packets, nic.device_id, nic.mmio_base)
 }
 
+/// Frames the card dropped for lack of a free buffer since the last call.
+pub fn missed() -> u32 {
+    if rtl() || usb() || other() || wifi() {
+        return 0;
+    }
+    let nic = E1000.lock();
+    // MPC: cleared by reading it.
+    if nic.ready { unsafe { nic.read_reg(0x4010) } } else { 0 }
+}
+
 /// Transmit a raw Ethernet frame (excluding Ethernet FCS).
 pub fn send_frame(data: &[u8]) -> bool {
     if data.is_empty() || data.len() > 1518 {
         return false;
+    }
+    if wifi() {
+        return super::wifi::send_frame(data);
+    }
+    if usb() {
+        return crate::usb::net::send_frame(data);
+    }
+    if other() {
+        return super::other::send_frame(data);
     }
     if rtl() {
         return super::rtl8169::send_frame(data);
@@ -608,6 +803,10 @@ pub fn send_frame(data: &[u8]) -> bool {
                 special: 0,
             },
         );
+        if nic.server {
+            let n = data.len() as u64;
+            write_volatile((desc_ptr as *mut u64).add(1), n << 46 | 1 << 29 | 1 << 27 | 1 << 25 | 1 << 24 | 3 << 20 | n);
+        }
         fence(Ordering::SeqCst);
 
         nic.tx_cur = (cur + 1) % NUM_TX_DESC;
@@ -629,7 +828,31 @@ pub fn send_frame(data: &[u8]) -> bool {
 }
 
 /// Poll the RX ring for one received Ethernet frame; writes into `out` and returns frame length.
+/// Whether a frame has arrived and waits to be read, without touching the card (`None`: this
+/// kind of card cannot tell).
+pub fn frame_waiting() -> Option<bool> {
+    if wifi() || usb() || other() || rtl() {
+        return None;
+    }
+    let nic = E1000.lock();
+    if !nic.ready {
+        return Some(false);
+    }
+    fence(Ordering::SeqCst);
+    let desc = unsafe { nic.arrived((*addr_of_mut!(RX_RING)).0.as_ptr().add(nic.rx_cur)) };
+    Some(desc.status & RX_STA_DD != 0)
+}
+
 pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
+    if wifi() {
+        return super::wifi::recv_frame(out);
+    }
+    if usb() {
+        return crate::usb::net::recv_frame(out);
+    }
+    if other() {
+        return super::other::recv_frame(out);
+    }
     if rtl() {
         return super::rtl8169::recv_frame(out);
     }
@@ -643,8 +866,11 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
         let rx_descs_ptr = (*addr_of_mut!(RX_RING)).0.as_mut_ptr();
         let desc_ptr = rx_descs_ptr.add(cur);
         fence(Ordering::SeqCst);
-        let desc = read_volatile(desc_ptr);
+        let desc = nic.arrived(desc_ptr);
         if (desc.status & RX_STA_DD) == 0 {
+            if let Some(last) = nic.rx_free.take() {
+                nic.write_reg(REG_RDT, last);
+            }
             return None;
         }
 
@@ -660,7 +886,8 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
 
         // Recycle descriptor for hardware
         let reset_desc = RxDesc {
-            addr: desc.addr,
+            // The server family writes over it.
+            addr: (*addr_of_mut!(RX_BUFS)).0.as_ptr().add(cur) as u64,
             length: 0,
             checksum: 0,
             status: 0,
@@ -674,7 +901,13 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
         if copied.is_some() {
             nic.rx_packets = nic.rx_packets.wrapping_add(1);
         }
-        nic.write_reg(REG_RDT, cur as u32);
+        // The card is told of the free places a few at a time: each word to it is slow.
+        if cur % 16 == 15 {
+            nic.rx_free = None;
+            nic.write_reg(REG_RDT, cur as u32);
+        } else {
+            nic.rx_free = Some(cur as u32);
+        }
 
         copied
     }

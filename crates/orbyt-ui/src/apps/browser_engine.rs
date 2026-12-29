@@ -1,11 +1,13 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use orbyt_kernel::{fs, io, memory, net, pci, rtc, task, timer};
+use orbyt_kernel::{fs, io, memory, net, pci, persist, rtc, task, timer};
 
 use crate::apps::AppContext;
 use crate::i18n;
 use crate::prefs;
+
+pub const HISTORY_PATH: &str = "/Users/orbyt/.orbit_history.txt";
 
 pub fn normalize_url(raw: &str) -> String {
     let t = raw.trim();
@@ -16,12 +18,38 @@ pub fn normalize_url(raw: &str) -> String {
         return format!("file://{}", t);
     }
     if t.contains("://") {
+        if !t.starts_with("orbyt://") {
+            if let Some(internal) = normalize_orb_domain(t) {
+                return internal;
+            }
+        }
         return String::from(t);
+    }
+    if let Some(internal) = normalize_orb_domain(t) {
+        return internal;
     }
     if t.contains('.') && !t.contains(' ') {
         return format!("https://{}", t);
     }
     format!("orbyt://search?q={}", t)
+}
+
+fn normalize_orb_domain(raw: &str) -> Option<String> {
+    let rest = raw.split_once("://").map(|x| x.1).unwrap_or(raw);
+    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    let host = rest[..end].to_ascii_lowercase();
+    if host.len() <= 4 || !host.ends_with(".orb") {
+        return None;
+    }
+    Some(format!("orbyt://orb/{}{}", host, &rest[end..]))
+}
+
+pub fn requires_background_load(raw: &str) -> bool {
+    let url = normalize_url(raw);
+    url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("orbyt://search?q=")
+        || url.starts_with("orbyt://orb/")
 }
 
 fn decode_entities(s: &str) -> String {
@@ -266,7 +294,17 @@ pub struct NetFetcher;
 
 impl crate::web::Fetcher for NetFetcher {
     fn text(&self, url: &str) -> Option<String> {
-        fetch_text_big(url)
+        let pre = {
+            let mut p = PREFETCHED.lock();
+            p.iter().position(|(u, _)| u == url).map(|i| p.swap_remove(i).1)
+        };
+        match pre {
+            Some(r) => r,
+            None => fetch_text_big(url),
+        }
+    }
+    fn prefetch(&self, urls: &[String]) {
+        prefetch_texts(urls);
     }
     fn image(&self, url: &str) -> Option<crate::web::Img> {
         fetch_image_abs(url)
@@ -344,6 +382,63 @@ fn text_cache_put(url: &str, headers: &[(String, String)], text: &str) {
     c.push(TextCacheEntry { url: String::from(url), text: String::from(text), expires_ms: now + life, last_use: tick });
 }
 
+/// Downloads running at once while a page's stylesheets and scripts are prefetched
+/// (browsers use 6 per host; these are usually spread over a few hosts).
+const PREFETCH_WORKERS: usize = 8;
+
+/// Results of `prefetch_texts`, taken by `NetFetcher::text` (url, body or failure).
+static PREFETCHED: orbyt_kernel::memory::SpinLock<Vec<(String, Option<String>)>> = orbyt_kernel::memory::SpinLock::new(Vec::new());
+
+/// Fetches `urls` on up to `PREFETCH_WORKERS` kernel threads and waits for them all (or
+/// a deadline), leaving the results in `PREFETCHED`. Cached and non-HTTP URLs are skipped.
+fn prefetch_texts(urls: &[String]) {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use orbyt_kernel::memory::SpinLock;
+    if !prefs::is_network_allowed() || !net::is_ready() {
+        return;
+    }
+    let mut todo: Vec<String> = urls
+        .iter()
+        .filter(|u| (u.starts_with("http://") || u.starts_with("https://")) && !text_cache_has(u))
+        .cloned()
+        .collect();
+    PREFETCHED.lock().clear();
+    if todo.len() < 2 {
+        return;
+    }
+    todo.reverse(); // workers pop from the end: keep document order
+    let total = todo.len();
+    let queue = Arc::new(SpinLock::new(todo));
+    let done = Arc::new(AtomicUsize::new(0));
+    let mut started = 0;
+    for _ in 0..PREFETCH_WORKERS.min(total) {
+        let (q, d) = (queue.clone(), done.clone());
+        let ok = orbyt_kernel::thread::spawn("orbit-precarga", move || loop {
+            let next = q.lock().pop();
+            let Some(u) = next else { break };
+            let r = fetch_text_net(&u);
+            PREFETCHED.lock().push((u, r));
+            d.fetch_add(1, Ordering::AcqRel);
+        });
+        if ok.is_ok() {
+            started += 1;
+        }
+    }
+    if started == 0 {
+        return;
+    }
+    let deadline = timer::uptime_ms() + 15_000;
+    while done.load(Ordering::Acquire) < total && timer::uptime_ms() < deadline {
+        orbyt_kernel::thread::sleep_ms(2);
+    }
+}
+
+fn text_cache_has(url: &str) -> bool {
+    let now = timer::uptime_ms();
+    TEXT_CACHE.lock().iter().any(|e| e.url == url && e.expires_ms > now)
+}
+
 fn fetch_text_big(abs_url: &str) -> Option<String> {
     if let Some(p) = abs_url.strip_prefix("file://") {
         return fs::read_to_string(p).ok();
@@ -355,11 +450,21 @@ fn fetch_text_big(abs_url: &str) -> Option<String> {
         if let Some(t) = text_cache_get(abs_url) {
             return Some(t);
         }
+        return fetch_text_net(abs_url);
+    }
+    None
+}
+
+/// Network part of `fetch_text_big` (no cache lookup; stores cacheable answers).
+fn fetch_text_net(abs_url: &str) -> Option<String> {
+    {
         // One retry: a dropped TLS connection should not leave the page unstyled.
         for attempt in 0..2 {
             // App bundles reach several MB (github.com's landing-pages.js is 2.5 MB); a cut
             // script is a SyntaxError, so the cap matches Page::new's 8 MB script limit.
-            match net::http_get(abs_url, if attempt == 0 { 8_000 } else { 12_000 }, 9_000_000) {
+            // External styles and scripts are fetched serially while constructing a page.
+            // Keep each attempt short so one slow host cannot stall the whole navigation.
+            match net::http_get(abs_url, 5_000, 9_000_000) {
                 Ok(resp) if resp.status_code < 400 => {
                     let text = String::from_utf8_lossy(&resp.body).into_owned();
                     text_cache_put(abs_url, &resp.headers, &text);
@@ -396,7 +501,7 @@ pub fn fetch_image_abs(abs: &str) -> Option<crate::web::Img> {
         // Only formats decoded here (no AVIF/JPEG XL): servers that negotiate then send
         // one we can show.
         let accept = "Accept: image/webp,image/png,image/jpeg,image/gif,image/svg+xml;q=0.9,*/*;q=0.5\r\n";
-        let resp = match net::http_get_with_headers(abs, accept, 8_000, 12_000_000) {
+        let resp = match net::http_get_with_headers(abs, accept, 5_000, 12_000_000) {
             Ok(r) => r,
             Err(e) => {
                 orbyt_kernel::serial_println!("[IMG] {} -> {}", abs, e);
@@ -472,19 +577,21 @@ pub fn load_url_ex(raw_input: &str, ctx: &AppContext, post: Option<&crate::web::
     if let Some(q) = url.strip_prefix("orbyt://search?q=") {
         return build_search_page(&url, q);
     }
+    if let Some(domain_path) = url.strip_prefix("orbyt://orb/") {
+        return load_orb_domain(domain_path);
+    }
     if let Some(path) = url.strip_prefix("file://") {
         return build_file_page(&url, path);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        if let Some(q) = google_search_query(&url) {
-            return build_google_results(&url, &q);
-        }
         return load_web_direct_ex(&url, None, referer);
     }
 
     match url.as_str() {
         "orbyt://home" => parse_html(&url, &build_home_html(ctx.theme_mode == crate::theme::ThemeMode::Dark)),
         "orbyt://hardware" => build_hardware_page(&url, ctx),
+        "orbyt://history" => build_history_page(&url, false),
+        "orbyt://history?clear=1" => build_history_page("orbyt://history", true),
         "orbyt://javakit" => parse_html(&url, JAVAKIT_HTML),
         "orbyt://quickjs" => parse_html(&url, QUICKJS_HTML),
         _ => parse_html(
@@ -495,6 +602,233 @@ pub fn load_url_ex(raw_input: &str, ctx: &AppContext, post: Option<&crate::web::
             ),
         ),
     }
+}
+
+fn load_orb_domain(domain_path: &str) -> HtmlDoc {
+    let end = domain_path.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(domain_path.len());
+    let domain = domain_path[..end].to_ascii_lowercase();
+    let suffix = &domain_path[end..];
+    let display_url = if suffix.is_empty() {
+        format!("https://{}/", domain)
+    } else {
+        format!("https://{}{}", domain, suffix)
+    };
+    if domain == "register.orb" {
+        return register_orb_domain(&display_url, suffix);
+    }
+    if domain != "orbitsearch.orb" {
+        if let Some(target) = registered_orb_target(&domain) {
+            let target_url = if suffix.is_empty() || suffix == "/" {
+                target.clone()
+            } else {
+                resolve_href(&target, suffix.trim_start_matches('/'))
+            };
+            let mut page = load_web_direct_ex(&target_url, None, Some(&display_url));
+            page.url = display_url.clone();
+            page.base = format!("https://{}/", domain);
+            return page;
+        }
+        let html = format!(
+            "<title>Dominio .orb reservado</title><h1>Dominio .orb reservado</h1><p><b>{}</b> pertenece al espacio interno de Orbit, pero aún no está registrado.</p><p><a href=\"https://orbitsearch.orb\">Abrir OrbitSearch</a></p>",
+            escape_html(&domain)
+        );
+        return parse_html(&display_url, &html);
+    }
+    let path = if suffix.starts_with('/') { suffix.split(['?', '#']).next().unwrap_or("/") } else { "/" };
+    if path == "/search" || path == "/" {
+        if let Some(qs) = suffix.split_once('?').map(|x| x.1) {
+            for pair in qs.split('&') {
+                if let Some(value) = pair.strip_prefix("q=") {
+                    let query = url_decode_str(value);
+                    if !query.trim().is_empty() {
+                        return build_orbitsearch_results(&display_url, &query);
+                    }
+                }
+            }
+        }
+    }
+    if path == "/" {
+        build_orbitsearch_home(&display_url)
+    } else {
+        parse_html(&display_url, "<title>No encontrado · OrbitSearch</title><h1>Ruta no encontrada</h1><p><a href='https://orbitsearch.orb'>Ir a OrbitSearch</a></p>")
+    }
+}
+
+fn orb_registry_path() -> String {
+    format!("{}/.orb_domains", fs::home_dir())
+}
+
+fn orb_registry_records() -> Vec<(String, String, String)> {
+    let Ok(data) = fs::read_to_string(&orb_registry_path()) else { return Vec::new() };
+    data.lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '|');
+            let domain = fields.next()?;
+            let owner_or_target = fields.next()?;
+            match fields.next() {
+                Some(target) => Some((String::from(domain), String::from(owner_or_target), String::from(target))),
+                // Legacy records stay registered, but have no owner and do not count for anyone.
+                None => Some((String::from(domain), String::new(), String::from(owner_or_target))),
+            }
+        })
+        .collect()
+}
+
+fn registered_orb_target(domain: &str) -> Option<String> {
+    orb_registry_records().into_iter().find(|r| r.0 == domain).map(|r| r.2)
+}
+
+fn orb_domain_count(owner: &str) -> usize {
+    orb_registry_records().iter().filter(|r| r.1 == owner).count()
+}
+
+fn account_owner_id() -> Option<String> {
+    if !crate::account::signed_in() { return None }
+    let profile = crate::account::profile()?;
+    let clean: String = profile.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(96).collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn reserved_orb_label(label: &str) -> bool {
+    matches!(label,
+        "orbyt" | "orbytos" | "download" | "website" | "original" | "shop" | "support" |
+        "account" | "orbit" | "orbitsearch" | "register" | "system" | "admin" | "official" |
+        "service" | "services" | "api" | "auth" | "login" | "mail" | "help" | "status" |
+        "docs" | "cdn" | "store" | "update" | "updates" | "assets" | "static" | "cloud"
+    )
+}
+
+fn register_orb_domain(page_url: &str, suffix: &str) -> HtmlDoc {
+    let mut requested_name = String::new();
+    let mut target = String::new();
+    if let Some(query) = suffix.split_once('?').map(|x| x.1) {
+        for pair in query.split('&') {
+            if let Some(value) = pair.strip_prefix("name=") {
+                requested_name = url_decode_str(value);
+            } else if let Some(value) = pair.strip_prefix("target=") {
+                target = url_decode_str(value);
+            }
+        }
+    }
+
+    let signed_owner = account_owner_id();
+    let current_count = signed_owner.as_deref().map(orb_domain_count).unwrap_or(0);
+    let mut message = String::new();
+    let mut registered = None;
+    if !requested_name.is_empty() || !target.is_empty() {
+        let raw_name = requested_name.trim().to_ascii_lowercase();
+        let label = raw_name.strip_suffix(".orb").unwrap_or(&raw_name);
+        let valid_label = !label.is_empty()
+            && label.len() <= 40
+            && label.as_bytes()[0].is_ascii_alphanumeric()
+            && label.as_bytes().last().map(|b| b.is_ascii_alphanumeric()).unwrap_or(false)
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let domain = format!("{}.orb", label);
+        let target_url = if target.trim().contains("://") {
+            String::from(target.trim())
+        } else if target.trim().contains('.') && !target.trim().contains(' ') {
+            format!("https://{}", target.trim())
+        } else {
+            String::new()
+        };
+        let destination_ok = target_url.starts_with("http://") || target_url.starts_with("https://");
+        let forbidden_target = normalize_orb_domain(&target_url).is_some();
+        if signed_owner.is_none() {
+            message = String::from("Para registrar dominios, inicia sesión en tu OrbytAccount desde Ajustes → OrbytAccount y vuelve a register.orb.");
+        } else if current_count >= 5 {
+            message = String::from("Tu cuenta ya tiene cinco dominios .orb registrados, el máximo permitido por persona.");
+        } else if !valid_label || reserved_orb_label(label) {
+            message = String::from("Ese nombre no se puede registrar. Usa letras, números o guiones y evita los nombres reservados de Orbit.");
+        } else if !destination_ok || forbidden_target {
+            message = String::from("Escribe una dirección web HTTP o HTTPS válida; los dominios .orb no pueden apuntar a otros .orb.");
+        } else if registered_orb_target(&domain).is_some() {
+            message = format!("El dominio {} ya está registrado. El registro es gratuito y el nombre no se puede duplicar.", escape_html(&domain));
+        } else {
+            let path = orb_registry_path();
+            let mut data = fs::read_to_string(&path).unwrap_or_default();
+            let owner = signed_owner.as_deref().unwrap_or("");
+            data.push_str(&format!("{}|{}|{}\n", domain, owner, target_url));
+            match fs::write_file(&path, data.as_bytes()) {
+                Ok(()) => {
+                    persist::mark_dirty();
+                    registered = Some(domain.clone());
+                    message = format!("¡Listo! {} ya abre {}. Llevas {} de 5 dominios registrados; solo funcionan dentro de Orbit.", domain, target_url, current_count + 1);
+                }
+                Err(_) => message = String::from("No se pudo guardar el dominio. Comprueba que el almacenamiento del sistema esté disponible."),
+            }
+        }
+    }
+
+    let link = registered.as_ref().map(|d| format!("<p><a class='open' href='https://{}'>Abrir {}</a></p>", escape_html(d), escape_html(d))).unwrap_or_default();
+    let account_status = if signed_owner.is_some() {
+        let name = crate::account::profile().map(|p| p.first_name()).unwrap_or_else(|| String::from("cuenta"));
+        format!("<p class='msg'>Sesión: {} · Dominios registrados: {}/5</p>", escape_html(&name), current_count)
+    } else {
+        String::from("<p class='msg'>Inicia sesión con OrbytAccount desde Ajustes → OrbytAccount para registrar. Se permiten hasta cinco dominios por cuenta.</p>")
+    };
+    let form = if signed_owner.is_some() && current_count < 5 {
+        format!("<form action='https://register.orb/register' method='get'><label for='name'>Nombre del dominio</label><input id='name' name='name' placeholder='tal o tal.orb' value='{}' required><label for='target'>Enlace de destino</label><input id='target' name='target' placeholder='https://ejemplo.com' value='{}' required><button type='submit'>Registrar gratis</button></form>", escape_html(&requested_name), escape_html(&target))
+    } else { String::new() };
+    let html = format!(
+        "<html><head><title>Registrar dominio .orb</title><style>body{{font-family:Arial,sans-serif;background:#10131a;color:#eef2f8;margin:0;padding:40px}}main{{max-width:620px;margin:8vh auto;background:#1c2230;padding:30px;border-radius:18px}}h1{{margin-top:0}}p{{color:#aeb8c9;line-height:1.5}}label{{display:block;margin:18px 0 6px}}input{{box-sizing:border-box;width:100%;padding:12px;border-radius:9px;border:1px solid #49556a;background:#111722;color:white;font-size:15px}}button,.open{{display:inline-block;margin-top:18px;padding:11px 18px;border:0;border-radius:9px;background:#438af5;color:white;text-decoration:none;font-size:15px}}.msg{{padding:12px;background:#283348;border-radius:9px}}</style></head><body><main><h1>Registrar un dominio .orb</h1><p>Elige un nombre gratis y asócialo a una web. El registro solo existe dentro de Orbit; la dirección .orb se verá en la barra del navegador.</p>{account_status}{form}{message}{link}<p><a href='https://orbitsearch.orb'>Volver a OrbitSearch</a></p></main></body></html>",
+        account_status = account_status,
+        form = form,
+        message = if message.is_empty() { String::new() } else { format!("<p class='msg'>{}</p>", escape_html(&message)) },
+        link = link,
+    );
+    parse_html(page_url, &html)
+}
+
+fn build_orbitsearch_home(url: &str) -> HtmlDoc {
+    let html = "<html><head><title>OrbitSearch</title><style>\
+body{font-family:Arial,sans-serif;background:#10131a;color:#eef2f8;margin:0} \
+.home{height:82vh;display:flex;flex-direction:column;align-items:center;justify-content:center} \
+.logo{font-size:54px;font-weight:650;letter-spacing:-2px;margin-bottom:26px;color:#f5f7fb} \
+.logo b{color:#65a8ff}.box{width:min(600px,82vw);display:flex;border:1px solid #444d5e;border-radius:28px;padding:6px 8px 6px 20px;background:#1c2230;box-shadow:0 6px 25px rgba(0,0,0,.24)} \
+.box input{flex:1;border:0;outline:0;font-size:16px;padding:9px;background:transparent;color:#fff} \
+.box button{border:0;background:#438af5;color:#fff;border-radius:20px;padding:8px 18px;font-size:14px} \
+.hint{color:#a7b0c0;font-size:13px;margin-top:18px}</style></head><body><main class='home'><div class='logo'>Orbit<b>Search</b></div><form class='box' action='https://orbitsearch.orb/search' method='get'><input name='q' aria-label='Buscar con OrbitSearch' autofocus><button type='submit'>Buscar</button></form><p class='hint'>Búsqueda web de Orbit · dominio interno .orb</p></main></body></html>";
+    parse_html(url, html)
+}
+
+fn build_history_page(url: &str, clear: bool) -> HtmlDoc {
+    if clear {
+        let _ = fs::write_file(HISTORY_PATH, b"");
+        persist::mark_dirty();
+    }
+    let raw = fs::read_to_string(HISTORY_PATH).unwrap_or_default();
+    let entries: Vec<(&str, &str)> = raw
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.is_empty() {
+                return None;
+            }
+            let (u, title) = t.split_once('|').unwrap_or((t, t));
+            if u.is_empty() { None } else { Some((u, title)) }
+        })
+        .collect();
+    let mut items = String::new();
+    for &(u, title) in entries.iter().rev() {
+        let eu = escape_html(u);
+        let et = escape_html(if title.trim().is_empty() { u } else { title });
+        items.push_str(&format!(
+            "<li><a href=\"{}\">{}</a> <span class=\"muted\">— {}</span></li>",
+            eu, et, eu
+        ));
+    }
+    let body = if items.is_empty() {
+        String::from("<p>El historial de navegación está vacío.</p>")
+    } else {
+        format!("<ul>{}</ul>", items)
+    };
+    let html = format!(
+        "<style>body{{font-family:sans-serif;padding:24px;max-width:760px;margin:0 auto}} .muted{{color:#888;font-size:12px}} li{{margin:6px 0}}</style>\
+         <title>Historial de Orbit</title><h1>Historial de navegación</h1>{}\
+         <p><button href=\"orbyt://history?clear=1\">Borrar historial</button> <a href=\"orbyt://home\">Volver a Inicio</a></p>",
+        body
+    );
+    parse_html(url, &html)
 }
 
 fn build_hardware_page(url: &str, ctx: &AppContext) -> HtmlDoc {
@@ -554,164 +888,9 @@ fn build_hardware_page(url: &str, ctx: &AppContext) -> HtmlDoc {
     parse_html(url, &html)
 }
 
-fn parse_json_str_array(src: &str) -> Vec<String> {
-    let mut items = Vec::new();
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && bytes[i] != b'[' {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return items;
-    }
-    i += 1;
-    while i < bytes.len() {
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\n' | b'\r' | b'\t' | b',') {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] == b']' {
-            break;
-        }
-        if bytes[i] == b'"' {
-            i += 1;
-            let mut s = String::new();
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'\\' && i + 1 < bytes.len() {
-                    let nxt = bytes[i + 1];
-                    match nxt {
-                        b'"' => s.push('"'),
-                        b'\\' => s.push('\\'),
-                        b'/' => s.push('/'),
-                        b'n' => s.push(' '),
-                        b'r' | b't' => s.push(' '),
-                        _ => s.push(nxt as char),
-                    }
-                    i += 2;
-                    continue;
-                }
-                if b == b'"' {
-                    i += 1;
-                    break;
-                }
-                let ch = src[i..].chars().next().unwrap_or(' ');
-                s.push(ch);
-                i += ch.len_utf8();
-            }
-            items.push(s);
-        } else {
-            i += 1;
-        }
-    }
-    items
-}
-
-fn find_closing_bracket(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    for i in start..bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-        } else if b == b'[' {
-            depth += 1;
-        } else if b == b']' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
 fn build_search_page(url: &str, query: &str) -> HtmlDoc {
-    let mut hits = String::new();
-    let mut count = 0usize;
-
-    if net::is_ready() && !query.trim().is_empty() {
-        let api_url = format!(
-            "https://es.wikipedia.org/w/api.php?action=opensearch&search={}&limit=8&namespace=0&format=json",
-            net::url_encode(query.trim())
-        );
-        if let Ok(resp) = net::http_get(&api_url, 12_000, 120_000) {
-            if resp.status_code == 200 {
-                let json_s = String::from_utf8_lossy(&resp.body);
-                let mut arrays: Vec<Vec<String>> = Vec::new();
-                let mut pos = json_s.find('[').map(|p| p + 1).unwrap_or(json_s.len());
-                while pos < json_s.len() && arrays.len() < 3 {
-                    if let Some(rel) = json_s[pos..].find('[') {
-                        let a_start = pos + rel;
-                        if let Some(a_end) = find_closing_bracket(&json_s, a_start) {
-                            arrays.push(parse_json_str_array(&json_s[a_start..=a_end]));
-                            pos = a_end + 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                if arrays.len() == 3 {
-                    for ((title, desc), link) in arrays[0].iter().zip(arrays[1].iter()).zip(arrays[2].iter()) {
-                        let clean_desc = if desc.trim().is_empty() { "Artículo en Wikipedia" } else { desc.as_str() };
-                        hits.push_str(&format!(
-                            "<h3><a href=\"{}\">{}</a></h3><p>{}</p><p><code>{}</code></p><hr>",
-                            link, title, clean_desc, link
-                        ));
-                        count += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let ql = query.to_lowercase();
-    for &(href, title, desc) in &[
-        ("orbyt://home", "Inicio de Orbit", "Portal principal"),
-        ("orbyt://javakit", "JavaKit Lab", "Consola JS, DOM y CSSOM"),
-        ("orbyt://hardware", "Hardware en Vivo", "CPUID, memoria RAM y dispositivos PCI reales"),
-    ] {
-        if !ql.is_empty()
-            && (title.to_lowercase().contains(&ql) || href.to_lowercase().contains(&ql))
-        {
-            hits.push_str(&format!("<li><a href=\"{}\"><b>{}</b></a> — {}</li>", href, title, desc));
-            count += 1;
-        }
-    }
-
-    for m in fs::search(query, 8) {
-        let href = format!("file://{}", m.path);
-        let kind = if m.is_dir { "Carpeta" } else { "Archivo" };
-        hits.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> (<code>{}</code> — {})</li>",
-            href, m.name, m.path, kind
-        ));
-        count += 1;
-    }
-
-    let body = if count == 0 {
-        format!(
-            "<title>Buscar: {}</title><h1>Resultados para \"{}\"</h1><p>No se encontraron resultados web ni archivos en OrbytFS.</p><p><button href=\"orbyt://home\">Volver a Inicio</button></p>",
-            query, query
-        )
-    } else {
-        format!(
-            "<title>Buscar: {}</title><h1>Resultados para \"{}\"</h1>{}<p><a href=\"orbyt://home\">Volver a Inicio</a></p>",
-            query, query, hits
-        )
-    };
-    parse_html(url, &body)
+    // Todas las búsquedas de texto usan el mismo motor web que orbitsearch.orb.
+    build_orbitsearch_results(url, &url_decode_str(query))
 }
 
 fn build_file_page(url: &str, path: &str) -> HtmlDoc {
@@ -1275,28 +1454,6 @@ fn is_youtube_home(lower_url: &str) -> bool {
     rest.contains("youtube.com") && (path == "/" || path.is_empty() || path == "/feed/trending" || path == "/feed/explore")
 }
 
-/// `https://www.google.*/search?q=...` → the decoded query. Google's results page needs a
-/// full JS runtime (it stays blank otherwise), so Orbit renders the results itself.
-fn google_search_query(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = host.to_ascii_lowercase();
-    let is_google = host == "google.com" || host.starts_with("www.google.") || host.starts_with("google.");
-    if !is_google || !(path.starts_with("search?") || path.starts_with("search/?") || path.starts_with("webhp?")) {
-        return None;
-    }
-    let query = path.split_once('?')?.1;
-    for kv in query.split('&') {
-        if let Some(v) = kv.strip_prefix("q=") {
-            let q = url_decode_str(v);
-            if !q.trim().is_empty() {
-                return Some(q);
-            }
-        }
-    }
-    None
-}
-
 fn url_decode_str(s: &str) -> String {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
@@ -1337,26 +1494,27 @@ fn html_text(fragment: &str) -> String {
     out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").trim().into()
 }
 
-/// Real web results for a Google query (DuckDuckGo's no-JS endpoint, then Wikipedia),
-/// laid out like Google's results page so searching from google.com just works.
-fn build_google_results(url: &str, query: &str) -> HtmlDoc {
+/// OrbitSearch results fetched from DuckDuckGo's no-JS web search endpoint.
+fn build_orbitsearch_results(url: &str, query: &str) -> HtmlDoc {
     if !prefs::is_network_allowed() || !net::is_ready() {
         return build_offline_page(url, None);
     }
     let mut items: Vec<(String, String, String)> = Vec::new();
-    // 1) Directo desde OrbytOS (DuckDuckGo HTML).
+    // Resultados web de DuckDuckGo. No sustituirlos por resultados de una sola enciclopedia.
     let ddg = format!("https://html.duckduckgo.com/html/?q={}", net::url_encode(query.trim()));
-    if items.is_empty() {
     if let Ok(resp) = net::http_get(&ddg, 15_000, 900_000) {
         let body = String::from_utf8_lossy(&resp.body);
-        for chunk in body.split("class=\"result__a\"").skip(1) {
+        for chunk in body.split("<a").skip(1) {
             if items.len() >= 12 {
                 break;
             }
-            let Some(h0) = chunk.find("href=\"") else { continue };
-            let after = &chunk[h0 + 6..];
-            let Some(h1) = after.find('"') else { continue };
-            let raw_href = after[..h1].replace("&amp;", "&");
+            let Some(open_end) = chunk.find('>') else { continue };
+            let opening = &chunk[..open_end];
+            if !opening.to_ascii_lowercase().contains("result__a") { continue; }
+            let Some(h0) = opening.to_ascii_lowercase().find("href=\"") else { continue };
+            let after_href = &opening[h0 + 6..];
+            let Some(h1) = after_href.find('"') else { continue };
+            let raw_href = after_href[..h1].replace("&amp;", "&");
             let link = if let Some(p) = raw_href.find("uddg=") {
                 let enc = &raw_href[p + 5..];
                 url_decode_str(enc.split('&').next().unwrap_or(enc))
@@ -1368,39 +1526,15 @@ fn build_google_results(url: &str, query: &str) -> HtmlDoc {
             if link.contains("duckduckgo.com/y.js") || !link.starts_with("http") {
                 continue; // anuncios
             }
-            let title = after[h1..].find('>').and_then(|t0| {
-                let t = &after[h1 + t0 + 1..];
-                t.find("</a>").map(|t1| html_text(&t[..t1]))
-            }).unwrap_or_default();
-            let snippet = chunk.find("class=\"result__snippet\"").and_then(|s0| {
+            let title = chunk[open_end + 1..].find("</a>").map(|t1| html_text(&chunk[open_end + 1..open_end + 1 + t1])).unwrap_or_default();
+            let lower_chunk = chunk.to_ascii_lowercase();
+            let snippet = lower_chunk.find("result__snippet").and_then(|s0| {
                 let t = &chunk[s0..];
                 let t = &t[t.find('>')? + 1..];
-                t.find("</a>").map(|e| html_text(&t[..e]))
+                t.find('<').map(|e| html_text(&t[..e]))
             }).unwrap_or_default();
             if !title.is_empty() {
                 items.push((title, link, snippet));
-            }
-        }
-    }
-    }
-    if items.is_empty() {
-        // Respaldo: Wikipedia OpenSearch.
-        let api = format!("https://es.wikipedia.org/w/api.php?action=opensearch&search={}&limit=8&namespace=0&format=json", net::url_encode(query.trim()));
-        if let Ok(resp) = net::http_get(&api, 12_000, 120_000) {
-            let js = String::from_utf8_lossy(&resp.body);
-            let mut arrays: Vec<Vec<String>> = Vec::new();
-            let mut pos = js.find('[').map(|p| p + 1).unwrap_or(js.len());
-            while pos < js.len() && arrays.len() < 3 {
-                let Some(rel) = js[pos..].find('[') else { break };
-                let a = pos + rel;
-                let Some(e) = find_closing_bracket(&js, a) else { break };
-                arrays.push(parse_json_str_array(&js[a..=e]));
-                pos = e + 1;
-            }
-            if arrays.len() == 3 {
-                for ((t, d), l) in arrays[0].iter().zip(arrays[1].iter()).zip(arrays[2].iter()) {
-                    items.push((t.clone(), l.clone(), if d.is_empty() { String::from("Artículo de Wikipedia") } else { d.clone() }));
-                }
             }
         }
     }
@@ -1422,7 +1556,7 @@ fn build_google_results(url: &str, query: &str) -> HtmlDoc {
         res = format!("<p class=\"gsnip\">No se han encontrado resultados para <b>{}</b>.</p>", escape_html(query));
     }
     let html = format!(
-        "<html><head><title>{q} - Buscar con Google</title><style>\
+        "<html><head><title>{q} - OrbitSearch</title><style>\
 body{{font-family:Arial,sans-serif;background:#fff;color:#202124;margin:0}}\
 .top{{display:flex;align-items:center;gap:22px;padding:18px 24px 12px 24px;border-bottom:1px solid #ebebeb}}\
 .logo{{font-size:26px;font-weight:bold;letter-spacing:-1px}}\
@@ -1440,8 +1574,8 @@ body{{font-family:Arial,sans-serif;background:#fff;color:#202124;margin:0}}\
 .gtitle{{font-size:20px;color:#1a0dab;text-decoration:none;display:block;margin:2px 0 4px 0}}\
 .gsnip{{font-size:14px;line-height:1.58;color:#4d5156;margin:0}}\
 </style></head><body>\
-<div class=\"top\"><span class=\"logo\"><span style=\"color:#4285f4\">G</span><span style=\"color:#ea4335\">o</span><span style=\"color:#fbbc05\">o</span><span style=\"color:#4285f4\">g</span><span style=\"color:#34a853\">l</span><span style=\"color:#ea4335\">e</span></span>\
-<form class=\"box\" action=\"https://www.google.com/search\" method=\"get\"><input name=\"q\" value=\"{q}\"><button type=\"submit\">Buscar</button></form></div>\
+<div class=\"top\"><span class=\"logo\">OrbitSearch</span>\
+<form class=\"box\" action=\"https://orbitsearch.orb/search\" method=\"get\"><input name=\"q\" value=\"{q}\"><button type=\"submit\">Buscar</button></form></div>\
 <div class=\"tabs\"><span class=\"on\">Todo</span><span>Imágenes</span><span>Vídeos</span><span>Noticias</span></div>\
 <div class=\"res\"><p class=\"stats\">Aproximadamente {n} resultados</p>{res}</div></body></html>",
         q = escape_html(query),
@@ -1527,7 +1661,9 @@ fn load_web_direct_ex(url: &str, post: Option<&crate::web::FormSubmission>, refe
                 let yt_html = build_youtube_html(url, "", false);
                 return parse_html(url, &yt_html);
             }
-            build_offline_page(url, Some(&err))
+            let mut page = build_offline_page(url, Some(&err));
+            page.trust_unverified = url.starts_with("https://");
+            page
         }
     }
 }
@@ -1556,7 +1692,8 @@ fn build_offline_page(url: &str, err_msg: Option<&str>) -> HtmlDoc {
             <li><b>MAC:</b> {} &bull; <b>IPv4:</b> {} &bull; <b>TX/RX:</b> {}/{} paquetes</li>\
           </ul>\
         </div>\
-        <p><button href=\"orbyt://home\">Ir a Inicio</button></p>\
+        <p><button href=\"orbyt://chromium?{}\">Probar en Chromium</button> <button href=\"orbyt://home\">Ir a Inicio</button></p>\
+        <p>Orbit todavía no carga todas las páginas: de momento te recomendamos Chromium.</p>\
         <p><a href=\"https://example.com\">Probar https://example.com</a> &bull; <a href=\"orbyt://hardware\">Ver Hardware</a></p>",
         escape_html(url),
         escape_html(detail),
@@ -1564,7 +1701,8 @@ fn build_offline_page(url: &str, err_msg: Option<&str>) -> HtmlDoc {
         mac,
         ip_s,
         tx,
-        rx
+        rx,
+        escape_html(url)
     );
     parse_html(url, &html)
 }
@@ -1587,6 +1725,15 @@ fn build_home_html(dark: bool) -> String {
         [("BG", "#f5f5f7"), ("FG", "#1d1d1f"), ("MUTED", "#6e6e73"), ("CARD", "#ffffff"), ("BD", "#e5e5ea"), ("ACCENT", "#007aff"), ("SH", "0.06"), ("GREET", greet), ("DATE", "")]
     };
     let mut html = String::from(include_str!("home.html"));
+    let lang = crate::prefs::language();
+    use crate::i18n::tr;
+    for (k, v) in [
+        ("%RECO_T%", tr(lang, "De momento, te recomendamos Chromium", "For now, we recommend Chromium", "De moment, et recomanem Chromium")),
+        ("%RECO_S%", tr(lang, "Orbit todavía está en desarrollo y no carga bien todas las páginas. Con Chromium funcionan casi todas.", "Orbit is still being developed and does not load every page well. Most of them work in Chromium.", "Orbit encara està en desenvolupament i no carrega bé totes les pàgines. Amb Chromium funcionen gairebé totes.")),
+        ("%RECO_B%", tr(lang, "Abrir Chromium", "Open Chromium", "Obre Chromium")),
+    ] {
+        html = html.replace(k, v);
+    }
     for (k, v) in vars.iter() {
         let val = if *k == "DATE" { date.as_str() } else { *v };
         html = html.replace(&format!("%{}%", k), val);
@@ -1881,3 +2028,102 @@ $("#status").textContent = `JavaKit activo: ES2023 (clases, destructuring, async
 $("#code-log").textContent = JSON.stringify({ motor: "JavaKit", pruebas: passed, userAgent: navigator.userAgent.slice(0, 40) + "…" }, null, 2);
 </script>
 "##;
+
+
+/// Image downloads/decodes running at once per tab (each on its own kernel thread).
+pub const IMAGE_WORKERS: usize = 6;
+
+/// Benchmark build only (`ORBYT_WEB_BENCH=1` at compile time): loads real sites with no UI
+/// and logs how long each phase takes, cold and then warm (`[BENCH]` lines).
+pub fn web_bench() {
+    use alloc::sync::Arc;
+    use orbyt_kernel::memory::SpinLock;
+    let urls = [
+        "https://news.ycombinator.com/",
+        "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+        "https://www.iana.org/help/example-domains",
+        "https://github.com/",
+        "https://www.bbc.com/news",
+    ];
+    let mut canvas = orbyt_gfx::Canvas::new(1280, 800, orbyt_gfx::PixelFormat::Bgrx);
+    // position: sticky — a header that must stay on screen and clickable after scrolling.
+    {
+        let html = "<!doctype html><style>body{margin:0;background:#fff} header{position:sticky;top:0;height:50px;background:#c00} .s{height:3000px}</style><header id=h>H</header><div class=s>x</div>";
+        let page = crate::web::Page::new("about:sticky", html, None);
+        let _ = page.paint(&mut canvas, orbyt_gfx::Rect::new(0, 0, 1280, 800), 1000.0, false);
+        let px = canvas.pixels[10 * 1280 + 10] & 0x00FF_FFFF;
+        let hit = page.hit(1280.0, 800.0, 10.0, 10.0, 1000.0);
+        let header = page.dom.find_by_id("h");
+        orbyt_kernel::serial_println!(
+            "[BENCH] sticky: pixel arriba {:06x} ({}), clic -> {:?} (cabecera {:?}) => {}",
+            px,
+            if px != 0xFFFFFF { "pintada" } else { "vacía" },
+            hit,
+            header,
+            if px != 0xFFFFFF && matches!((hit, header), (Some(n), Some(h)) if page.ancestors(n).contains(&h)) { "OK" } else { "FALLO" }
+        );
+    }
+    let mut grand = 0u64;
+    for round in 0..2 {
+        let mut round_total = 0u64;
+        for url in urls {
+            let t0 = timer::uptime_ms();
+            let mut page = load_web_direct_ex(url, None, None);
+            let t1 = timer::uptime_ms();
+            let _ = page.layout(1280.0, 800.0);
+            let t2 = timer::uptime_ms();
+            let _ = page.paint(&mut canvas, orbyt_gfx::Rect::new(0, 0, 1280, 800), 0.0, false);
+            let t3 = timer::uptime_ms();
+            // Images the way the browser loads them: IMAGE_WORKERS at a time.
+            let mut pending: Vec<(String, Arc<SpinLock<Option<Option<crate::web::Img>>>>)> = Vec::new();
+            let mut n_img = 0usize;
+            loop {
+                while pending.len() < IMAGE_WORKERS {
+                    let Some(u) = page.take_image_request() else { break };
+                    let r = Arc::new(SpinLock::new(None));
+                    let (wr, wu) = (r.clone(), u.clone());
+                    if orbyt_kernel::thread::spawn("bench-img", move || {
+                        let img = fetch_image_abs(&wu);
+                        *wr.lock() = Some(img);
+                    })
+                    .is_err()
+                    {
+                        page.finish_image_request(u, None);
+                        continue;
+                    }
+                    pending.push((u, r));
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                let mut i = 0;
+                while i < pending.len() {
+                    let done = pending[i].1.lock().take();
+                    if let Some(img) = done {
+                        let (u, _) = pending.remove(i);
+                        n_img += 1;
+                        page.finish_image_request(u, img);
+                    } else {
+                        i += 1;
+                    }
+                }
+                if timer::uptime_ms() - t3 > 60_000 {
+                    break;
+                }
+                orbyt_kernel::thread::yield_now();
+            }
+            let t4 = timer::uptime_ms();
+            let _ = page.layout(1280.0, 800.0);
+            let _ = page.paint(&mut canvas, orbyt_gfx::Rect::new(0, 0, 1280, 800), 0.0, false);
+            let t5 = timer::uptime_ms();
+            round_total += t5 - t0;
+            orbyt_kernel::serial_println!(
+                "[BENCH] r{} {} | carga {} ms | layout {} ms | pintado {} ms | {} imagenes {} ms | relayout {} ms | TOTAL {} ms",
+                round, url, t1 - t0, t2 - t1, t3 - t2, n_img, t4 - t3, t5 - t4, t5 - t0
+            );
+        }
+        orbyt_kernel::serial_println!("[BENCH] ronda {} total {} ms", round, round_total);
+        grand += round_total;
+    }
+    orbyt_kernel::serial_println!("[BENCH] fin, total {} ms", grand);
+}

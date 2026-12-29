@@ -96,7 +96,7 @@ pub fn normalize_url(raw: &str) -> String {
 }
 
 /// Validates that the URL contains a non-empty ASCII host before attempting DNS/TCP.
-fn validate_url_host(url: &str) -> Result<(), String> {
+pub(crate) fn validate_url_host(url: &str) -> Result<(), String> {
     let after_scheme = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -244,7 +244,7 @@ pub fn format_size(bytes: usize) -> String {
     }
 }
 
-fn check_network_ready() -> Result<(), String> {
+pub(crate) fn check_network_ready() -> Result<(), String> {
     if !prefs::is_network_allowed() {
         let lang = prefs::language();
         return Err(String::from(i18n::tr(
@@ -295,6 +295,16 @@ pub fn download_url(raw_url: &str, custom_name: Option<&str>) -> Result<Download
 
     let _ = fs::mkdir(DOWNLOADS_DIR);
     fs::write_file(&save_path, &resp.body).map_err(|e| String::from(e))?;
+
+    crate::notifications::push_with_action(
+        "dolphin_dl",
+        "Dolphin",
+        "Descarga completada",
+        &format!("{} guardado en Descargas", filename),
+        crate::notifications::NotifKind::Success,
+        Some(crate::apps::AppId::Explorer),
+        Some(String::from(DOWNLOADS_DIR)),
+    );
 
     Ok(DownloadResult {
         url,
@@ -981,6 +991,15 @@ impl DolphinApp {
             match orp::install_orp_bytes(&bytes) {
                 Ok((inst_path, _, _)) => {
                     persist::mark_dirty();
+                    crate::notifications::push_with_action(
+                        "dolphin_dl",
+                        "Dolphin",
+                        "App instalada",
+                        &format!("{} instalada en /Applications", pkg.name),
+                        crate::notifications::NotifKind::Success,
+                        None,
+                        None,
+                    );
                     self.status_kind = StatusKind::Ok;
                     self.status_msg = format!(
                         "Instalado {} ({}) en {}",
@@ -1002,21 +1021,56 @@ impl DolphinApp {
     pub fn start_download(&mut self, url: &str) {
         self.url_input = String::from(url.trim());
         self.name_input.clear();
-        self.trigger_download();
+        let _ = self.trigger_download();
         self.refresh();
     }
 
-    fn trigger_download(&mut self) {
+    fn install_ks_from_input(&mut self, source: &str) -> AppAction {
+        match crate::keysign::install_ks_source(source, Some(DOWNLOADS_DIR)) {
+            Ok(res) => {
+                let verb = if res.updated { "actualizada" } else { "instalada" };
+                self.status_kind = StatusKind::Ok;
+                self.status_msg = format!(
+                    "KeySign: lista '{}' {} ({} cert, {} programas)",
+                    res.list.name,
+                    verb,
+                    res.list.certs.len(),
+                    res.list.programs.len()
+                );
+                crate::notifications::push_with_action(
+                    "keysign_ks",
+                    "KeySign",
+                    "Certificados .ks instalados",
+                    &self.status_msg,
+                    crate::notifications::NotifKind::Success,
+                    Some(crate::apps::AppId::Settings),
+                    None,
+                );
+                self.name_input.clear();
+                self.refresh();
+            }
+            Err(e) => {
+                self.status_kind = StatusKind::Err;
+                self.status_msg = format!("KeySign: {}", e);
+            }
+        }
+        AppAction::None
+    }
+
+    fn trigger_download(&mut self) -> AppAction {
         let raw_url = self.url_input.trim().to_string();
         if raw_url.is_empty() {
             self.status_kind = StatusKind::Err;
-            self.status_msg = String::from("Introduce una URL o nombre de app (oficial o lista .dl) antes de Descargar");
-            return;
+            self.status_msg = String::from("Introduce una URL, app oficial, lista .dl o certificados .ks");
+            return AppAction::None;
+        }
+        if crate::keysign::is_ks_source(&raw_url) {
+            return self.install_ks_from_input(&raw_url);
         }
         if orp::build_official_orp(&raw_url).is_some() {
             self.install_official(&raw_url);
             self.name_input.clear();
-            return;
+            return AppAction::None;
         }
         let effective_url = resolve_external_app(&raw_url)
             .map(|e| e.url)
@@ -1029,19 +1083,59 @@ impl DolphinApp {
         match download_url(&effective_url, custom.as_deref()) {
             Ok(res) => {
                 self.status_kind = StatusKind::Ok;
-                if is_orp_file_or_magic(&res.filename, &res.path) {
-                    match orp::install_orp_file(&res.path) {
-                        Ok((inst, pkg, _)) => {
-                            persist::mark_dirty();
+                if crate::keysign::is_ks_source(&res.filename) || crate::keysign::is_ks_source(&res.path) {
+                    return self.install_ks_from_input(&res.path);
+                } else if is_orp_file_or_magic(&res.filename, &res.path) {
+                    if let Ok((pkg, ks_status)) = crate::keysign::verify_orp_file_online(&res.path) {
+                        if ks_status.is_blocked() {
+                            self.status_kind = StatusKind::Err;
                             self.status_msg = format!(
-                                "Paquete {} v{} instalado en {} ({})",
-                                pkg.name,
-                                pkg.version,
-                                inst,
-                                format_size(res.bytes)
+                                "BLOQUEADO por KeySign (Malware): '{}'",
+                                pkg.name
                             );
+                            self.name_input.clear();
+                            self.refresh();
+                            return AppAction::OpenOrpFile(res.path);
+                        }
+                    }
+                    match crate::appcheck::inspect_orp_file(&res.path) {
+                        Ok((_, report)) if report.verdict == crate::appcheck::Verdict::Trusted => {
+                            match orp::install_orp_file(&res.path) {
+                                Ok((inst, pkg, _)) => {
+                                    persist::mark_dirty();
+                                    self.status_msg = format!(
+                                        "AppCheck + KeySign ({}) • {} v{} instalado en {}",
+                                        report.signature.short_label(),
+                                        pkg.name,
+                                        pkg.version,
+                                        inst
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_kind = StatusKind::Err;
+                                    self.status_msg = format!(
+                                        "Guardado {} ({}) • Error .orp: {}",
+                                        res.filename,
+                                        format_size(res.bytes),
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        Ok((_, report)) => {
+                            self.status_kind = StatusKind::Err;
+                            self.status_msg = format!(
+                                "AppCheck [{}] ({}, riesgo {}/100) — revisión requerida",
+                                report.verdict.short_label(),
+                                report.signature.short_label(),
+                                report.malware_score
+                            );
+                            self.name_input.clear();
+                            self.refresh();
+                            return AppAction::OpenOrpFile(res.path);
                         }
                         Err(e) => {
+                            self.status_kind = StatusKind::Err;
                             self.status_msg = format!(
                                 "Guardado {} ({}) • Error .orp: {}",
                                 res.filename,
@@ -1067,15 +1161,22 @@ impl DolphinApp {
                 self.status_msg = format!("Error: {}", e);
             }
         }
+        AppAction::None
     }
 
     fn open_file_action(name: &str) -> AppAction {
         let full = format!("{}/{}", DOWNLOADS_DIR, name);
         let lower = name.to_ascii_lowercase();
-        if orp::is_orp_filename(&lower) {
+        if crate::keysign::is_ks_source(&lower) {
+            AppAction::OpenKsFile(full)
+        } else if orp::is_orp_filename(&lower) {
             AppAction::OpenOrpFile(full)
         } else if orbyt_gfx::image::is_image_filename(&lower) {
             AppAction::OpenImageFile(full)
+        } else if crate::apps::pdfer::is_pdf_filename(&lower) {
+            AppAction::OpenPdfFile(full)
+        } else if crate::zipkit::is_zip_filename(&lower) {
+            AppAction::OpenZipFile(full)
         } else if crate::apps::audiox::is_audio_filename(&lower) {
             AppAction::OpenAudioFile(full)
         } else if lower.ends_with(".html") || lower.ends_with(".htm") {
@@ -1131,11 +1232,18 @@ impl DolphinApp {
         // Header bar
         draw_app_icon_24(canvas, rect.x + lay.pad, rect.y + 16, AppIconKind::Dolphin);
         draw_text(canvas, rect.x + lay.pad + 32, rect.y + 11, "Dolphin", FontStyle::Ui14Bold, theme.text_primary);
-        draw_text(
+        let ks_count = crate::keysign::load_ks_lists().len();
+        let sub = if ks_count > 0 {
+            format!("/Users/orbyt/Downloads • KeySign: {} listas .ks", ks_count)
+        } else {
+            String::from("/Users/orbyt/Downloads • .orp / .dl / .ks")
+        };
+        draw_text_clipped(
             canvas,
             rect.x + lay.pad + 32,
             rect.y + 29,
-            "/Users/orbyt/Downloads",
+            (lay.open_dir_btn.x - (rect.x + lay.pad + 40)).max(80),
+            &sub,
             FontStyle::Ui12,
             theme.text_muted,
         );
@@ -1175,7 +1283,7 @@ impl DolphinApp {
             canvas,
             lay.url_box,
             &self.url_input,
-            "https://ejemplo.com/archivo.txt",
+            "URL, app oficial, lista .dl o certificados .ks",
             self.focus_field == 0,
             theme,
             ctx,
@@ -1382,8 +1490,7 @@ impl DolphinApp {
             return AppAction::None;
         }
         if lay.dl_btn.contains(mx, my) {
-            self.trigger_download();
-            return AppAction::None;
+            return self.trigger_download();
         }
         if lay.refresh_btn.contains(mx, my) {
             self.refresh();
@@ -1446,7 +1553,7 @@ impl DolphinApp {
                 self.focus_field = 1 - self.focus_field;
             }
             KeyCode::Enter => {
-                self.trigger_download();
+                return self.trigger_download();
             }
             KeyCode::Backspace => {
                 if self.focus_field == 0 {

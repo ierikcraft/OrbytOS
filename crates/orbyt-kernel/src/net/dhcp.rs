@@ -278,6 +278,8 @@ fn inspect_udp67_packet(frame: &[u8]) -> Option<(u32, [u8; 4], [u8; 6])> {
 
 /// Perform DHCP DISCOVER -> OFFER -> REQUEST -> ACK handshake over UDP 68->67.
 pub fn acquire(timeout_ms: u64) -> Option<NetConfig> {
+    #[cfg(target_arch = "wasm32")]
+    return crate::web::net_available().then(crate::web::net_config);
     if !e1000::is_ready() || timeout_ms < 200 {
         return None;
     }

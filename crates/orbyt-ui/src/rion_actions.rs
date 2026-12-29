@@ -104,6 +104,14 @@ pub fn app_by_name(name: &str) -> Option<AppId> {
         (&["notas", "notes", "nota", "bloc de notas"], AppId::Notes),
         (&["craft", "craft studio"], AppId::Craft),
         (&["oreo", "maquina virtual", "máquina virtual", "virtual machine"], AppId::Oreo),
+        (&["dolphin store", "tienda", "app store", "store"], AppId::DolphinStore),
+        (&["messages", "mensajes", "chat"], AppId::Messages),
+        (&["orbytdrop", "airdrop", "compartir archivos", "enviar archivo"], AppId::OrbytDrop),
+        (&["copias de seguridad", "copia de seguridad", "backup", "copias"], AppId::Backup),
+        (&["tiempo", "clima", "weather", "el tiempo", "meteo"], AppId::Weather),
+        (&["pdfer", "pdf", "visor de pdf", "lector de pdf", "pdf viewer"], AppId::PdFer),
+        (&["compresor", "zip", "descompresor", "archiver", "unzip"], AppId::Zipper),
+        (&["rionai", "rion", "ia", "chat de ia", "chatbot"], AppId::RionAi),
         (&["dolphin", "descargas"], AppId::Dolphin),
         (&["orbit", "navegador", "browser", "internet", "web"], AppId::Browser),
         (&["terminal", "consola"], AppId::Terminal),
@@ -120,6 +128,11 @@ pub fn app_by_name(name: &str) -> Option<AppId> {
         (&["phone mirroring", "phone", "mirroring", "movil", "móvil", "telefono", "teléfono"], AppId::PhoneMirror),
         (&["monitor", "monitor de actividad", "activity monitor"], AppId::ActivityMonitor),
         (&["post-its", "postits", "post-it", "notas adhesivas"], AppId::PostIts),
+        (&["dibujo", "paint", "paint studio", "canvas"], AppId::Paint),
+        (&["llavero", "vault", "passvault", "keychain", "contraseñas", "keysafe", "key safe"], AppId::Vault),
+        (&["translatekit", "translate kit", "apps de linux", "linux"], AppId::TranslateKit),
+        (&["chromium", "navegador chromium"], AppId::Chromium),
+        (&["discos", "diskutil", "utilidad de discos", "almacenamiento"], AppId::DiskUtil),
     ];
     for (names, id) in table {
         if names.iter().any(|k| n == *k || n.starts_with(k)) {

@@ -1,15 +1,179 @@
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
 use orbyt_gfx::shapes::{
     draw_line_aa, fill_circle_aa, fill_rounded_rect, stroke_circle_subpixel, stroke_rounded_rect,
 };
 use orbyt_gfx::{Canvas, Color, Rect};
+use orbyt_kernel::memory::SpinLock;
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
-use orbyt_kernel::{rtc, timer};
+use orbyt_kernel::{fs, persist, rtc, timer};
 
-use crate::apps::AppAction;
+use crate::apps::{AppAction, AppId};
+use crate::notifications::{self, NotifKind};
 use crate::theme::{Theme, ThemeMode};
+use crate::{i18n, prefs};
+
+const ALARMS_PATH: &str = "/Users/orbyt/.clock_alarms.txt";
+
+#[derive(Clone)]
+struct Alarm {
+    enabled: bool,
+    hour: u8,
+    minute: u8,
+    label: String,
+}
+
+struct AlarmStore {
+    loaded: bool,
+    alarms: Vec<Alarm>,
+    last_fired_key: u32,
+}
+
+static ALARMS: SpinLock<AlarmStore> = SpinLock::new(AlarmStore {
+    loaded: false,
+    alarms: Vec::new(),
+    last_fired_key: u32::MAX,
+});
+
+fn load_alarms_locked(s: &mut AlarmStore) {
+    if s.loaded {
+        return;
+    }
+    s.loaded = true;
+    if let Ok(raw) = fs::read_to_string(ALARMS_PATH) {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let mut parts = t.splitn(4, '|');
+            let en = parts.next().unwrap_or("1") != "0";
+            let h = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) % 24;
+            let m = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) % 60;
+            let lbl = parts.next().unwrap_or("Alarma").trim();
+            s.alarms.push(Alarm {
+                enabled: en,
+                hour: h,
+                minute: m,
+                label: if lbl.is_empty() {
+                    String::from("Alarma")
+                } else {
+                    String::from(lbl)
+                },
+            });
+        }
+    }
+}
+
+fn save_alarms_slice(list: &[Alarm]) {
+    let mut out = String::new();
+    for a in list {
+        out.push_str(&format!(
+            "{}|{:02}|{:02}|{}\n",
+            if a.enabled { 1 } else { 0 },
+            a.hour % 24,
+            a.minute % 60,
+            a.label.replace(['|', '\n', '\r'], " ")
+        ));
+    }
+    let _ = fs::mkdir("/Users/orbyt");
+    let _ = fs::write_file(ALARMS_PATH, out.as_bytes());
+    persist::mark_dirty();
+}
+
+fn alarms_snapshot() -> Vec<Alarm> {
+    let mut s = ALARMS.lock();
+    load_alarms_locked(&mut s);
+    s.alarms.clone()
+}
+
+fn add_alarm(hour: u8, minute: u8) {
+    let snapshot = {
+        let mut s = ALARMS.lock();
+        load_alarms_locked(&mut s);
+        if s.alarms.len() >= 12 {
+            return;
+        }
+        let n = s.alarms.len() + 1;
+        s.alarms.push(Alarm {
+            enabled: true,
+            hour: hour % 24,
+            minute: minute % 60,
+            label: format!("Alarma {}", n),
+        });
+        s.alarms.clone()
+    };
+    save_alarms_slice(&snapshot);
+}
+
+fn toggle_alarm(idx: usize) {
+    let snapshot = {
+        let mut s = ALARMS.lock();
+        load_alarms_locked(&mut s);
+        if let Some(a) = s.alarms.get_mut(idx) {
+            a.enabled = !a.enabled;
+            Some(s.alarms.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(list) = snapshot {
+        save_alarms_slice(&list);
+    }
+}
+
+fn remove_alarm(idx: usize) {
+    let snapshot = {
+        let mut s = ALARMS.lock();
+        load_alarms_locked(&mut s);
+        if idx < s.alarms.len() {
+            s.alarms.remove(idx);
+            Some(s.alarms.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(list) = snapshot {
+        save_alarms_slice(&list);
+    }
+}
+
+/// Checks scheduled alarms against local time once per minute, even if Clock is closed.
+pub fn tick_alarms_global() {
+    let p = prefs::snapshot();
+    let dt = i18n::adjust_datetime(rtc::read_datetime(), p.tz_offset_hours);
+    let key = ((dt.month as u32) << 18)
+        | ((dt.day as u32) << 12)
+        | ((dt.hour as u32) << 6)
+        | (dt.minute as u32);
+    let triggered: Vec<Alarm> = {
+        let mut s = ALARMS.lock();
+        load_alarms_locked(&mut s);
+        if s.last_fired_key == key {
+            return;
+        }
+        s.last_fired_key = key;
+        s.alarms
+            .iter()
+            .filter(|a| a.enabled && a.hour == dt.hour && a.minute == dt.minute)
+            .cloned()
+            .collect()
+    };
+    for a in triggered {
+        let body = format!("{:02}:{:02} — {}", a.hour, a.minute, a.label);
+        notifications::push_with_action(
+            "orbyt_clock",
+            "Reloj",
+            "Alarma",
+            &body,
+            NotifKind::Reminder,
+            Some(AppId::Clock),
+            None,
+        );
+    }
+}
 
 // Precomputed sin(i * 6 deg) * 1024 for 60 clock positions (0 = 12 o'clock clockwise -> dx=sin, dy=-cos)
 const SIN60: [i32; 60] = [
@@ -22,6 +186,7 @@ const SIN60: [i32; 60] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClockTab {
     World,
+    Alarms,
     Stopwatch,
     Timer,
 }
@@ -37,6 +202,8 @@ pub struct ClockApp {
     timer_rem_ms: u64,
     timer_last_tick_ms: u64,
     timer_done: bool,
+    alarm_hour: u8,
+    alarm_min: u8,
 }
 
 impl ClockApp {
@@ -52,6 +219,8 @@ impl ClockApp {
             timer_rem_ms: 5 * 60 * 1000,
             timer_last_tick_ms: 0,
             timer_done: false,
+            alarm_hour: 7,
+            alarm_min: 30,
         }
     }
 
@@ -65,9 +234,21 @@ impl ClockApp {
             let elapsed = now.saturating_sub(self.timer_last_tick_ms);
             self.timer_last_tick_ms = now;
             if elapsed >= self.timer_rem_ms {
+                let was_done = self.timer_done;
                 self.timer_rem_ms = 0;
                 self.timer_running = false;
                 self.timer_done = true;
+                if !was_done {
+                    notifications::push_with_action(
+                        "orbyt_clock",
+                        "Reloj",
+                        "Temporizador",
+                        "¡Temporizador completado!",
+                        NotifKind::Reminder,
+                        Some(AppId::Clock),
+                        None,
+                    );
+                }
             } else {
                 self.timer_rem_ms -= elapsed;
             }
@@ -111,7 +292,7 @@ impl ClockApp {
         canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, theme.window_bg);
 
         // Segmented control
-        let seg_w = 342;
+        let seg_w = 420.min(rect.w - 24);
         let seg_h = 28;
         let seg_x = rect.x + (rect.w - seg_w) / 2;
         let seg_y = rect.y + 12;
@@ -120,14 +301,15 @@ impl ClockApp {
 
         let tabs = [
             (ClockTab::World, "Reloj"),
+            (ClockTab::Alarms, "Alarmas"),
             (ClockTab::Stopwatch, "Cronómetro"),
             (ClockTab::Timer, "Temporizador"),
         ];
-        let tab_w = seg_w / 3;
+        let tab_w = seg_w / 4;
         for (i, &(t, lbl)) in tabs.iter().enumerate() {
             let tx = seg_x + i as i32 * tab_w;
             if self.tab == t {
-                fill_rounded_rect(canvas, tx + 2, seg_y + 2, tab_w - 4, seg_h - 4, 6, theme.accent);
+                crate::liquidkit::select(canvas, "clock.tabs", i as u64, orbyt_gfx::Rect::new(tx + 2, seg_y + 2, tab_w - 4, seg_h - 4), 6, theme.accent);
             }
             let (lw, _) = measure_text(lbl, FontStyle::Ui12);
             let fg = if self.tab == t { Color::WHITE } else { theme.text_secondary };
@@ -136,6 +318,7 @@ impl ClockApp {
 
         match self.tab {
             ClockTab::World => self.render_world(canvas, rect, theme),
+            ClockTab::Alarms => self.render_alarms(canvas, rect, theme),
             ClockTab::Stopwatch => self.render_stopwatch(canvas, rect, theme),
             ClockTab::Timer => self.render_timer(canvas, rect, theme),
         }
@@ -218,6 +401,108 @@ impl ClockApp {
             let (zw, _) = measure_text(&zt, FontStyle::Ui14Bold);
             draw_text(canvas, rx + rw - zw - 12, zy + 13, &zt, FontStyle::Ui14Bold, theme.accent);
             zy += 52;
+        }
+    }
+
+    fn render_alarms(&self, canvas: &mut Canvas, rect: Rect, theme: &Theme) {
+        let cx = rect.x + 24;
+        let cw = (rect.w - 48).max(260);
+        let cy = rect.y + 56;
+        let ch = 76;
+
+        // Top creator card
+        fill_rounded_rect(canvas, cx, cy, cw, ch, 10, theme.surface_elevated);
+        stroke_rounded_rect(canvas, cx, cy, cw, ch, 10, theme.divider);
+        draw_text(canvas, cx + 14, cy + 10, "Nueva alarma", FontStyle::Ui12, theme.text_secondary);
+
+        let ry = cy + 36;
+        let small_btn = |c: &mut Canvas, bx: i32, bw: i32, lbl: &str| {
+            fill_rounded_rect(c, bx, ry, bw, 26, 6, theme.window_bg);
+            stroke_rounded_rect(c, bx, ry, bw, 26, 6, theme.divider);
+            let (lw, _) = measure_text(lbl, FontStyle::Ui12);
+            draw_text(c, bx + (bw - lw) / 2, ry + 6, lbl, FontStyle::Ui12, theme.text_primary);
+        };
+
+        small_btn(canvas, cx + 14, 26, "-");
+        let h_str = format!("{:02}", self.alarm_hour % 24);
+        draw_text(canvas, cx + 46, ry + 5, &h_str, FontStyle::Ui14Bold, theme.text_primary);
+        small_btn(canvas, cx + 70, 26, "+");
+
+        draw_text(canvas, cx + 102, ry + 5, ":", FontStyle::Ui14Bold, theme.text_secondary);
+
+        small_btn(canvas, cx + 114, 28, "-5");
+        small_btn(canvas, cx + 146, 24, "-");
+        let m_str = format!("{:02}", self.alarm_min % 60);
+        draw_text(canvas, cx + 176, ry + 5, &m_str, FontStyle::Ui14Bold, theme.text_primary);
+        small_btn(canvas, cx + 200, 24, "+");
+        small_btn(canvas, cx + 228, 28, "+5");
+
+        let add_x = cx + cw - 110;
+        fill_rounded_rect(canvas, add_x, ry, 96, 26, 7, theme.accent);
+        let (aw, _) = measure_text("+ Añadir", FontStyle::Ui12);
+        draw_text(canvas, add_x + (96 - aw) / 2, ry + 6, "+ Añadir", FontStyle::Ui12, Color::WHITE);
+
+        // Saved alarms list card
+        let ly = cy + 88;
+        let lh = (rect.bottom() - ly - 18).max(60);
+        fill_rounded_rect(canvas, cx, ly, cw, lh, 10, theme.surface_elevated);
+        stroke_rounded_rect(canvas, cx, ly, cw, lh, 10, theme.divider);
+        draw_text(canvas, cx + 14, ly + 10, "Alarmas guardadas", FontStyle::Ui12, theme.text_secondary);
+
+        let list = alarms_snapshot();
+        if list.is_empty() {
+            draw_text(
+                canvas,
+                cx + 14,
+                ly + 40,
+                "No hay alarmas configuradas. Añade una arriba.",
+                FontStyle::Ui14,
+                theme.text_muted,
+            );
+            return;
+        }
+
+        let row_h = 36;
+        let list_y0 = ly + 32;
+        let max_rows = ((lh - 38) / row_h).max(1) as usize;
+        for (i, a) in list.iter().take(max_rows).enumerate() {
+            let row_y = list_y0 + i as i32 * row_h;
+            if i > 0 {
+                canvas.fill_rect(cx + 12, row_y, cw - 24, 1, theme.divider);
+            }
+            let ts = format!("{:02}:{:02}", a.hour % 24, a.minute % 60);
+            let tcol = if a.enabled { theme.text_primary } else { theme.text_muted };
+            draw_text(canvas, cx + 14, row_y + 9, &ts, FontStyle::Ui14Bold, tcol);
+            draw_text_clipped(
+                canvas,
+                cx + 78,
+                row_y + 10,
+                (cw - 180).max(40),
+                &a.label,
+                FontStyle::Ui12,
+                if a.enabled { theme.text_secondary } else { theme.text_muted },
+            );
+
+            let tog_x = cx + cw - 92;
+            let tog_bg = if a.enabled { Color::rgb(48, 209, 88) } else { theme.window_bg };
+            fill_rounded_rect(canvas, tog_x, row_y + 5, 48, 24, 6, tog_bg);
+            if !a.enabled {
+                stroke_rounded_rect(canvas, tog_x, row_y + 5, 48, 24, 6, theme.divider);
+            }
+            let tlbl = if a.enabled { "ON" } else { "OFF" };
+            let (tw, _) = measure_text(tlbl, FontStyle::Ui12);
+            draw_text(
+                canvas,
+                tog_x + (48 - tw) / 2,
+                row_y + 10,
+                tlbl,
+                FontStyle::Ui12,
+                if a.enabled { Color::WHITE } else { theme.text_muted },
+            );
+
+            let del_x = cx + cw - 36;
+            fill_rounded_rect(canvas, del_x, row_y + 5, 24, 24, 6, Color::rgba(239, 68, 68, 36));
+            draw_text(canvas, del_x + 8, row_y + 9, "x", FontStyle::Ui12, Color::rgb(248, 113, 113));
         }
     }
 
@@ -365,15 +650,16 @@ impl ClockApp {
     }
 
     pub fn on_mouse_down(&mut self, rect: Rect, mx: i32, my: i32) -> AppAction {
-        let seg_w = 342;
+        let seg_w = 420.min(rect.w - 24);
         let seg_x = rect.x + (rect.w - seg_w) / 2;
         let seg_y = rect.y + 12;
-        let tab_w = seg_w / 3;
+        let tab_w = seg_w / 4;
         if my >= seg_y && my <= seg_y + 28 && mx >= seg_x && mx < seg_x + seg_w {
             let idx = (mx - seg_x) / tab_w;
             self.tab = match idx {
                 0 => ClockTab::World,
-                1 => ClockTab::Stopwatch,
+                1 => ClockTab::Alarms,
+                2 => ClockTab::Stopwatch,
                 _ => ClockTab::Timer,
             };
             return AppAction::None;
@@ -381,6 +667,61 @@ impl ClockApp {
 
         match self.tab {
             ClockTab::World => {}
+            ClockTab::Alarms => {
+                let cx = rect.x + 24;
+                let cw = (rect.w - 48).max(260);
+                let cy = rect.y + 56;
+                let ry = cy + 36;
+                if my >= ry && my < ry + 26 {
+                    if mx >= cx + 14 && mx < cx + 40 {
+                        self.alarm_hour = (self.alarm_hour + 23) % 24;
+                        return AppAction::None;
+                    }
+                    if mx >= cx + 70 && mx < cx + 96 {
+                        self.alarm_hour = (self.alarm_hour + 1) % 24;
+                        return AppAction::None;
+                    }
+                    if mx >= cx + 114 && mx < cx + 142 {
+                        self.alarm_min = (self.alarm_min + 55) % 60;
+                        return AppAction::None;
+                    }
+                    if mx >= cx + 146 && mx < cx + 170 {
+                        self.alarm_min = (self.alarm_min + 59) % 60;
+                        return AppAction::None;
+                    }
+                    if mx >= cx + 200 && mx < cx + 224 {
+                        self.alarm_min = (self.alarm_min + 1) % 60;
+                        return AppAction::None;
+                    }
+                    if mx >= cx + 228 && mx < cx + 256 {
+                        self.alarm_min = (self.alarm_min + 5) % 60;
+                        return AppAction::None;
+                    }
+                    if mx >= cx + cw - 110 && mx < cx + cw - 14 {
+                        add_alarm(self.alarm_hour, self.alarm_min);
+                        return AppAction::None;
+                    }
+                }
+                let ly = cy + 88;
+                let lh = (rect.bottom() - ly - 18).max(60);
+                let row_h = 36;
+                let list_y0 = ly + 32;
+                let max_rows = ((lh - 38) / row_h).max(1) as usize;
+                let count = alarms_snapshot().len().min(max_rows);
+                for i in 0..count {
+                    let row_y = list_y0 + i as i32 * row_h;
+                    if my >= row_y + 5 && my < row_y + 29 {
+                        if mx >= cx + cw - 92 && mx < cx + cw - 44 {
+                            toggle_alarm(i);
+                            return AppAction::None;
+                        }
+                        if mx >= cx + cw - 36 && mx < cx + cw - 12 {
+                            remove_alarm(i);
+                            return AppAction::None;
+                        }
+                    }
+                }
+            }
             ClockTab::Stopwatch => {
                 let bw = 96;
                 let gap = 12;
@@ -452,7 +793,7 @@ impl ClockApp {
             match self.tab {
                 ClockTab::Stopwatch => self.toggle_stopwatch(),
                 ClockTab::Timer => self.toggle_timer(),
-                ClockTab::World => {}
+                ClockTab::World | ClockTab::Alarms => {}
             }
         }
         AppAction::None

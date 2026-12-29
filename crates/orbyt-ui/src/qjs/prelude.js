@@ -1543,6 +1543,7 @@ G.__orbyt = {
     path.push(document, G);
     let ev;
     if (/^key/.test(type)) ev = new KeyboardEvent(type, Object.assign({ bubbles: true, cancelable: true }, extra));
+    else if (/^(mouse|pointer)(enter|leave)$/.test(type)) ev = new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, Object.assign({}, extra, { bubbles: false, cancelable: false }));
     else if (/^(click|dblclick|mouse|pointer|contextmenu)/.test(type)) ev = new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, Object.assign({ bubbles: true, cancelable: true }, extra));
     else if (type === 'input') ev = new InputEvent(type, { bubbles: true });
     else if (type === 'submit') ev = new SubmitEvent(type, { bubbles: true, cancelable: true });

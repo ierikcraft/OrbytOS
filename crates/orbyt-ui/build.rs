@@ -2,7 +2,8 @@
 //! (`tools/zig`, i.e. clang) as one freestanding Win64 COFF library:
 //! - QuickJS (`quickjs/`), the JavaScript engine;
 //! - libwebp's decoder (`webp/`), for WebP images;
-//! - minimp3 (`mp3/`), for MP3 audio.
+//! - minimp3 (`mp3/`), for MP3 audio;
+//! - the local AI engine (`aero/`), OrbytOS's own, for processors with AVX2.
 //!
 //! The C code gets no system headers: `quickjs/include` is OrbytOS's minimal libc,
 //! implemented in `quickjs/orbyt_libc.c` and `src/qjs/libc.rs`.
@@ -19,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=quickjs");
     println!("cargo:rerun-if-changed=webp/orbyt_webp.c");
     println!("cargo:rerun-if-changed=mp3");
+    println!("cargo:rerun-if-changed=aero");
     println!("cargo:rerun-if-env-changed=ORBYT_ZIG");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("uefi") {
         return;
@@ -50,6 +52,7 @@ fn main() {
     }
     files.push(manifest.join("webp").join("orbyt_webp.c"));
     files.push(manifest.join("mp3").join("orbyt_mp3.c"));
+    files.push(manifest.join("aero").join("aero.c"));
 
     let common: Vec<String> = [
         "-target",
@@ -99,6 +102,10 @@ fn main() {
         if f.ends_with("orbyt_libc.c") {
             // keep clang from turning floor()/trunc()… back into calls to themselves
             cmd.arg("-fno-builtin");
+        }
+        if f.ends_with("aero.c") {
+            // Only this file: it is never called without checking the processor first.
+            cmd.args(["-mcpu=x86_64_v3", "-O3"]);
         }
         cmd.arg("-c").arg(f).arg("-o").arg(&obj);
         cmd.env("ZIG_LOCAL_CACHE_DIR", &cache).env("ZIG_GLOBAL_CACHE_DIR", &cache);

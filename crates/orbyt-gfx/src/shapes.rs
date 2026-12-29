@@ -388,6 +388,46 @@ pub fn draw_soft_shadow(
     }
 }
 
+/// Two-pass macOS elevation shadow (broad ambient penumbra + crisp contact shadow).
+pub fn draw_window_shadow(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    focused: bool,
+) {
+    if focused {
+        draw_soft_shadow(canvas, x, y + 2, w, h, radius, 22, 95);
+        draw_soft_shadow(canvas, x, y, w, h, radius, 5, 70);
+    } else {
+        draw_soft_shadow(canvas, x, y + 1, w, h, radius, 12, 48);
+    }
+}
+
+/// Draws a 1px inset specular rim and subtle top-edge sheen inside a rounded surface.
+pub fn draw_inner_specular_rim(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    rim_color: Color,
+    top_glint: Color,
+) {
+    if w <= 4 || h <= 4 {
+        return;
+    }
+    let r = radius.min(w / 2).min(h / 2).max(0);
+    stroke_rounded_rect(canvas, x + 1, y + 1, w - 2, h - 2, (r - 1).max(0), rim_color);
+    let top_span = (w - 2 * r).max(0);
+    if top_span > 0 && top_glint.a > 0 {
+        canvas.fill_rect(x + r, y + 1, top_span, 1, top_glint);
+    }
+}
+
 /// Draws an anti-aliased line segment with given thickness in 16x sub-pixel units (16 = 1px).
 pub fn draw_line_aa(
     canvas: &mut Canvas,
@@ -434,7 +474,7 @@ pub fn draw_line_aa(
             } else {
                 let wx = ppx - ax;
                 let wy = ppy - ay;
-                let proj = (wx * vx + wy * vy).clamp(0, len2);
+                let proj = (wx * vx + wy * vy).clamp(0, (len2).max(0));
                 // Avoid overflow: compute scaled projection in 64-bit
                 let cx = ax + (vx * proj) / len2;
                 let cy = ay + (vy * proj) / len2;

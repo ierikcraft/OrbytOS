@@ -5,7 +5,7 @@
 //! "Back" / "Continue" buttons in the bottom-right corner.
 //!
 //! Steps: Hello → Language → Keyboard & time → Network (real hardware) → OrbytAccount sign-in →
-//! RionAI account link → Computer account → Appearance → Welcome.
+//! RionAI account link → Local AI (optional download) → Computer account → Appearance → Welcome.
 //!
 //! Hit-testing uses the rectangles recorded while rendering the last frame, so layout and click
 //! handling never drift apart.
@@ -40,14 +40,17 @@ const STEP_KEYBOARD: u8 = 2;
 const STEP_NETWORK: u8 = 3;
 const STEP_ORBYT: u8 = 4;
 const STEP_RION: u8 = 5;
-const STEP_ACCOUNT: u8 = 6;
-const STEP_LOOK: u8 = 7;
-const STEP_DONE: u8 = 8;
+const STEP_AI: u8 = 6;
+const STEP_ACCOUNT: u8 = 7;
+const STEP_LOOK: u8 = 8;
+const STEP_DONE: u8 = 9;
 
 // OrbytAccount fields (share `focus` with the computer-account fields 1..=4).
 const F_ACC_EMAIL: u8 = 5;
 const F_ACC_PASS: u8 = 6;
 const F_ACC_CODE: u8 = 7;
+/// Wi-Fi password.
+const F_WIFI: u8 = 8;
 
 const WIN_W: i32 = 820;
 const WIN_H: i32 = 600;
@@ -72,11 +75,18 @@ enum Hit {
     Mode(ThemeMode),
     Accent(AccentColor),
     LinkRetry,
+    AiGet,
+    AiPause,
     AccMethod(usize),
     AccSendCode,
     AccCancel2fa,
     AccMode(AccMode),
     AccQrRetry,
+    ToggleCoreVault,
+    BackupCoreVault,
+    /// A Wi-Fi network, by its place in the list.
+    Wifi(u8),
+    WifiJoin,
 }
 
 /// Blocking OrbytAccount request, run by `pump_account` once its "connecting" frame is shown.
@@ -86,6 +96,7 @@ enum AccOp {
     SendCode,
     Verify,
     QrStart,
+    BackupCoreVault,
 }
 
 /// How the OrbytAccount step signs in.
@@ -137,26 +148,34 @@ struct SetupState {
     acc_last_poll: u64,
     /// QR of the account website (create-account mode).
     register_qr: Option<QrCode>,
+    cv_enabled: bool,
+    cv_recovery_key: String,
+    cv_acc_pass_cache: String,
+    cv_backup_msg: Option<(String, bool)>,
+    /// Wi-Fi networks as drawn, the one chosen and its password.
+    wifi_names: RefCell<Vec<String>>,
+    wifi_sel: Option<String>,
+    wifi_pass: String,
     hits: RefCell<Vec<(Rect, Hit)>>,
 }
 
 // ------------------------------------------------------------------------------------ palette
 
-struct Pal {
-    window: Color,
-    list: Color,
-    list_border: Color,
-    sep: Color,
-    text: Color,
-    text2: Color,
-    text3: Color,
-    accent: Color,
-    button: Color,
-    dark: bool,
+pub(crate) struct Pal {
+    pub window: Color,
+    pub list: Color,
+    pub list_border: Color,
+    pub sep: Color,
+    pub text: Color,
+    pub text2: Color,
+    pub text3: Color,
+    pub accent: Color,
+    pub button: Color,
+    pub dark: bool,
 }
 
 impl Pal {
-    fn new(theme: &Theme) -> Self {
+    pub fn new(theme: &Theme) -> Self {
         let dark = theme.mode == ThemeMode::Dark;
         if dark {
             Self {
@@ -190,13 +209,13 @@ impl Pal {
 
 // ------------------------------------------------------------------------------------ helpers
 
-fn center_text(canvas: &mut Canvas, cx: i32, y: i32, max_w: i32, text: &str, style: FontStyle, color: Color) {
+pub(crate) fn center_text(canvas: &mut Canvas, cx: i32, y: i32, max_w: i32, text: &str, style: FontStyle, color: Color) {
     let w = measure_text(text, style).0.min(max_w);
     draw_text_clipped(canvas, cx - w / 2, y, max_w, text, style, color);
 }
 
 /// Wraps `text` into lines no wider than `max_w`.
-fn wrap(text: &str, max_w: i32, style: FontStyle) -> Vec<String> {
+pub(crate) fn wrap(text: &str, max_w: i32, style: FontStyle) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for word in text.split(' ') {
@@ -214,7 +233,7 @@ fn wrap(text: &str, max_w: i32, style: FontStyle) -> Vec<String> {
     lines
 }
 
-fn center_paragraph(canvas: &mut Canvas, cx: i32, y: i32, max_w: i32, text: &str, color: Color) -> i32 {
+pub(crate) fn center_paragraph(canvas: &mut Canvas, cx: i32, y: i32, max_w: i32, text: &str, color: Color) -> i32 {
     let mut yy = y;
     for line in wrap(text, max_w, FontStyle::Ui14) {
         center_text(canvas, cx, yy, max_w, &line, FontStyle::Ui14, color);
@@ -223,12 +242,12 @@ fn center_paragraph(canvas: &mut Canvas, cx: i32, y: i32, max_w: i32, text: &str
     yy
 }
 
-fn draw_check(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
+pub(crate) fn draw_check(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
     draw_line_aa(canvas, cx - 6, cy, cx - 2, cy + 4, 30, color);
     draw_line_aa(canvas, cx - 2, cy + 4, cx + 6, cy - 5, 30, color);
 }
 
-fn draw_spinner(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Color) {
+pub(crate) fn draw_spinner(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Color) {
     const DIRS: [(i32, i32); 8] = [(0, -10), (7, -7), (10, 0), (7, 7), (0, 10), (-7, 7), (-10, 0), (-7, -7)];
     let phase = ((timer::uptime_ms() / 110) % 8) as usize;
     for (i, &(dx, dy)) in DIRS.iter().enumerate() {
@@ -247,7 +266,7 @@ fn draw_spinner(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Color) {
 }
 
 /// Rounded "app icon" tile with a vertical gradient, used at the top of each step.
-fn icon_tile(canvas: &mut Canvas, cx: i32, cy: i32, top: Color, bottom: Color) {
+pub(crate) fn icon_tile(canvas: &mut Canvas, cx: i32, cy: i32, top: Color, bottom: Color) {
     draw_soft_shadow(canvas, cx - 32, cy - 32, 64, 64, 16, 10, 60);
     fill_rounded_rect_vgradient(canvas, cx - 32, cy - 32, 64, 64, 16, top, bottom);
 }
@@ -322,6 +341,13 @@ impl SetupState {
             acc_qr_expired: false,
             acc_last_poll: 0,
             register_qr: crate::qr::encode(account::REGISTER_URL.as_bytes()),
+            cv_enabled: true,
+            cv_recovery_key: String::new(),
+            cv_acc_pass_cache: String::new(),
+            cv_backup_msg: None,
+            wifi_names: RefCell::new(Vec::new()),
+            wifi_sel: None,
+            wifi_pass: String::new(),
             hits: RefCell::new(Vec::new()),
         }
     }
@@ -371,6 +397,16 @@ impl SetupState {
                 }
                 let computer = if self.computer_name.trim().is_empty() { "OrbytOS" } else { self.computer_name.trim() };
                 prefs::set_user_profile(self.user_name.trim(), computer);
+                if !self.password.is_empty() && self.cv_enabled {
+                    if let Ok(key) = orbyt_kernel::corevault::enable(&self.password, self.user_name.trim(), computer) {
+                        prefs::set_corevault_state(&key, false);
+                        self.cv_recovery_key = key;
+                    }
+                } else {
+                    orbyt_kernel::corevault::disable();
+                    prefs::clear_corevault_state();
+                    self.cv_recovery_key.clear();
+                }
                 self.go(STEP_LOOK);
             }
             STEP_ORBYT => {
@@ -514,6 +550,8 @@ impl SetupState {
                 LinkUi::Linked => i18n::tr(lang, "Continuar", "Continue", "Continua"),
                 _ => i18n::tr(lang, "Omitir", "Skip", "Omet"),
             },
+            STEP_AI if crate::aero::enabled() => i18n::tr(lang, "Continuar", "Continue", "Continua"),
+            STEP_AI => i18n::tr(lang, "Ahora no", "Not Now", "Ara no"),
             STEP_DONE => i18n::tr(lang, "Empezar", "Get Started", "Comença"),
             _ => i18n::tr(lang, "Continuar", "Continue", "Continua"),
         };
@@ -521,9 +559,10 @@ impl SetupState {
         match self.step {
             STEP_LANGUAGE => self.render_language(canvas, &pal, lang, cx, col_x, col_w, win, mx, my),
             STEP_KEYBOARD => self.render_keyboard(canvas, &pal, lang, cx, col_x, col_w, win, mx, my),
-            STEP_NETWORK => self.render_network(canvas, &pal, lang, cx, col_x, col_w, win),
+            STEP_NETWORK => self.render_network(canvas, &pal, lang, cx, col_x, col_w, win, blink),
             STEP_ORBYT => self.render_orbyt(canvas, &pal, lang, cx, col_x, col_w, win, mx, my, blink),
             STEP_RION => self.render_rion(canvas, &pal, lang, cx, col_x, col_w, win, mx, my),
+            STEP_AI => self.render_ai(canvas, &pal, lang, cx, col_x, col_w, win, mx, my),
             STEP_ACCOUNT => self.render_account(canvas, &pal, lang, cx, col_x, col_w, win, blink),
             STEP_LOOK => self.render_look(canvas, &pal, theme, lang, cx, win, mx, my),
             _ => self.render_done(canvas, &pal, lang, cx, col_w, win),
@@ -723,7 +762,81 @@ impl SetupState {
         center_text(canvas, cx, list.bottom() + 16, col_w, &note, FontStyle::Ui12, pal.text3);
     }
 
-    fn render_network(&self, canvas: &mut Canvas, pal: &Pal, lang: Language, cx: i32, col_x: i32, col_w: i32, win: Rect) {
+    /// Wi-Fi networks, as many as fit, and the password of the one chosen.
+    fn render_wifi(&self, canvas: &mut Canvas, pal: &Pal, lang: Language, y: i32, col_x: i32, col_w: i32, bottom: i32, blink: bool) {
+        use orbyt_kernel::net::wifi::mlme::Security;
+        const ROW: i32 = 34;
+        let st = orbyt_kernel::net::wifi::state();
+        let mut names = self.wifi_names.borrow_mut();
+        names.clear();
+        let head = match (&st.message, &st.connecting) {
+            (_, Some(n)) => format!("{} {}…", i18n::tr(lang, "Conectando a", "Connecting to", "Connectant a"), n),
+            (Some(m), _) => m.clone(),
+            _ if st.networks.is_empty() => String::from(i18n::tr(lang, "Buscando redes Wi-Fi…", "Looking for Wi-Fi networks…", "Cercant xarxes Wi-Fi…")),
+            _ => String::from(i18n::tr(lang, "Elige tu red Wi-Fi:", "Choose your Wi-Fi network:", "Tria la teva xarxa Wi-Fi:")),
+        };
+        draw_text_clipped(canvas, col_x + 4, y, col_w - 8, &head, FontStyle::Ui12, pal.text2);
+        let y = y + 20;
+        let sel = self.wifi_sel.as_ref();
+        let room = ((bottom - y - if sel.is_some() { ROW_H } else { 0 }) / ROW).max(0) as usize;
+        let mut nets: Vec<_> = st.networks.iter().filter(|n| matches!(n.security, Security::Open | Security::Wpa2)).collect();
+        nets.sort_by_key(|n| (sel != Some(&n.name), st.connected.as_ref() != Some(&n.name)));
+        nets.truncate(room);
+        if nets.is_empty() {
+            return;
+        }
+        let open = sel.is_some_and(|s| nets[0].name == *s);
+        let list = Rect::new(col_x, y, col_w, nets.len() as i32 * ROW + if open { ROW_H } else { 0 });
+        fill_rounded_rect(canvas, list.x, list.y, list.w, list.h, 10, pal.list);
+        stroke_rounded_rect(canvas, list.x, list.y, list.w, list.h, 10, pal.list_border);
+        let mut ry = y;
+        for (i, n) in nets.iter().enumerate() {
+            let r = Rect::new(list.x, ry, list.w, ROW);
+            names.push(n.name.clone());
+            for b in 0..4 {
+                let bh = 4 + b * 3;
+                canvas.fill_rect(r.x + 18 + b * 5, r.y + 24 - bh, 3, bh, if (b as u8) < n.bars { pal.accent } else { pal.sep });
+            }
+            draw_text_clipped(canvas, r.x + 56, r.y + 9, r.w - 200, &n.name, FontStyle::Ui14, pal.text);
+            let right = if st.connected.as_ref() == Some(&n.name) {
+                i18n::tr(lang, "Conectado", "Connected", "Connectat")
+            } else if n.security == Security::Open {
+                i18n::tr(lang, "Abierta", "Open", "Oberta")
+            } else {
+                ""
+            };
+            draw_text_clipped(canvas, r.right() - 120, r.y + 10, 104, right, FontStyle::Ui12, pal.text2);
+            self.hit(r, Hit::Wifi(i as u8));
+            ry += ROW;
+            if open && i == 0 {
+                let f = Rect::new(list.x, ry, list.w - 96, ROW_H);
+                self.field_row(canvas, pal, f, F_WIFI, i18n::tr(lang, "Contraseña", "Password", "Contrasenya"), &self.wifi_pass, "", true, blink);
+                let b = Rect::new(list.right() - 92, ry + 8, 80, 28);
+                fill_rounded_rect(canvas, b.x, b.y, b.w, b.h, 8, pal.accent);
+                draw_text(canvas, b.x + 22, b.y + 7, i18n::tr(lang, "Entrar", "Join", "Entra"), FontStyle::Ui12, Color::WHITE);
+                self.hit(b, Hit::WifiJoin);
+                ry += ROW_H;
+            }
+            if i + 1 < nets.len() {
+                canvas.fill_rect(r.x + 56, ry - 1, r.w - 72, 1, pal.sep);
+            }
+        }
+    }
+
+    fn wifi_join(&mut self) {
+        let Some(name) = self.wifi_sel.clone() else { return };
+        if self.wifi_pass.len() < 8 {
+            self.focus = F_WIFI;
+            return;
+        }
+        prefs::connect_wifi(&name, &self.wifi_pass);
+        self.wifi_pass.clear();
+        self.wifi_sel = None;
+        self.focus = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_network(&self, canvas: &mut Canvas, pal: &Pal, lang: Language, cx: i32, col_x: i32, col_w: i32, win: Rect, blink: bool) {
         let online = nethw::online();
         let y = self.render_header(
             canvas,
@@ -757,16 +870,18 @@ impl SetupState {
             None => rows.push((0, String::from("Ethernet"), String::from(i18n::tr(lang, "No hay adaptador de red por cable", "No wired adapter", "No hi ha adaptador per cable")), gray)),
         }
         match &wireless {
-            Some(a) => rows.push((1, String::from("Wi-Fi"), format!("{} · {}", a.name, i18n::tr(lang, "detectado, driver en desarrollo", "detected, driver in development", "detectat, driver en desenvolupament")), orange)),
+            Some(a) if a.link_up => rows.push((1, String::from("Wi-Fi"), format!("{} · {}", i18n::tr(lang, "Conectado", "Connected", "Connectat"), orbyt_kernel::net::wifi::connected().unwrap_or_default()), green)),
+            Some(a) if a.driver => rows.push((1, String::from("Wi-Fi"), format!("{} · {}", a.name, i18n::tr(lang, "sin conectar", "not connected", "sense connectar")), gray)),
+            Some(a) => rows.push((1, String::from("Wi-Fi"), format!("{} · {}", a.name, i18n::tr(lang, "sin controlador todavía", "no driver yet", "sense controlador encara")), orange)),
             None => rows.push((1, String::from("Wi-Fi"), String::from(i18n::tr(lang, "No se ha encontrado hardware Wi-Fi", "No Wi-Fi hardware found", "No s'ha trobat maquinari Wi-Fi")), gray)),
         }
-        let usb = nethw::usb_controllers();
-        let bt_detail = if usb > 0 {
-            String::from(i18n::tr(lang, "Necesita el driver USB (todavía no disponible)", "Needs the USB driver (not available yet)", "Necessita el driver USB (encara no disponible)"))
+        let bt = orbyt_kernel::bt::state().present;
+        let bt_detail = String::from(if bt {
+            i18n::tr(lang, "Teclados y ratones: conéctalos después en Ajustes", "Keyboards and mice: connect them later in Settings", "Teclats i ratolins: connecta'ls després a Configuració")
         } else {
-            String::from(i18n::tr(lang, "No se ha encontrado ningún controlador", "No controller found", "No s'ha trobat cap controlador"))
-        };
-        rows.push((2, String::from("Bluetooth"), bt_detail, gray));
+            i18n::tr(lang, "No se ha encontrado ningún controlador", "No controller found", "No s'ha trobat cap controlador")
+        });
+        rows.push((2, String::from("Bluetooth"), bt_detail, if bt { green } else { gray }));
 
         let row_h = 52;
         let list = Rect::new(col_x, y, col_w, row_h * rows.len() as i32);
@@ -788,6 +903,9 @@ impl SetupState {
             if i + 1 < rows.len() {
                 canvas.fill_rect(r.x + 56, r.bottom() - 1, r.w - 72, 1, pal.sep);
             }
+        }
+        if orbyt_kernel::net::wifi::present() {
+            self.render_wifi(canvas, pal, lang, list.bottom() + 12, col_x, col_w, win.bottom() - 66, blink);
         }
     }
 
@@ -1131,6 +1249,7 @@ impl SetupState {
                     Ok(account::LoginOutcome::SignedIn(p)) => {
                         self.acc_msg = None;
                         self.focus = 0;
+                        self.cv_acc_pass_cache = pass;
                         self.adopt_account_name();
                         serial_println!("[SETUP] OrbytAccount: signed in as {}", p.id);
                     }
@@ -1138,6 +1257,7 @@ impl SetupState {
                         self.acc_msg = None;
                         self.acc_method = 0;
                         self.acc_code.clear();
+                        self.cv_acc_pass_cache = pass;
                         self.focus = F_ACC_CODE;
                     }
                     Err(e) => {
@@ -1163,6 +1283,16 @@ impl SetupState {
                         self.adopt_account_name();
                     }
                     Err(e) => self.acc_msg = Some((e, false)),
+                }
+            }
+            AccOp::BackupCoreVault => {
+                let pass = core::mem::take(&mut self.cv_acc_pass_cache);
+                let key = self.cv_recovery_key.clone();
+                if !key.is_empty() && !pass.is_empty() {
+                    self.cv_backup_msg = Some(match account::backup_corevault_key(&key, &pass) {
+                        Ok(fp) => (format!("Clave guardada en OrbytAccount ({})", fp), true),
+                        Err(e) => (e, false),
+                    });
                 }
             }
         }
@@ -1260,6 +1390,106 @@ impl SetupState {
         }
     }
 
+    /// The local AI: what it is and, if wanted, its download (it goes on in the background).
+    fn render_ai(&self, canvas: &mut Canvas, pal: &Pal, lang: Language, cx: i32, col_x: i32, col_w: i32, win: Rect, mx: i32, my: i32) {
+        use crate::aero::{self, Stage};
+        let y = self.render_header(
+            canvas,
+            pal,
+            cx,
+            win,
+            col_w,
+            i18n::tr(lang, "IA en este equipo", "AI on This Computer", "IA en aquest equip"),
+            i18n::tr(
+                lang,
+                "RionSilicon Aero contesta tus preguntas sin Internet y sin que salgan de aquí. Es opcional: también puedes activarla luego en Ajustes.",
+                "RionSilicon Aero answers your questions offline, and they never leave this computer. It is optional: you can also turn it on later in Settings.",
+                "RionSilicon Aero contesta les teves preguntes sense Internet i sense que surtin d'aquí. És opcional: també la pots activar després a Ajustos.",
+            ),
+            |c, x, y| {
+                icon_tile(c, x, y, Color::rgb(139, 92, 246), Color::rgb(79, 70, 229));
+                draw_spark(c, x, y, Color::WHITE);
+            },
+        );
+        let b = Rect::new(col_x, y, col_w, 176);
+        fill_rounded_rect(canvas, b.x, b.y, b.w, b.h, 12, pal.list);
+        stroke_rounded_rect(canvas, b.x, b.y, b.w, b.h, 12, pal.list_border);
+        let st = aero::status();
+        let gb = |n: u64| format!("{},{:02} GB", (n + 5_000_000) / 1_000_000_000, (n + 5_000_000) % 1_000_000_000 / 10_000_000);
+        let button = |canvas: &mut Canvas, label: &str, main: bool, hit: Hit| {
+            let bw = measure_text(label, FontStyle::Ui14).0 + 44;
+            let r = Rect::new(cx - bw / 2, b.bottom() - 52, bw, 32);
+            let hover = r.contains(mx, my);
+            let bg = match (main, hover) {
+                (true, true) => pal.accent.lerp(Color::WHITE, 30),
+                (true, false) => pal.accent,
+                (false, true) => pal.sep,
+                (false, false) => pal.button,
+            };
+            fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 8, bg);
+            center_text(canvas, cx, r.y + 8, r.w, label, FontStyle::Ui14, if main { Color::WHITE } else { pal.text });
+            self.hit(r, hit);
+        };
+        let bar = |canvas: &mut Canvas, done: u64| {
+            let r = Rect::new(b.x + 40, b.y + 78, b.w - 80, 8);
+            fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 4, pal.sep);
+            let w = (r.w as u64 * done.min(aero::SIZE) / aero::SIZE) as i32;
+            if w > 0 {
+                fill_rounded_rect(canvas, r.x, r.y, w.max(8), r.h, 4, pal.accent);
+            }
+        };
+        if let Some(why) = aero::unsupported() {
+            center_text(canvas, cx, b.y + 56, col_w, i18n::tr(lang, "No disponible en este equipo", "Not available on this computer", "No disponible en aquest equip"), FontStyle::Ui14Bold, pal.text);
+            center_text(canvas, cx, b.y + 82, col_w - 30, why, FontStyle::Ui12, pal.text2);
+            return;
+        }
+        match st.stage {
+            Stage::Unknown | Stage::Absent => {
+                center_text(canvas, cx, b.y + 26, col_w, aero::NAME, FontStyle::Ui14Bold, pal.text);
+                let detail = if !st.error.is_empty() {
+                    st.error.clone()
+                } else if st.done > 0 {
+                    format!("{} {} / {}", i18n::tr(lang, "Descargados", "Downloaded", "Baixats"), gb(st.done), gb(aero::SIZE))
+                } else {
+                    format!("{} {} · {}", i18n::tr(lang, "Descarga de", "Download of", "Baixada de"), gb(aero::SIZE), aero::PAGE)
+                };
+                center_text(canvas, cx, b.y + 50, col_w - 30, &detail, FontStyle::Ui12, if st.error.is_empty() { pal.text2 } else { Color::rgb(248, 113, 113) });
+                if st.done > 0 {
+                    bar(canvas, st.done);
+                }
+                let label = if st.done > 0 {
+                    i18n::tr(lang, "Continuar la descarga", "Resume Download", "Continua la baixada")
+                } else {
+                    i18n::tr(lang, "Activar y descargar", "Turn On and Download", "Activa i baixa")
+                };
+                button(canvas, label, true, Hit::AiGet);
+            }
+            Stage::Downloading => {
+                center_text(canvas, cx, b.y + 22, col_w, i18n::tr(lang, "Descargando RionSilicon Aero…", "Downloading RionSilicon Aero…", "Baixant RionSilicon Aero…"), FontStyle::Ui14Bold, pal.text);
+                let mut d = format!("{} / {}", gb(st.done), gb(aero::SIZE));
+                if st.speed > 0 {
+                    d.push_str(&format!(" · {},{} MB/s", st.speed / 1_000_000, st.speed % 1_000_000 / 100_000));
+                }
+                center_text(canvas, cx, b.y + 48, col_w, &d, FontStyle::Ui12, pal.text2);
+                bar(canvas, st.done);
+                center_text(canvas, cx, b.y + 96, col_w, i18n::tr(lang, "Puedes continuar: seguirá descargándose mientras usas el equipo.", "You can go on: it keeps downloading while you use the computer.", "Pots continuar: es seguirà baixant mentre fas servir l'equip."), FontStyle::Ui12, pal.text3);
+                button(canvas, i18n::tr(lang, "Pausar", "Pause", "Pausa"), false, Hit::AiPause);
+            }
+            Stage::Checking => {
+                center_text(canvas, cx, b.y + 36, col_w, i18n::tr(lang, "Comprobando que ha llegado bien…", "Checking the download…", "Comprovant que ha arribat bé…"), FontStyle::Ui14Bold, pal.text);
+                bar(canvas, st.done);
+            }
+            Stage::Ready => {
+                fill_circle_aa(canvas, cx, b.y + 54, 24, Color::rgb(52, 199, 89));
+                draw_check(canvas, cx + 1, b.y + 55, Color::WHITE);
+                center_text(canvas, cx, b.y + 94, col_w, i18n::tr(lang, "El modelo está en este equipo", "The model is on this computer", "El model és en aquest equip"), FontStyle::Ui14Bold, pal.text);
+                if !aero::enabled() {
+                    button(canvas, i18n::tr(lang, "Activar", "Turn On", "Activa"), true, Hit::AiGet);
+                }
+            }
+        }
+    }
+
     fn render_account(&self, canvas: &mut Canvas, pal: &Pal, lang: Language, cx: i32, col_x: i32, col_w: i32, win: Rect, blink: bool) {
         let initial = self.user_name.trim().chars().next().map(|c| c.to_ascii_uppercase());
         let y = self.render_header(
@@ -1327,13 +1557,42 @@ impl SetupState {
             self.hit(r, Hit::Field(id));
         }
 
+        let toggle_y = list.bottom() + 12;
+        let toggle_r = Rect::new(col_x, toggle_y, col_w, 38);
+        fill_rounded_rect(canvas, toggle_r.x, toggle_r.y, toggle_r.w, toggle_r.h, 10, pal.list);
+        stroke_rounded_rect(canvas, toggle_r.x, toggle_r.y, toggle_r.w, toggle_r.h, 10, pal.list_border);
+        let active = !self.password.is_empty() && self.cv_enabled;
+        let chk = Rect::new(toggle_r.x + 14, toggle_r.y + 10, 18, 18);
+        if active {
+            fill_rounded_rect(canvas, chk.x, chk.y, chk.w, chk.h, 5, pal.accent);
+            draw_line_aa(canvas, chk.x + 4, chk.y + 9, chk.x + 8, chk.y + 13, 18, Color::WHITE);
+            draw_line_aa(canvas, chk.x + 8, chk.y + 13, chk.x + 14, chk.y + 5, 18, Color::WHITE);
+        } else {
+            stroke_rounded_rect(canvas, chk.x, chk.y, chk.w, chk.h, 5, pal.list_border);
+        }
+        let cv_lbl = if self.password.is_empty() {
+            i18n::tr(lang, "Activar CoreVault (requiere contraseña)", "Enable CoreVault (requires password)", "Activa CoreVault (requereix contrasenya)")
+        } else {
+            i18n::tr(lang, "Activar CoreVault (cifrado de disco AES-256-GCM)", "Enable CoreVault (AES-256-GCM disk encryption)", "Activa CoreVault (xifrat de disc AES-256-GCM)")
+        };
+        draw_text_clipped(
+            canvas,
+            chk.right() + 10,
+            toggle_r.y + 11,
+            toggle_r.w - 50,
+            cv_lbl,
+            FontStyle::Ui12,
+            if self.password.is_empty() { pal.text3 } else { pal.text },
+        );
+        self.hit(toggle_r, Hit::ToggleCoreVault);
+
         if let Some(err) = self.account_error {
             let msg = match err {
                 "name" => i18n::tr(lang, "Escribe tu nombre para continuar.", "Enter your name to continue.", "Escriu el teu nom per continuar."),
                 "mismatch" => i18n::tr(lang, "Las contraseñas no coinciden.", "The passwords don't match.", "Les contrasenyes no coincideixen."),
                 _ => i18n::tr(lang, "La contraseña no es válida (mínimo 3 caracteres).", "That password isn't valid (at least 3 characters).", "La contrasenya no és vàlida (mínim 3 caràcters)."),
             };
-            center_text(canvas, cx, list.bottom() + 14, col_w, msg, FontStyle::Ui12, Color::rgb(255, 69, 58));
+            center_text(canvas, cx, toggle_r.bottom() + 10, col_w, msg, FontStyle::Ui12, Color::rgb(255, 69, 58));
         }
     }
 
@@ -1440,7 +1699,59 @@ impl SetupState {
         } else {
             i18n::tr(lang, "RionAI: sin vincular (rion link en la Terminal)", "RionAI: not linked (rion link in Terminal)", "RionAI: sense vincular (rion link a la Terminal)")
         };
-        center_text(canvas, cx, win.y + 380, col_w, linked, FontStyle::Ui12, pal.text3);
+        center_text(canvas, cx, win.y + 364, col_w, linked, FontStyle::Ui12, pal.text3);
+
+        if !self.cv_recovery_key.is_empty() {
+            let box_w = col_w.max(460);
+            let box_x = cx - box_w / 2;
+            let box_y = win.y + 390;
+            let box_h = 112;
+            fill_rounded_rect(canvas, box_x, box_y, box_w, box_h, 12, pal.list);
+            stroke_rounded_rect(canvas, box_x, box_y, box_w, box_h, 12, pal.list_border);
+            center_text(
+                canvas,
+                cx,
+                box_y + 10,
+                box_w - 20,
+                "CoreVault activado • Tu clave de recuperación (corevaultkey):",
+                FontStyle::Ui12,
+                pal.text2,
+            );
+            center_text(canvas, cx, box_y + 32, box_w - 24, &self.cv_recovery_key, FontStyle::Mono14, pal.accent);
+
+            if let Some((msg, ok)) = self.cv_backup_msg.as_ref() {
+                let col = if *ok { Color::rgb(48, 209, 88) } else { Color::rgb(248, 113, 113) };
+                center_text(canvas, cx, box_y + 66, box_w - 24, msg, FontStyle::Ui12, col);
+            } else if self.acc_busy == Some(AccOp::BackupCoreVault) {
+                center_text(canvas, cx, box_y + 66, box_w - 24, "Guardando clave en OrbytAccount...", FontStyle::Ui12, pal.text2);
+            } else if account::signed_in() && !self.cv_acc_pass_cache.is_empty() {
+                let bw = 248;
+                let br = Rect::new(cx - bw / 2, box_y + 64, bw, 30);
+                fill_rounded_rect(canvas, br.x, br.y, br.w, br.h, 8, pal.accent);
+                center_text(canvas, cx, br.y + 7, br.w, "Guardar clave en OrbytAccount", FontStyle::Ui12, Color::WHITE);
+                self.hit(br, Hit::BackupCoreVault);
+            } else if account::signed_in() {
+                center_text(
+                    canvas,
+                    cx,
+                    box_y + 66,
+                    box_w - 24,
+                    "Guarda esta clave en Ajustes -> Seguridad -> CoreVault.",
+                    FontStyle::Ui12,
+                    pal.text2,
+                );
+            } else {
+                center_text(
+                    canvas,
+                    cx,
+                    box_y + 66,
+                    box_w - 24,
+                    "Anótala en un lugar seguro o guárdala luego en OrbytAccount.",
+                    FontStyle::Ui12,
+                    pal.text2,
+                );
+            }
+        }
     }
 
     // -------------------------------------------------------------------------------- input
@@ -1468,6 +1779,11 @@ impl SetupState {
         };
         match hit {
             Hit::Start => self.go(STEP_LANGUAGE),
+            Hit::AiGet => {
+                crate::aero::set_enabled(true);
+                crate::aero::start_download();
+            }
+            Hit::AiPause => crate::aero::pause_download(),
             Hit::Back => self.back(),
             Hit::Next => return self.next(),
             Hit::Skip => self.go(self.step + 1),
@@ -1480,7 +1796,7 @@ impl SetupState {
             Hit::Mode(m) => {
                 *theme_mode = m;
                 if !self.custom_wallpaper {
-                    let wp = if m == ThemeMode::Light { WallpaperKind::SilverMist } else { WallpaperKind::ObsidianOrbit };
+                    let wp = if m == ThemeMode::Light { WallpaperKind::Tide } else { WallpaperKind::TideNight };
                     if *wallpaper_kind != wp {
                         *wallpaper_kind = wp;
                         *wallpaper_buf = render_wallpaper(w, h, wp, fmt);
@@ -1520,6 +1836,29 @@ impl SetupState {
                     self.acc_busy = Some(AccOp::QrStart);
                 }
             }
+            Hit::WifiJoin => self.wifi_join(),
+            Hit::Wifi(i) => {
+                let name = self.wifi_names.borrow().get(i as usize).cloned().unwrap_or_default();
+                let nets = orbyt_kernel::net::wifi::state().networks;
+                if let Some(n) = nets.into_iter().find(|n| n.name == name) {
+                    self.wifi_sel = None;
+                    self.wifi_pass.clear();
+                    if n.saved || n.security == orbyt_kernel::net::wifi::mlme::Security::Open {
+                        prefs::connect_wifi(&name, "");
+                    } else {
+                        self.wifi_sel = Some(name);
+                        self.focus = F_WIFI;
+                    }
+                }
+            }
+            Hit::ToggleCoreVault => {
+                self.cv_enabled = !self.cv_enabled;
+            }
+            Hit::BackupCoreVault => {
+                if self.acc_busy.is_none() && !self.cv_recovery_key.is_empty() && !self.cv_acc_pass_cache.is_empty() {
+                    self.acc_busy = Some(AccOp::BackupCoreVault);
+                }
+            }
         }
         false
     }
@@ -1533,6 +1872,7 @@ impl SetupState {
             KeyCode::Enter if self.step == STEP_ORBYT && self.focus == F_ACC_EMAIL => {
                 self.focus = F_ACC_PASS;
             }
+            KeyCode::Enter if self.step == STEP_NETWORK && self.focus == F_WIFI => self.wifi_join(),
             KeyCode::Enter => return self.next(),
             KeyCode::Escape => {
                 if self.focus != 0 {
@@ -1541,6 +1881,15 @@ impl SetupState {
                     self.back();
                 }
             }
+            // The button in the middle, without a mouse.
+            KeyCode::Char(' ') if self.step == STEP_AI && crate::aero::unsupported().is_none() => match crate::aero::status().stage {
+                crate::aero::Stage::Downloading => crate::aero::pause_download(),
+                crate::aero::Stage::Checking => {}
+                _ => {
+                    crate::aero::set_enabled(true);
+                    crate::aero::start_download();
+                }
+            },
             KeyCode::Tab if self.step == STEP_ACCOUNT => {
                 self.focus = if key.shift { (self.focus + 2) % 4 + 1 } else { self.focus % 4 + 1 };
             }
@@ -1569,6 +1918,7 @@ impl SetupState {
                     F_ACC_EMAIL => (96, false),
                     F_ACC_PASS => (72, false),
                     F_ACC_CODE => (6, true),
+                    F_WIFI => (63, false),
                     _ => (32, false),
                 };
                 let code_field = self.step == STEP_ORBYT && self.focus == F_ACC_CODE;
@@ -1598,6 +1948,9 @@ impl SetupState {
                 F_ACC_CODE => Some(&mut self.acc_code),
                 _ => None,
             };
+        }
+        if self.step == STEP_NETWORK {
+            return (self.focus == F_WIFI).then_some(&mut self.wifi_pass);
         }
         if self.step != STEP_ACCOUNT {
             return None;
@@ -1668,6 +2021,7 @@ impl SetupState {
     fn animating(&self) -> bool {
         self.step == STEP_HELLO
             || (self.step == STEP_RION && matches!(self.link, LinkUi::Idle | LinkUi::Waiting(_)))
+            || (self.step == STEP_AI && matches!(crate::aero::status().stage, crate::aero::Stage::Downloading | crate::aero::Stage::Checking))
             || (self.step == STEP_ORBYT && self.acc_busy.is_some())
             // QR sign-in waiting: keep the spinner turning and the polls coming.
             || (self.step == STEP_ORBYT
@@ -1687,7 +2041,7 @@ fn draw_switch(canvas: &mut Canvas, r: Rect, on: bool, pal: &Pal) {
 
 /// Presents the frame. The cursor is not drawn into it: the 250 Hz IRQ overlay stamps it on
 /// the screen, so it keeps moving while a blocking network request runs.
-fn present_with_display_filters(canvas: &mut Canvas, fb_ptr: *mut u32, stride: usize, cursor: bool) {
+pub(crate) fn present_with_display_filters(canvas: &mut Canvas, fb_ptr: *mut u32, stride: usize, cursor: bool) {
     let disp = prefs::snapshot();
     if disp.night_shift {
         canvas.fill_rect_alpha(0, 0, canvas.width as i32, canvas.height as i32, Color::rgba(255, 138, 28, 34));
@@ -1722,6 +2076,7 @@ pub fn run_setup_assistant(
     let mut prev_left = false;
     let mut last_blink = true;
     let mut last_anim_ms = 0u64;
+    let mut ai_seen = 0;
 
     // Fade in from the boot splash
     {
@@ -1734,6 +2089,7 @@ pub fn run_setup_assistant(
                 canvas.fill_rect_alpha(0, 0, w as i32, h as i32, Color::rgba(0, 0, 0, black_alpha));
             }
             unsafe { canvas.present_to_framebuffer(fb_ptr, stride) };
+            crate::screens::show(canvas, 0, h, false);
             timer::sleep_ms(24);
         }
     }
@@ -1745,6 +2101,9 @@ pub fn run_setup_assistant(
     loop {
         let mut had_input = false;
         let mut finished = false;
+        // Ratón/teclado USB y touchpad I2C (en PCs reales no llegan por PS/2).
+        crate::poll_input_devices();
+        crate::keep_online();
 
         while let Some(me) = ps2::pop_mouse() {
             had_input = true;
@@ -1782,6 +2141,10 @@ pub fn run_setup_assistant(
             dirty = true;
         }
         let now = timer::uptime_ms();
+        if state.step == STEP_AI && ai_seen != crate::aero::generation() {
+            ai_seen = crate::aero::generation();
+            dirty = true;
+        }
         if state.animating() && now.saturating_sub(last_anim_ms) >= 40 {
             last_anim_ms = now;
             dirty = true;

@@ -1,9 +1,9 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
-use orbyt_gfx::shapes::{fill_rounded_rect, stroke_rounded_rect};
-use orbyt_gfx::{Canvas, Color, Rect};
+use orbyt_gfx::font::{draw_text_clipped, measure_text, FontStyle};
+use orbyt_gfx::shapes::stroke_rounded_rect;
+use orbyt_gfx::{Canvas, Rect};
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
 
 use crate::apps::calculator::{format_f64, parse_f64};
@@ -160,54 +160,43 @@ impl ConverterApp {
         let gap = 8;
         let cx0 = rect.x + (rect.w - (cat_w * 5 + gap * 4)) / 2;
         let cy = rect.y + 12;
-        for (i, &cat) in ConvCategory::ALL.iter().enumerate() {
-            let bx = cx0 + i as i32 * (cat_w + gap);
-            let active = self.category == cat;
-            fill_rounded_rect(
-                canvas,
-                bx,
-                cy,
-                cat_w,
-                28,
-                7,
-                if active { theme.accent } else { theme.surface_elevated },
-            );
-            if !active {
-                stroke_rounded_rect(canvas, bx, cy, cat_w, 28, 7, theme.divider);
-            }
-            let (lw, _) = measure_text(cat.label(), FontStyle::Ui12);
-            draw_text(
-                canvas,
-                bx + (cat_w - lw) / 2,
-                cy + 7,
-                cat.label(),
-                FontStyle::Ui12,
-                if active { Color::WHITE } else { theme.text_primary },
-            );
-        }
+        let seg_w = cat_w * 5 + gap * 4;
+        let active_cat = ConvCategory::ALL.iter().position(|&c| c == self.category).unwrap_or(0);
+        let labels = [
+            ConvCategory::Length.label(),
+            ConvCategory::Weight.label(),
+            ConvCategory::Temperature.label(),
+            ConvCategory::Data.label(),
+            ConvCategory::Programmer.label(),
+        ];
+        crate::widgets::draw_segmented(canvas, Rect::new(cx0, cy, seg_w, 28), &labels, active_cat, theme);
 
         // Input box
         let ix = rect.x + 22;
         let iw = rect.w - 44;
         let iy = rect.y + 54;
-        fill_rounded_rect(canvas, ix, iy, iw, 48, 10, theme.surface_elevated);
-        stroke_rounded_rect(canvas, ix, iy, iw, 48, 10, theme.accent);
+        crate::widgets::draw_card(canvas, Rect::new(ix, iy, iw, 48), 10, theme);
+        stroke_rounded_rect(canvas, ix, iy, iw, 48, 10, theme.accent.with_alpha(150));
 
         let units = self.category.units();
         let src_short = units[self.source_unit.min(units.len() - 1)].0;
         let val_str = if self.input.is_empty() { "0" } else { &self.input };
-        draw_text_clipped(canvas, ix + 16, iy + 11, iw - 140, val_str, FontStyle::Ui14Bold, theme.text_primary);
+        draw_text_clipped(canvas, ix + 16, iy + 14, iw - 140, val_str, FontStyle::Ui14Bold, theme.text_primary);
 
         let clear_w = 62;
         let clear_x = ix + iw - clear_w - 10;
-        fill_rounded_rect(canvas, clear_x, iy + 11, clear_w, 26, 6, theme.window_bg);
-        stroke_rounded_rect(canvas, clear_x, iy + 11, clear_w, 26, 6, theme.divider);
-        draw_text(canvas, clear_x + 11, iy + 17, "Borrar", FontStyle::Ui12, theme.text_secondary);
+        crate::widgets::draw_button(
+            canvas,
+            Rect::new(clear_x, iy + 11, clear_w, 26),
+            "Borrar",
+            crate::widgets::ButtonStyle::Secondary,
+            false,
+            theme,
+        );
 
         let (uw, _) = measure_text(src_short, FontStyle::Ui12);
         let badge_x = clear_x - uw - 24;
-        fill_rounded_rect(canvas, badge_x, iy + 12, uw + 16, 24, 6, theme.accent.with_alpha(45));
-        draw_text(canvas, badge_x + 8, iy + 17, src_short, FontStyle::Ui12, theme.accent);
+        crate::widgets::draw_pill_badge(canvas, badge_x, iy + 15, src_short, theme.accent);
 
         // Unit selector pills
         let mut ux = ix;
@@ -216,25 +205,13 @@ impl ConverterApp {
             let (sw, _) = measure_text(short, FontStyle::Ui12);
             let pw = (sw + 20).max(46);
             let sel = i == self.source_unit;
-            fill_rounded_rect(
+            crate::widgets::draw_button(
                 canvas,
-                ux,
-                uy,
-                pw,
-                26,
-                7,
-                if sel { theme.accent } else { theme.surface_elevated },
-            );
-            if !sel {
-                stroke_rounded_rect(canvas, ux, uy, pw, 26, 7, theme.divider);
-            }
-            draw_text(
-                canvas,
-                ux + (pw - sw) / 2,
-                uy + 6,
+                Rect::new(ux, uy, pw, 26),
                 short,
-                FontStyle::Ui12,
-                if sel { Color::WHITE } else { theme.text_primary },
+                if sel { crate::widgets::ButtonStyle::Primary } else { crate::widgets::ButtonStyle::Secondary },
+                false,
+                theme,
             );
             ux += pw + 8;
         }
@@ -251,16 +228,10 @@ impl ConverterApp {
             let cy_c = gy + row * 56;
             let active = i == self.source_unit;
 
-            fill_rounded_rect(canvas, cx, cy_c, col_w, 48, 9, theme.surface_elevated);
-            stroke_rounded_rect(
-                canvas,
-                cx,
-                cy_c,
-                col_w,
-                48,
-                9,
-                if active { theme.accent } else { theme.divider },
-            );
+            crate::widgets::draw_card(canvas, Rect::new(cx, cy_c, col_w, 48), 9, theme);
+            if active {
+                stroke_rounded_rect(canvas, cx, cy_c, col_w, 48, 9, theme.accent);
+            }
             let hdr = format!("{} ({})", name, short);
             draw_text_clipped(canvas, cx + 12, cy_c + 7, col_w - 24, &hdr, FontStyle::Ui12, theme.text_muted);
             draw_text_clipped(
@@ -278,18 +249,16 @@ impl ConverterApp {
     pub fn on_mouse_down(&mut self, rect: Rect, mx: i32, my: i32) -> AppAction {
         let cat_w = 88;
         let gap = 8;
-        let cx0 = rect.x + (rect.w - (cat_w * 5 + gap * 4)) / 2;
+        let total_w = cat_w * 5 + gap * 4;
+        let cx0 = rect.x + (rect.w - total_w) / 2;
         let cy = rect.y + 12;
-        if my >= cy && my <= cy + 28 {
-            for (i, &cat) in ConvCategory::ALL.iter().enumerate() {
-                let bx = cx0 + i as i32 * (cat_w + gap);
-                if mx >= bx && mx < bx + cat_w {
-                    self.category = cat;
-                    self.source_unit = 0;
-                    self.input.clear();
-                    return AppAction::None;
-                }
-            }
+        if my >= cy && my <= cy + 28 && mx >= cx0 + 2 && mx < cx0 + total_w - 2 {
+            let seg_w = (total_w - 4) / 5;
+            let idx = ((mx - (cx0 + 2)) / seg_w).clamp(0, 4) as usize;
+            self.category = ConvCategory::ALL[idx];
+            self.source_unit = 0;
+            self.input.clear();
+            return AppAction::None;
         }
 
         let ix = rect.x + 22;

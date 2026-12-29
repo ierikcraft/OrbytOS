@@ -46,6 +46,16 @@ pub unsafe fn init(bottom: u64, top: u64) {
     TOP.store(top, Ordering::Release);
 }
 
+/// WebAssembly: Rust keeps its addressable locals on a "shadow stack" in linear memory;
+/// the address of a local is where that stack is now.
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn rsp() -> u64 {
+    let marker = 0u8;
+    core::hint::black_box(&marker) as *const u8 as u64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn rsp() -> u64 {
     let v: u64;
@@ -75,6 +85,14 @@ pub fn remaining() -> usize {
         return if sp <= floor { 0 } else { (sp - floor) as usize };
     }
     let b = BOTTOM.load(Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    if let Some((lo, hi)) = crate::thread::current_stack() {
+        // OrbytOS Web: a background thread's stack (nothing traps if it overflows).
+        if sp >= lo && sp <= hi {
+            let floor = lo + ALT_RESERVE;
+            return if sp <= floor { 0 } else { (sp - floor) as usize };
+        }
+    }
     if b == 0 || sp < b || sp > TOP.load(Ordering::Relaxed) {
         // Unknown stack (e.g. the double-fault IST stack): don't block.
         return usize::MAX;
@@ -137,4 +155,9 @@ pub fn check() {
             panic!("Desbordamiento de pila del kernel: una página o programa era demasiado complejo (recursión demasiado profunda).");
         }
     }
+}
+
+/// Current stack position (OrbytOS Web uses it to register the shadow stack).
+pub fn current_sp() -> u64 {
+    rsp()
 }

@@ -1025,6 +1025,7 @@ impl Computed {
             FontStyle::Ui14 | FontStyle::Ui14Bold | FontStyle::Mono14 => 14,
             FontStyle::Display32 => 32,
             FontStyle::Hero56 => 56,
+            FontStyle::Clock120 => 120,
         };
         let px = match size.as_deref() {
             Some("small") | Some("xs") | Some("sm") => 12,
@@ -1539,7 +1540,7 @@ pub fn fill_box(canvas: &mut Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32
             if clip.is_empty() {
                 return;
             }
-            let r = radius.clamp(0, w.min(h) / 2) as i64;
+            let r = radius.clamp(0, (w.min(h) / 2).max(0)) as i64;
             let r16 = r * 16;
             // direction for linear gradients, snapped to 45°
             let (vx, vy, stops, radial): (i64, i64, &Vec<Color>, bool) = match fill {

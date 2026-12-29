@@ -1,0 +1,28 @@
+[build]
+target = "wasm32-unknown-unknown"
+target-dir = "C:/Users/erikr/AppData/Local/OrbytOS_wasm"
+
+# Threads: `core`/`alloc` must be compiled with atomics so that locks really are atomic
+# across the workers that share the memory.
+[unstable]
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "target-feature=+atomics,+bulk-memory,+mutable-globals",
+    # One memory shared by every worker (the main thread and each background thread). The
+    # page creates it (`--import-memory`) with this initial size (keep in sync with pc.js).
+    "-C", "link-arg=--shared-memory",
+    "-C", "link-arg=--import-memory",
+    "-C", "link-arg=--initial-memory=67108864",
+    # The heap grows up to the whole 4 GiB a wasm32 module can address.
+    "-C", "link-arg=--max-memory=4294967296",
+    # Each thread's worker sets its own stack before running.
+    "-C", "link-arg=--export=__stack_pointer",
+    # 16 MiB of stack for the main thread: the web engine and JavaKit recurse deeply.
+    "-C", "link-arg=-zstack-size=16777216",
+    # C libraries that are not built for the web (QuickJS, libwebp, minimp3) become imports
+    # the page answers with "not available".
+    "-C", "link-arg=--allow-undefined",
+]

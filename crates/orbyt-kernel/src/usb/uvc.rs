@@ -14,6 +14,80 @@ use crate::serial_println;
 pub enum PixFmt {
     Mjpeg,
     Yuy2,
+    /// These three are turned into YUY2 as each frame ends: nobody else sees them.
+    Uyvy,
+    Nv12,
+    I420,
+}
+
+impl PixFmt {
+    fn named(guid: &[u8]) -> Option<PixFmt> {
+        match guid {
+            b"YUY2" | b"YUYV" => Some(PixFmt::Yuy2),
+            b"UYVY" => Some(PixFmt::Uyvy),
+            b"NV12" => Some(PixFmt::Nv12),
+            b"I420" | b"IYUV" => Some(PixFmt::I420),
+            _ => None,
+        }
+    }
+
+    /// Bytes of a whole frame, if it is not compressed.
+    fn size(self, w: usize, h: usize) -> Option<usize> {
+        match self {
+            PixFmt::Mjpeg => None,
+            PixFmt::Yuy2 | PixFmt::Uyvy => Some(w * h * 2),
+            PixFmt::Nv12 | PixFmt::I420 => Some(w * h * 3 / 2),
+        }
+    }
+}
+
+/// An uncompressed frame, as YUY2. `None` if it is short.
+fn to_yuy2(fmt: PixFmt, w: usize, h: usize, d: Vec<u8>) -> Option<Vec<u8>> {
+    if fmt.size(w, h).is_some_and(|n| d.len() < n) || w < 2 || h < 2 {
+        return None;
+    }
+    match fmt {
+        PixFmt::Mjpeg | PixFmt::Yuy2 => Some(d),
+        PixFmt::Uyvy => {
+            let mut d = d;
+            d.chunks_exact_mut(2).for_each(|p| p.swap(0, 1));
+            Some(d)
+        }
+        // The brightness of every point, and then a colour for each four.
+        PixFmt::Nv12 | PixFmt::I420 => {
+            let (light, colour) = d.split_at(w * h);
+            let mut out = Vec::with_capacity(w * h * 2);
+            for y in 0..h {
+                let row = &light[y * w..][..w];
+                for x in 0..w / 2 {
+                    let (u, v) = if fmt == PixFmt::Nv12 {
+                        let at = y / 2 * w + 2 * x;
+                        (at, at + 1)
+                    } else {
+                        let at = y / 2 * (w / 2) + x;
+                        (at, at + w / 2 * (h / 2))
+                    };
+                    let c = |k: usize| colour.get(k).copied().unwrap_or(128);
+                    out.extend_from_slice(&[row[2 * x], c(u), row[2 * x + 1], c(v)]);
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Checks of what does not need a camera (`ORBYT_HW_SELFTEST` builds).
+pub fn self_test() -> bool {
+    // 4 x 2: brightness 1 to 8, colours 10, 20 on the left and 30, 40 on the right.
+    let want = [1, 10, 2, 20, 3, 30, 4, 40, 5, 10, 6, 20, 7, 30, 8, 40];
+    let uyvy: Vec<u8> = want.chunks(2).flat_map(|p| [p[1], p[0]]).collect();
+    let light = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let nv12 = [&light[..], &[10, 20, 30, 40]].concat();
+    let i420 = [&light[..], &[10, 30, 20, 40]].concat();
+    [(PixFmt::Uyvy, uyvy), (PixFmt::Nv12, nv12), (PixFmt::I420, i420)]
+        .into_iter()
+        .all(|(f, d)| to_yuy2(f, 4, 2, d).as_deref() == Some(&want[..]))
+        && to_yuy2(PixFmt::Nv12, 4, 2, light.to_vec()).is_none()
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +145,12 @@ fn le32(d: &[u8], o: usize) -> u32 {
 
 /// Analiza el descriptor de configuración. `None` si no es una cámara UVC usable.
 pub fn parse(config: &[u8]) -> Option<UvcInfo> {
+    // A camera for faces (infrared) often comes first, with formats of its own: the next one, then.
+    (0..4).find_map(|skip| parse_from(config, skip))
+}
+
+/// The same, leaving out the first `skip` streams.
+fn parse_from(config: &[u8], mut skip: usize) -> Option<UvcInfo> {
     let mut vc_if = None;
     let mut vs_if = None;
     let mut bcd = 0x0100u16;
@@ -91,11 +171,15 @@ pub fn parse(config: &[u8]) -> Option<UvcInfo> {
             0x04 if len >= 9 => {
                 let info = (d[2], d[3], d[5], d[6]);
                 cur_if = Some(info);
-                if info.2 == 0x0E && info.3 == 0x01 && vc_if.is_none() {
+                if info.2 == 0x0E && info.3 == 0x01 && vs_if.is_none() {
                     vc_if = Some(info.0);
                 }
-                if info.2 == 0x0E && info.3 == 0x02 && vs_if.is_none() {
-                    vs_if = Some(info.0);
+                if info.2 == 0x0E && info.3 == 0x02 && info.1 == 0 && vs_if.is_none() {
+                    if skip == 0 {
+                        vs_if = Some(info.0);
+                    } else {
+                        skip -= 1;
+                    }
                 }
             }
             0x05 if len >= 7 => {
@@ -118,9 +202,8 @@ pub fn parse(config: &[u8]) -> Option<UvcInfo> {
                     if class == 0x0E && sub == 0x02 && Some(num) == vs_if {
                         match d[2] {
                             0x04 if len >= 21 => {
-                                // VS_FORMAT_UNCOMPRESSED: sólo YUY2.
-                                let guid = &d[5..9];
-                                cur_fmt = if guid == b"YUY2" { Some((PixFmt::Yuy2, d[3])) } else { None };
+                                // VS_FORMAT_UNCOMPRESSED
+                                cur_fmt = PixFmt::named(&d[5..9]).map(|f| (f, d[3]));
                             }
                             0x06 if len >= 5 => cur_fmt = Some((PixFmt::Mjpeg, d[3])),
                             0x05 | 0x07 if len >= 26 => {
@@ -181,7 +264,7 @@ impl UvcInfo {
             if (f.width as i64) < want_w as i64 {
                 s += 400;
             }
-            if f.fmt == PixFmt::Yuy2 {
+            if f.fmt != PixFmt::Mjpeg {
                 // YUY2 sin comprimir pesa mucho: sólo si no hay MJPEG razonable.
                 s += 2000 + (f.width as i64 * f.height as i64) / 200;
             }
@@ -197,13 +280,13 @@ impl UvcInfo {
         for f in &self.frames {
             match f.fmt {
                 PixFmt::Mjpeg => mj += 1,
-                PixFmt::Yuy2 => yu += 1,
+                _ => yu += 1,
             }
         }
         let _ = core::fmt::Write::write_fmt(
             &mut s,
             format_args!(
-                "UVC {}.{:02x}, {} modos MJPEG, {} modos YUY2, {} alt isócronos{}",
+                "UVC {}.{:02x}, {} modos MJPEG, {} modos sin comprimir, {} alt isócronos{}",
                 self.bcd_uvc >> 8,
                 self.bcd_uvc & 0xFF,
                 mj,
@@ -240,6 +323,7 @@ pub struct Stream {
 /// Reconstruye frames completos a partir de los payloads UVC.
 pub struct Assembler {
     fmt: PixFmt,
+    size: (usize, usize),
     min_len: usize,
     cur: Vec<u8>,
     cur_fid: Option<u8>,
@@ -315,7 +399,8 @@ pub fn start(hc: &mut Xhci, dev: &mut UsbDevice, info: &UvcInfo, want_w: u16, wa
     let max_frame = le32(&probe, 18).max(frame.max_buf).max(frame.width as u32 * frame.height as u32 * 2);
     let max_payload = le32(&probe, 22);
     let frame_fmt = frame.fmt;
-    let frame_min = if frame.fmt == PixFmt::Yuy2 { frame.width as usize * frame.height as usize * 2 } else { 128 };
+    let frame_min = frame.fmt.size(frame.width as usize, frame.height as usize).unwrap_or(128);
+    let size = (frame.width as usize, frame.height as usize);
     serial_println!(
         "[UVC] {:?} {}x{} @ {} fps, frame máx {} B, payload máx {} B",
         frame.fmt,
@@ -370,7 +455,7 @@ pub fn start(hc: &mut Xhci, dev: &mut UsbDevice, info: &UvcInfo, want_w: u16, wa
             td_len,
             stride,
             bufs,
-            asm: Assembler::new(frame_fmt, frame_min, max_frame as usize),
+            asm: Assembler::new(frame_fmt, size, frame_min, max_frame as usize),
             errors: 0,
         };
         st.prime(hc, dev);
@@ -394,7 +479,7 @@ pub fn start(hc: &mut Xhci, dev: &mut UsbDevice, info: &UvcInfo, want_w: u16, wa
             td_len,
             stride,
             bufs,
-            asm: Assembler::new(frame_fmt, frame_min, max_frame as usize),
+            asm: Assembler::new(frame_fmt, size, frame_min, max_frame as usize),
             errors: 0,
         };
         st.prime(hc, dev);
@@ -488,8 +573,8 @@ impl Stream {
 }
 
 impl Assembler {
-    fn new(fmt: PixFmt, min_len: usize, cap: usize) -> Self {
-        Self { fmt, min_len, cur: Vec::with_capacity(cap), cur_fid: None, cur_err: false, done: None, seq: 0, payloads: 0, bytes: 0 }
+    fn new(fmt: PixFmt, size: (usize, usize), min_len: usize, cap: usize) -> Self {
+        Self { fmt, size, min_len, cur: Vec::with_capacity(cap), cur_fid: None, cur_err: false, done: None, seq: 0, payloads: 0, bytes: 0 }
     }
 
     fn payload(&mut self, d: &[u8]) {
@@ -534,13 +619,15 @@ impl Assembler {
             && self.cur.len() >= self.min_len
             && match self.fmt {
                 PixFmt::Mjpeg => self.cur[0] == 0xFF && self.cur[1] == 0xD8,
-                PixFmt::Yuy2 => true,
+                _ => true,
             };
         if ok {
             let cap = self.cur.capacity();
             let frame = core::mem::replace(&mut self.cur, Vec::with_capacity(cap));
-            self.done = Some(frame);
-            self.seq += 1;
+            if let Some(f) = to_yuy2(self.fmt, self.size.0, self.size.1, frame) {
+                self.done = Some(f);
+                self.seq += 1;
+            }
         } else {
             self.cur.clear();
         }

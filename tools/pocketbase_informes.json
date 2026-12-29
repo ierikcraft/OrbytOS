@@ -1,0 +1,20 @@
+[
+  {
+    "name": "orbyt_reports",
+    "type": "base",
+    "system": false,
+    "schema": [
+      { "name": "kind", "type": "text", "required": true, "options": { "max": 20 } },
+      { "name": "app", "type": "text", "required": true, "options": { "max": 200 } },
+      { "name": "reason", "type": "text", "required": false, "options": { "max": 2000 } },
+      { "name": "comment", "type": "text", "required": false, "options": { "max": 1000 } },
+      { "name": "version", "type": "text", "required": false, "options": { "max": 60 } },
+      { "name": "details", "type": "text", "required": false, "options": { "max": 20000 } }
+    ],
+    "listRule": null,
+    "viewRule": null,
+    "createRule": "",
+    "updateRule": null,
+    "deleteRule": null
+  }
+]

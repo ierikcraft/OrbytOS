@@ -2,7 +2,7 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<title>Inicio — Orbit</title>
+<title>OrbitSearch — OrbytOS</title>
 <style>
 * { box-sizing: border-box; }
 html, body { margin: 0; }
@@ -63,32 +63,38 @@ body {
 .stat { text-align: center; }
 .stat b { display: block; font-size: 20px; color: %ACCENT%; }
 .stat span { font-size: 11px; color: %MUTED%; }
+.reco {
+  display: flex; align-items: center; gap: 16px; text-decoration: none; color: %FG%;
+  background: %CARD%; border: 1px solid %ACCENT%; border-radius: 16px; padding: 16px 20px; margin: 0 0 34px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, %SH%);
+}
+.reco .t { font-size: 15px; font-weight: 700; margin: 0 0 3px; }
+.reco .s { font-size: 12px; color: %MUTED%; margin: 0; line-height: 1.4; }
+.reco .go { margin-left: auto; background: %ACCENT%; color: #ffffff; border-radius: 999px; padding: 9px 18px; font-size: 13px; font-weight: 600; white-space: nowrap; }
 .foot { text-align: center; font-size: 11px; color: %MUTED%; margin-top: 28px; }
 </style>
 </head>
 <body>
 <div class="page">
   <div class="hero">
-    <svg class="logo" width="60" height="60" viewBox="0 0 64 64">
-      <defs>
-        <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#5ac8fa"/><stop offset="1" stop-color="#0a5cff"/>
-        </linearGradient>
-      </defs>
-      <circle cx="32" cy="32" r="30" fill="url(#lg)"/>
-      <ellipse cx="32" cy="32" rx="27" ry="10" fill="none" stroke="#ffffff" stroke-width="3" transform="rotate(-28 32 32)" opacity="0.9"/>
-      <circle cx="32" cy="32" r="9" fill="#ffffff"/>
-      <circle cx="53" cy="20" r="4" fill="#ffffff"/>
-    </svg>
-    <h1 class="greet">%GREET%</h1>
-    <p class="date">%DATE%</p>
+    <h1 class="greet" style="font-size:38px;letter-spacing:-1.3px"><span style="color:%ACCENT%">Orbit</span>Search</h1>
+    <p class="date">de OrbytOS · %GREET% · %DATE%</p>
   </div>
 
-  <form class="search" onsubmit="sfSearch()">
+  <form class="search" onsubmit="sfSearch(); return false;">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="%MUTED%" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
     <input id="sf-q" placeholder="Buscar en la web o escribir una dirección">
-    <button onclick="sfSearch()">Buscar</button>
+    <button type="button" onclick="sfSearch()">Buscar</button>
   </form>
+
+  <a class="reco" href="orbyt://chromium">
+    <svg width="42" height="42" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#4f8ff7"/><circle cx="12" cy="12" r="5.6" fill="#ffffff"/><circle cx="12" cy="12" r="4.2" fill="#1a62d6"/></svg>
+    <div>
+      <p class="t">%RECO_T%</p>
+      <p class="s">%RECO_S%</p>
+    </div>
+    <span class="go">%RECO_B%</span>
+  </a>
 
   <div class="sec"><h2>Favoritos</h2><small>Pulsa para abrir</small></div>
   <div class="grid">
@@ -144,7 +150,7 @@ function sfSearch() {
   if (v.indexOf("://") >= 0 || (v.indexOf(".") >= 0 && v.indexOf(" ") < 0)) {
     location.href = v.indexOf("://") >= 0 ? v : ("https://" + v);
   } else {
-    location.href = "orbyt://search?q=" + encodeURIComponent(v);
+    location.href = "https://orbitsearch.orb/search?q=" + encodeURIComponent(v);
   }
 }
 </script>

@@ -14,6 +14,8 @@ pub enum FontStyle {
     Display32,
     Hero56,
     Mono14,
+    /// Digits only (lock-screen clock).
+    Clock120,
 }
 
 impl FontStyle {
@@ -26,6 +28,7 @@ impl FontStyle {
             FontStyle::Display32 => &FONT_DISPLAY_32,
             FontStyle::Hero56 => &FONT_HERO_56,
             FontStyle::Mono14 => &FONT_MONO_14,
+            FontStyle::Clock120 => &crate::clock_font::FONT_CLOCK_120,
         }
     }
 
@@ -52,11 +55,23 @@ pub fn measure_text(text: &str, style: FontStyle) -> (i32, i32) {
     let font = style.font();
     let mut w = 0i32;
     for ch in text.chars() {
-        if let Some(g) = find_glyph(font, ch) {
-            w += g.advance as i32;
-        }
+        w += char_advance(font, ch);
     }
     (w, font.line_height as i32)
+}
+
+/// Horizontal advance of `ch` in `font` (emoji take a square the height of the line).
+#[inline]
+fn char_advance(font: &'static BitmapFont, ch: char) -> i32 {
+    if (ch as u32) >= 0xA9 {
+        if crate::emoji::is_invisible(ch) {
+            return 0;
+        }
+        if crate::emoji::is_emoji(ch) {
+            return crate::emoji::inline_advance(font.line_height as i32);
+        }
+    }
+    find_glyph(font, ch).map(|g| g.advance as i32).unwrap_or(0)
 }
 
 /// Draws text at `(x, y)` (top-left of line box) using 8-bit anti-aliased alpha coverage.
@@ -72,6 +87,21 @@ pub fn draw_text(canvas: &mut Canvas, x: i32, y: i32, text: &str, style: FontSty
 
     let mut cx = x;
     for ch in text.chars() {
+        if (ch as u32) >= 0xA9 {
+            if crate::emoji::is_invisible(ch) {
+                continue;
+            }
+            if let Some(idx) = crate::emoji::index_of(ch) {
+                let lh = font.line_height as i32;
+                let sz = crate::emoji::inline_size(lh);
+                crate::emoji::draw_index(canvas, cx + 1, y + (lh - sz) / 2, sz, idx, color.a);
+                cx += crate::emoji::inline_advance(lh);
+                if cx >= clip.right() {
+                    break;
+                }
+                continue;
+            }
+        }
         let Some(g) = find_glyph(font, ch) else {
             continue;
         };
@@ -132,7 +162,7 @@ pub fn draw_text_clipped(
     let mut out = String::new();
     let mut acc = 0i32;
     for ch in text.chars() {
-        let adv = find_glyph(font, ch).map(|g| g.advance as i32).unwrap_or(0);
+        let adv = char_advance(font, ch);
         if acc + adv > limit {
             break;
         }

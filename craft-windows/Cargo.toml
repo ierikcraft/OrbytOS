@@ -1,12 +1,24 @@
 [package]
 name = "craft-orbytos"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 description = "Craft para Windows: crea apps .orp para OrbytOS"
+build = "build.rs"
 
 [[bin]]
 name = "CraftOrbytOS"
 path = "src/main.rs"
+
+# Ventana propia con WebView2 (el motor de Edge que ya trae Windows 10/11).
+# Versiones fijadas a propósito: las más nuevas de wry/tao/parking_lot/windows-version usan `windows-link`
+# (raw-dylib), que en la toolchain GNU necesita un dlltool completo que Rust no trae. Estas usan las
+# bibliotecas de importación de windows-targets 0.52 y compilan sin nada más instalado.
+[dependencies]
+wry = { version = "=0.47.2", default-features = false, features = ["os-webview"] }
+tao = "=0.31.1"
+parking_lot = "=0.12.3"
+parking_lot_core = "=0.9.10"
+windows-version = "=0.1.1"
 
 # Not part of the OrbytOS (no_std) workspace: this is a normal Windows program.
 [workspace]

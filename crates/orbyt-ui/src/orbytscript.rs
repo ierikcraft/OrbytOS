@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
-use orbyt_gfx::icons::draw_passkit_icon;
+use orbyt_gfx::icons::{draw_app_icon, draw_passkit_icon, AppIconKind};
 use orbyt_gfx::png::{decode_png, encode_png_rgba, resize_rgba_nearest};
 use orbyt_gfx::shapes::{draw_soft_shadow, fill_circle_aa, fill_rounded_rect, stroke_rounded_rect};
 use orbyt_gfx::{Canvas, Color, Rect};
@@ -17,61 +17,62 @@ use orbyt_kernel::ps2::{KeyCode, KeyEvent};
 use orbyt_kernel::{io, memory, net, persist, rtc, timer, usb};
 
 /// Sandboxed filesystem for apps (OrbytScript + JavaKit). Every file access of the app
-/// runtime goes through here: `/System` (any case, after resolving `..`, `~`, `//`…)
-/// can't be read, written, listed, deleted or even seen from an app.
+/// runtime goes through here and is checked by **AppVault** (`crate::appvault`): each app
+/// is locked inside its own container, `/System` and the system's hidden data are never
+/// reachable, and other apps' data or the user's folders need the user's permission.
 mod fs {
     use alloc::string::String;
     use alloc::vec::Vec;
+    use crate::appvault::{self, Access};
     pub use orbyt_kernel::fs::{normalize_path, DirEntry};
     use orbyt_kernel::fs as kfs;
 
-    pub const DENIED: &str = "Acceso denegado: las apps no pueden acceder a /System";
-
-    /// True when an app may touch `path` (absolute or relative to "/").
-    pub fn allowed(path: &str) -> bool {
-        let p = normalize_path("/", path.trim());
-        // The browser's cookie jar (logins) is private to the system too.
-        let lower = p.to_ascii_lowercase();
-        let orbit = lower == "/users/orbyt/.orbit" || lower.starts_with("/users/orbyt/.orbit/");
-        !kfs::is_system_path(&p) && !orbit
-    }
-    fn guard(path: &str) -> Result<(), &'static str> {
-        if allowed(path) { Ok(()) } else { Err(DENIED) }
+    fn guard(path: &str, access: Access) -> Result<(), &'static str> {
+        let norm = normalize_path("/", path.trim());
+        let low = norm.to_ascii_lowercase();
+        if low == "/users/orbyt/.keysafe"
+            || low.ends_with("/.keysafe")
+            || low == "/users/orbyt/.keychain.vault"
+            || low.ends_with("/.keychain.vault")
+        {
+            return Err(crate::appvault::MSG_SENSITIVE);
+        }
+        appvault::guard_current(path, access)
     }
     pub fn read_file(p: &str) -> Result<Vec<u8>, &'static str> {
-        guard(p)?;
+        guard(p, Access::Read)?;
         kfs::read_file(p)
     }
     pub fn read_to_string(p: &str) -> Result<String, &'static str> {
-        guard(p)?;
+        guard(p, Access::Read)?;
         kfs::read_to_string(p)
     }
     pub fn write_file(p: &str, data: &[u8]) -> Result<(), &'static str> {
-        guard(p)?;
+        guard(p, Access::Write)?;
         kfs::write_file(p, data)
     }
     pub fn mkdir(p: &str) -> Result<(), &'static str> {
-        guard(p)?;
+        guard(p, Access::Write)?;
         kfs::mkdir(p)
     }
     pub fn remove(p: &str) -> Result<(), &'static str> {
-        guard(p)?;
+        guard(p, Access::Write)?;
         kfs::remove(p)
     }
     pub fn exists(p: &str) -> bool {
-        allowed(p) && kfs::exists(p)
+        guard(p, Access::Stat).is_ok() && kfs::exists(p)
     }
     pub fn is_dir(p: &str) -> bool {
-        allowed(p) && kfs::is_dir(p)
+        guard(p, Access::Stat).is_ok() && kfs::is_dir(p)
     }
-    /// Lists a folder, hiding `/System` from the listing of `/`.
+    /// Lists a folder, hiding whatever the app is not allowed to even see.
     pub fn list_dir(p: &str) -> Result<Vec<DirEntry>, &'static str> {
-        guard(p)?;
+        guard(p, Access::List)?;
         let base = normalize_path("/", p);
         let mut items = kfs::list_dir(p)?;
         items.retain(|e| {
             let full = if base == "/" { alloc::format!("/{}", e.name) } else { alloc::format!("{}/{}", base, e.name) };
-            allowed(&full)
+            appvault::visible_to_current(&full)
         });
         Ok(items)
     }
@@ -93,7 +94,8 @@ const PERM_MICRO: u8 = 1 << 2;
 const PERM_CONSOLE: u8 = 1 << 3;
 const PERM_EDIT: u8 = 1 << 4;
 const PERM_SAVE_ORP: u8 = 1 << 5;
-const PERSIST_PERM_MASK: u8 = PERM_CONTROL | PERM_CAMERA | PERM_MICRO | PERM_CONSOLE | PERM_EDIT;
+const PERM_NOTIFY: u8 = 1 << 6;
+const PERSIST_PERM_MASK: u8 = PERM_CONTROL | PERM_CAMERA | PERM_MICRO | PERM_CONSOLE | PERM_EDIT | PERM_NOTIFY;
 const PERMS_PATH: &str = "/Users/orbyt/.app_perms.txt";
 const APPDATA_ROOT: &str = "/Users/orbyt/.appdata";
 /// MicroKit uses the sound card's microphone through the kernel's HDA driver.
@@ -155,7 +157,7 @@ fn ensure_perms_loaded() {
         return;
     }
     *loaded = true;
-    if let Ok(txt) = fs::read_to_string(PERMS_PATH) {
+    if let Ok(txt) = orbyt_kernel::fs::read_to_string(PERMS_PATH) {
         let mut g = APP_PERMS.lock();
         for line in txt.lines() {
             if let Some((id, m_s)) = line.split_once('=') {
@@ -189,8 +191,8 @@ fn grant_perm(app_id: &str, bit: u8) {
         }
     }
     drop(g);
-    let _ = fs::mkdir("/Users/orbyt");
-    if fs::write_file(PERMS_PATH, out.as_bytes()).is_ok() {
+    let _ = orbyt_kernel::fs::mkdir("/Users/orbyt");
+    if orbyt_kernel::fs::write_file(PERMS_PATH, out.as_bytes()).is_ok() {
         persist::mark_dirty();
     }
 }
@@ -337,10 +339,8 @@ pub fn capture_camera_png_to_path(dest: &str) -> Result<(String, usize, bool), S
 
 /// Validates and resolves a path inside an app's isolated `SaveKit` directory.
 pub fn resolve_savekit_path(app_id: &str, rel: &str) -> Result<(String, String, String), &'static str> {
-    let clean_app = orp::sanitize_id(app_id);
-    let dir = format!("{}/{}", APPDATA_ROOT, clean_app);
-    let _ = fs::mkdir(APPDATA_ROOT);
-    let _ = fs::mkdir(&dir);
+    // AppVault: el contenedor lo crea el sistema (la app no puede tocar ~/.appdata).
+    let dir = crate::appvault::ensure_container(app_id);
 
     let trimmed = rel.trim().trim_start_matches('/');
     if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') || trimmed.contains('\0') {
@@ -1440,6 +1440,7 @@ enum PendingKitCall {
     EditMkdir(String),
     EditDelete(String),
     SaveKitWrite { name: String, content: String, append: bool },
+    Notify { title: String, body: String, kind: String },
 }
 
 #[derive(Clone)]
@@ -1465,6 +1466,18 @@ struct PassAuthState {
     input: String,
     error: Option<String>,
     no_password: bool,
+}
+
+struct KeyChainSheet {
+    target_var: String,
+    service: String,
+    username: String,
+    password: String,
+    notes: String,
+    no_password: bool,
+    needs_unlock: bool,
+    os_pass_input: String,
+    error: Option<String>,
 }
 
 struct HitTarget {
@@ -1537,17 +1550,22 @@ pub struct OrbytRuntime {
     pass_modal: Option<PassAuthState>,
     pass_authed: bool,
     account_sheet: Option<AccountSheet>,
+    keychain_sheet: Option<KeyChainSheet>,
     file_picker: Option<(String, FilePickerModal)>,
     app_install_modal: Option<AppInstallModal>,
     pending_action: Option<AppAction>,
     last_picked: String,
+    zip_error: String,
     last_dl_err: String,
     last_dl_status: i64,
+    last_net_headers: Vec<(String, String)>,
+    last_net_url: String,
     edit_last_path: String,
     edit_last_err: String,
     savekit_last_err: String,
     last_install_status: String,
     last_installed_app: String,
+    last_notif_id: i64,
     toast_msg: Option<(String, u64)>,
     console_cwd: String,
     last_cmd_out: String,
@@ -1623,17 +1641,22 @@ impl OrbytRuntime {
             pass_modal: None,
             pass_authed: false,
             account_sheet: None,
+            keychain_sheet: None,
             file_picker: None,
             app_install_modal: None,
             pending_action: None,
             last_picked: String::new(),
+            zip_error: String::new(),
             last_dl_err: String::new(),
             last_dl_status: 0,
+            last_net_headers: Vec::new(),
+            last_net_url: String::new(),
             edit_last_path: String::new(),
             edit_last_err: String::new(),
             savekit_last_err: String::new(),
             last_install_status: String::new(),
             last_installed_app: String::new(),
+            last_notif_id: 0,
             toast_msg: None,
             console_cwd: String::from("/Users/orbyt"),
             last_cmd_out: String::new(),
@@ -1902,7 +1925,16 @@ impl OrbytRuntime {
                 Val::Bool(prefs::snapshot().bt_enabled)
             }
             PendingKitCall::ConsoleRun(cmd) => {
-                let out = crate::apps::terminal::run_command_capture(&mut self.console_cwd, &cmd);
+                // AppVault: la consola de una app arranca en su contenedor y el kernel
+                // filtra cada acceso a archivos de sus comandos (ls, cat, rm, cp…).
+                if self.console_cwd.is_empty() {
+                    self.console_cwd = crate::appvault::ensure_container(&self.app_id);
+                }
+                let out = {
+                    let _app = crate::appvault::enter(&self.app_id);
+                    let _sandbox = crate::appvault::enter_kernel_sandbox();
+                    crate::apps::terminal::run_command_capture(&mut self.console_cwd, &cmd)
+                };
                 self.last_cmd_out = out.clone();
                 self.state
                     .insert(String::from("console_out"), Val::Str(out.clone()));
@@ -1967,6 +1999,13 @@ impl OrbytRuntime {
                         Val::Bool(false)
                     }
                 }
+            }
+            PendingKitCall::Notify { title, body, kind } => {
+                let nkind = crate::notifications::NotifKind::from_str(&kind);
+                let id = crate::notifications::push(&self.app_id, &self.app_name, &title, &body, nkind);
+                self.last_notif_id = id as i64;
+                self.push_log(format!("NotificationKit: \"{}\"", title));
+                Val::Int(id as i64)
             }
         }
     }
@@ -2281,7 +2320,297 @@ impl OrbytRuntime {
         }
     }
 
+    // ─── KeyChainKit: guardar contraseña en KeySafe (solo escritura) ───
+
+    fn zero_string(s: &mut String) {
+        // SAFETY: overwriting UTF-8 buffer bytes with 0x00 leaves valid ASCII NULs,
+        // and we immediately clear the String length afterward.
+        unsafe {
+            for b in s.as_bytes_mut() {
+                core::ptr::write_volatile(b, 0);
+            }
+        }
+        s.clear();
+    }
+
+    fn open_keychain_sheet(
+        &mut self,
+        target_var: String,
+        service: String,
+        username: String,
+        password: String,
+        notes: String,
+    ) {
+        self.state.insert(target_var.clone(), Val::Bool(false));
+        let svc = if service.trim().is_empty() {
+            self.app_name.clone()
+        } else {
+            service
+        };
+        let no_password = !prefs::has_password();
+        let needs_unlock = !no_password && !crate::keysafe::is_unlocked();
+        self.keychain_sheet = Some(KeyChainSheet {
+            target_var,
+            service: svc,
+            username,
+            password,
+            notes,
+            no_password,
+            needs_unlock,
+            os_pass_input: String::new(),
+            error: None,
+        });
+    }
+
+    fn finish_keychain_sheet(&mut self, accepted: bool) {
+        let Some(mut sheet) = self.keychain_sheet.take() else { return };
+        if !accepted || sheet.no_password {
+            let tv = core::mem::take(&mut sheet.target_var);
+            Self::zero_string(&mut sheet.password);
+            Self::zero_string(&mut sheet.os_pass_input);
+            self.state.insert(tv, Val::Bool(false));
+            self.push_log(String::from("KeyChainKit: guardado cancelado"));
+            return;
+        }
+        let res = if crate::keysafe::is_unlocked() {
+            crate::keysafe::upsert_entry(
+                crate::keysafe::EntryKind::App,
+                &sheet.service,
+                "",
+                &sheet.username,
+                &sheet.password,
+                &sheet.notes,
+                &self.app_id,
+            )
+        } else {
+            if sheet.os_pass_input.is_empty() {
+                sheet.error = Some(String::from("Introduce tu contraseña de OrbytOS"));
+                sheet.needs_unlock = true;
+                self.keychain_sheet = Some(sheet);
+                return;
+            }
+            crate::keysafe::save_with_password(
+                &sheet.os_pass_input,
+                crate::keysafe::EntryKind::App,
+                &sheet.service,
+                "",
+                &sheet.username,
+                &sheet.password,
+                &sheet.notes,
+                &self.app_id,
+            )
+        };
+        match res {
+            Ok(_) => {
+                let tv = core::mem::take(&mut sheet.target_var);
+                let svc = sheet.service.clone();
+                Self::zero_string(&mut sheet.password);
+                Self::zero_string(&mut sheet.os_pass_input);
+                self.state.insert(tv, Val::Bool(true));
+                self.push_log(format!("KeyChainKit: contraseña guardada para {}", svc));
+                crate::notifications::push_with_action(
+                    "keychainkit",
+                    "KeyChainKit",
+                    "Contraseña guardada en Llavero",
+                    &format!("{} se cifró con tu clave de OrbytOS.", svc),
+                    crate::notifications::NotifKind::Success,
+                    Some(AppId::Vault),
+                    None,
+                );
+            }
+            Err(e) => {
+                Self::zero_string(&mut sheet.os_pass_input);
+                sheet.needs_unlock = true;
+                sheet.error = Some(String::from(e));
+                self.keychain_sheet = Some(sheet);
+            }
+        }
+    }
+
+    /// (hoja, input_pass_opt, cancelar, guardar)
+    fn keychain_sheet_rects(rect: Rect, sheet: &KeyChainSheet) -> (Rect, Option<Rect>, Rect, Rect) {
+        let mw = (rect.w - 24).clamp(260, 408);
+        let mh = if sheet.no_password {
+            242
+        } else if sheet.needs_unlock {
+            336
+        } else {
+            286
+        };
+        let mx = rect.x + (rect.w - mw) / 2;
+        let my = rect.y + ((rect.h - mh) / 2).max(8);
+        let modal = Rect::new(mx, my, mw, mh);
+        let pass_r = if !sheet.no_password && sheet.needs_unlock {
+            Some(Rect::new(mx + 16, my + mh - 102, mw - 32, 30))
+        } else {
+            None
+        };
+        let by = my + mh - 46;
+        let btn_w = (mw - 42) / 2;
+        let cancel_r = Rect::new(mx + 16, by, btn_w, 32);
+        let ok_r = Rect::new(cancel_r.right() + 10, by, btn_w, 32);
+        (modal, pass_r, cancel_r, ok_r)
+    }
+
+    fn render_keychain_sheet(
+        &self,
+        canvas: &mut Canvas,
+        rect: Rect,
+        sheet: &KeyChainSheet,
+        theme: &Theme,
+        blink_on: bool,
+    ) {
+        canvas.fill_rect_alpha(rect.x, rect.y, rect.w, rect.h, Color::rgba(4, 6, 12, 175));
+        let (m, pass_r, cancel_r, ok_r) = Self::keychain_sheet_rects(rect, sheet);
+        let accent = if sheet.no_password {
+            Color::rgb(245, 158, 11)
+        } else {
+            Color::rgb(16, 185, 129)
+        };
+        draw_soft_shadow(canvas, m.x, m.y, m.w, m.h, 14, 20, 130);
+        fill_rounded_rect(canvas, m.x, m.y, m.w, m.h, 14, theme.window_bg);
+        stroke_rounded_rect(canvas, m.x, m.y, m.w, m.h, 14, accent.with_alpha(180));
+
+        let cx = m.x + m.w / 2;
+        draw_app_icon(canvas, cx - 24, m.y + 12, AppIconKind::Vault);
+
+        let badge = "KeyChainKit";
+        let bw = measure_text(badge, FontStyle::Ui12).0 + 14;
+        fill_rounded_rect(canvas, cx - bw / 2, m.y + 64, bw, 18, 5, accent.with_alpha(40));
+        draw_text(canvas, cx - bw / 2 + 7, m.y + 66, badge, FontStyle::Ui12, accent);
+
+        let title = if sheet.no_password {
+            String::from("Configura una contraseña en OrbytOS")
+        } else {
+            format!("{} quiere guardar en Llavero", self.app_name)
+        };
+        let tw = measure_text(&title, FontStyle::Ui14Bold).0.min(m.w - 28);
+        draw_text_clipped(canvas, cx - tw / 2, m.y + 90, m.w - 28, &title, FontStyle::Ui14Bold, theme.text_primary);
+
+        let card = Rect::new(m.x + 16, m.y + 116, m.w - 32, 78);
+        fill_rounded_rect(canvas, card.x, card.y, card.w, card.h, 10, theme.surface_elevated);
+        stroke_rounded_rect(canvas, card.x, card.y, card.w, card.h, 10, theme.divider);
+
+        if sheet.no_password {
+            draw_text_clipped(
+                canvas,
+                card.x + 12,
+                card.y + 14,
+                card.w - 24,
+                "Llavero cifra las claves con tu contraseña.",
+                FontStyle::Ui12,
+                theme.text_primary,
+            );
+            draw_text_clipped(
+                canvas,
+                card.x + 12,
+                card.y + 34,
+                card.w - 24,
+                "Crea una contraseña en Ajustes -> Seguridad",
+                FontStyle::Ui12,
+                theme.text_muted,
+            );
+            draw_text_clipped(
+                canvas,
+                card.x + 12,
+                card.y + 52,
+                card.w - 24,
+                "antes de guardar contraseñas.",
+                FontStyle::Ui12,
+                theme.text_muted,
+            );
+        } else {
+            draw_text(canvas, card.x + 12, card.y + 10, "Servicio", FontStyle::Ui12, theme.text_muted);
+            draw_text_clipped(canvas, card.x + 92, card.y + 10, card.w - 104, &sheet.service, FontStyle::Ui14Bold, theme.text_primary);
+            draw_text(canvas, card.x + 12, card.y + 32, "Usuario", FontStyle::Ui12, theme.text_muted);
+            let u = if sheet.username.is_empty() { "(sin usuario)" } else { sheet.username.as_str() };
+            draw_text_clipped(canvas, card.x + 92, card.y + 32, card.w - 104, u, FontStyle::Ui12, theme.text_primary);
+            draw_text(canvas, card.x + 12, card.y + 54, "Clave", FontStyle::Ui12, theme.text_muted);
+            let dots = "•".repeat(sheet.password.chars().count().clamp(6, 16));
+            draw_text_clipped(canvas, card.x + 92, card.y + 54, card.w - 104, &dots, FontStyle::Mono14, theme.text_secondary);
+        }
+
+        if let Some(pr) = pass_r {
+            draw_text_clipped(
+                canvas,
+                m.x + 16,
+                pr.y - 18,
+                m.w - 32,
+                "Contraseña de OrbytOS para desbloquear Llavero:",
+                FontStyle::Ui12,
+                theme.text_secondary,
+            );
+            fill_rounded_rect(canvas, pr.x, pr.y, pr.w, pr.h, 7, theme.surface_elevated);
+            stroke_rounded_rect(canvas, pr.x, pr.y, pr.w, pr.h, 7, accent);
+            if sheet.os_pass_input.is_empty() {
+                draw_text_clipped(canvas, pr.x + 10, pr.y + 8, pr.w - 20, "Contraseña del sistema...", FontStyle::Ui12, theme.text_muted);
+                if blink_on {
+                    canvas.fill_rect(pr.x + 10, pr.y + 7, 2, 16, accent);
+                }
+            } else {
+                let dots = "•".repeat(sheet.os_pass_input.chars().count());
+                draw_text_clipped(canvas, pr.x + 10, pr.y + 8, pr.w - 24, &dots, FontStyle::Ui12, theme.text_primary);
+                if blink_on {
+                    let dw_s = measure_text(&dots, FontStyle::Ui12).0.min(pr.w - 24);
+                    canvas.fill_rect(pr.x + 11 + dw_s, pr.y + 7, 2, 16, accent);
+                }
+            }
+            if let Some(ref err) = sheet.error {
+                draw_text_clipped(canvas, m.x + 16, pr.bottom() + 4, m.w - 32, err, FontStyle::Ui12, Color::rgb(248, 113, 113));
+            }
+        } else if !sheet.no_password {
+            let note = "La app no puede ver ni leer claves guardadas en Llavero.";
+            let nw = measure_text(note, FontStyle::Ui12).0.min(m.w - 28);
+            draw_text_clipped(canvas, cx - nw / 2, m.y + 204, m.w - 28, note, FontStyle::Ui12, theme.text_muted);
+        }
+
+        fill_rounded_rect(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, 8, theme.surface_elevated);
+        stroke_rounded_rect(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, 8, theme.divider);
+        let cl = if sheet.no_password { "Cerrar" } else { "Cancelar" };
+        let cw = measure_text(cl, FontStyle::Ui12).0;
+        draw_text(canvas, cancel_r.x + (cancel_r.w - cw) / 2, cancel_r.y + 9, cl, FontStyle::Ui12, theme.text_primary);
+
+        fill_rounded_rect(canvas, ok_r.x, ok_r.y, ok_r.w, ok_r.h, 8, accent);
+        let ol = if sheet.no_password { "Abrir Ajustes" } else { "Guardar en Llavero" };
+        let ow = measure_text(ol, FontStyle::Ui12).0.min(ok_r.w - 10);
+        draw_text_clipped(canvas, ok_r.x + (ok_r.w - ow) / 2, ok_r.y + 9, ok_r.w - 10, ol, FontStyle::Ui12, Color::WHITE);
+    }
+
+    fn keychain_sheet_click(&mut self, mx: i32, my: i32) {
+        let Some(ref sheet) = self.keychain_sheet else { return };
+        let (m, _pass_r, cancel_r, ok_r) = Self::keychain_sheet_rects(self.last_rect.get(), sheet);
+        let no_password = sheet.no_password;
+        if ok_r.contains(mx, my) {
+            if no_password {
+                self.finish_keychain_sheet(false);
+                self.pending_action = Some(AppAction::OpenSettingsTab(SettingsTab::Security));
+            } else {
+                self.finish_keychain_sheet(true);
+            }
+            return;
+        }
+        if cancel_r.contains(mx, my) || !m.contains(mx, my) {
+            self.finish_keychain_sheet(false);
+        }
+    }
+
+    /// Keeps the reason of a failed ZipKit call for `ZipKit.error()`.
+    fn zip_result<T>(&mut self, r: Result<T, String>) -> Option<T> {
+        match r {
+            Ok(v) => {
+                self.zip_error.clear();
+                Some(v)
+            }
+            Err(e) => {
+                self.zip_error = e;
+                None
+            }
+        }
+    }
+
     fn finish_file_pick(&mut self, target_var: String, full: String) {
+        // AppVault: lo que el usuario elige en el selector queda accesible para la app.
+        crate::appvault::grant_picked_file(&self.app_id, &full);
         self.last_picked = full.clone();
         self.state.insert(target_var, Val::Str(full.clone()));
         if full.to_ascii_lowercase().ends_with(".png") {
@@ -2356,6 +2685,7 @@ impl OrbytRuntime {
     }
 
     pub fn load_files(&mut self, files: &BTreeMap<String, Vec<u8>>, entry: &str) {
+        let _vault = crate::appvault::enter(&self.app_id);
         self.stop_camera();
         self.stop_micro();
         self.cam_frame = None;
@@ -2379,6 +2709,7 @@ impl OrbytRuntime {
         self.pass_modal = None;
         self.pass_authed = false;
         self.account_sheet = None;
+        self.keychain_sheet = None;
         self.file_picker = None;
         self.app_install_modal = None;
         self.pending_action = None;
@@ -2839,6 +3170,43 @@ impl OrbytRuntime {
                     self.open_pass_modal(target_var, reason);
                     return Ok(Val::Bool(false));
                 }
+                if module == "KeyChainKit" && matches!(method.as_str(), "save" | "request_save" | "store" | "prompt") {
+                    if args.len() < 3 {
+                        return Err(String::from("KeyChainKit.save requiere (estado, [servicio,] usuario, contraseña)"));
+                    }
+                    let target_var = match args.first() {
+                        Some(Expr::Ident(v)) => v.clone(),
+                        Some(e) => self.eval(e, locals, budget)?.as_string(),
+                        None => String::from("keychain_saved"),
+                    };
+                    let (service, username, password, notes) = if args.len() >= 4 {
+                        let s = self.eval(&args[1], locals, budget)?.as_string();
+                        let u = self.eval(&args[2], locals, budget)?.as_string();
+                        let p = self.eval(&args[3], locals, budget)?.as_string();
+                        let n = if let Some(ne) = args.get(4) {
+                            self.eval(ne, locals, budget)?.as_string()
+                        } else {
+                            String::new()
+                        };
+                        (s, u, p, n)
+                    } else {
+                        let u = self.eval(&args[1], locals, budget)?.as_string();
+                        let p = self.eval(&args[2], locals, budget)?.as_string();
+                        (self.app_name.clone(), u, p, String::new())
+                    };
+                    if password.is_empty() {
+                        self.state.insert(target_var, Val::Bool(false));
+                        self.push_log(String::from("KeyChainKit: la contraseña está vacía"));
+                        return Ok(Val::Bool(false));
+                    }
+                    self.open_keychain_sheet(target_var, service, username, password, notes);
+                    return Ok(Val::Bool(false));
+                }
+                if module == "KeyChainKit" && method != "available" {
+                    return Err(String::from(
+                        "KeyChainKit: por seguridad las apps no pueden ver ni leer contraseñas guardadas",
+                    ));
+                }
                 if module == "list" && args.first().is_some_and(|a| matches!(a, Expr::Ident(_))) {
                     if let Some(Expr::Ident(target)) = args.first() {
                         match method.as_str() {
@@ -2897,8 +3265,37 @@ impl OrbytRuntime {
                     evals.push(self.eval(a, locals, budget)?);
                 }
                 let p = prefs::snapshot();
+                let _vault = crate::appvault::enter(&self.app_id);
 
-                match (module.as_str(), method.as_str()) {
+                let kit_res = match (module.as_str(), method.as_str()) {
+                    // ─── AppVault (bóveda / sandbox de la app) ───
+                    ("AppVault", "container") | ("AppVault", "dir") | ("AppVault", "home") => {
+                        Ok(Val::Str(crate::appvault::ensure_container(&self.app_id)))
+                    }
+                    ("AppVault", "allowed") | ("AppVault", "can_read") | ("AppVault", "can_write") => {
+                        let path = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let norm = fs::normalize_path("/Users/orbyt", &path);
+                        let acc = if method == "can_write" { crate::appvault::Access::Write } else { crate::appvault::Access::Read };
+                        Ok(Val::Bool(matches!(crate::appvault::check(&self.app_id, &norm, acc), crate::appvault::Verdict::Allow)))
+                    }
+                    ("AppVault", "request") => {
+                        let path = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let mode = evals.get(1).map(|v| v.as_string()).unwrap_or_default();
+                        let write = matches!(mode.as_str(), "rw" | "write" | "w" | "readwrite");
+                        let norm = fs::normalize_path("/Users/orbyt", &path);
+                        let acc = if write { crate::appvault::Access::Write } else { crate::appvault::Access::Read };
+                        match crate::appvault::check(&self.app_id, &norm, acc) {
+                            crate::appvault::Verdict::Allow => Ok(Val::Bool(true)),
+                            crate::appvault::Verdict::Deny(m) => {
+                                self.push_log(String::from(m));
+                                Ok(Val::Bool(false))
+                            }
+                        }
+                    }
+                    ("AppVault", "revoke") => Ok(Val::Bool(false)),
+                    ("AppVault", "grants") => Ok(Val::List(Vec::new())),
+                    ("AppVault", "info") => Ok(Val::Str(crate::appvault::summary(&self.app_id))),
+
                     // ─── StyleKit (OrbytStyle en tiempo de ejecución) ───
                     ("StyleKit", "set") | ("StyleKit", "var") => {
                         let k = evals.first().map(|v| v.as_string()).unwrap_or_default();
@@ -3161,7 +3558,7 @@ impl OrbytRuntime {
                     }
 
                     // ─── SystemKit ───
-                    ("SystemKit", "os") => Ok(Val::Str(String::from("OrbytOS 1.0 (Aether)"))),
+                    ("SystemKit", "os") => Ok(Val::Str(orbyt_kernel::version::full_name())),
                     ("SystemKit", "cpu") => Ok(Val::Str(String::from(io::cpu_info().brand_str()))),
                     ("SystemKit", "cores") => Ok(Val::Int(io::cpu_info().logical_cores as i64)),
                     ("SystemKit", "ram_total") => Ok(Val::Int((memory::stats().total_ram_bytes / (1024 * 1024)) as i64)),
@@ -3185,7 +3582,7 @@ impl OrbytRuntime {
                         ThemeMode::Dark => "dark",
                         ThemeMode::Light => "light",
                     }))),
-                    ("SystemKit", "wifi") => Ok(Val::Bool(!p.airplane_mode && p.wifi_enabled && p.wifi_connected)),
+                    ("SystemKit", "wifi") => Ok(Val::Bool(!p.airplane_mode && p.wifi_enabled && orbyt_kernel::net::wifi::link_up())),
                     ("SystemKit", "bluetooth") => Ok(Val::Bool(p.bt_enabled)),
                     ("SystemKit", "volume") => Ok(Val::Int(p.volume as i64)),
                     ("SystemKit", "muted") => Ok(Val::Bool(p.muted)),
@@ -3262,6 +3659,154 @@ impl OrbytRuntime {
                     ("ControlKit", "toggle_bluetooth") => {
                         Ok(self.check_or_prompt(PERM_CONTROL, "ControlKit", "Permiso de Control del Sistema", "quiere activar o desactivar Bluetooth.", PendingKitCall::ToggleBt).unwrap_or(Val::Bool(p.bt_enabled)))
                     }
+
+                    // ─── NotificationKit ───
+                    ("NotificationKit", "allowed") => Ok(Val::Bool(has_perm(&self.app_id, PERM_NOTIFY))),
+                    ("NotificationKit", "request") => {
+                        if has_perm(&self.app_id, PERM_NOTIFY) {
+                            Ok(Val::Bool(true))
+                        } else {
+                            if self.pending_perm.is_none() {
+                                self.pending_perm = Some(PendingPermission {
+                                    perm_bit: PERM_NOTIFY,
+                                    kit_badge: String::from("NotificationKit"),
+                                    title: String::from("Permiso de Notificaciones"),
+                                    desc: format!("'{}' quiere enviarte notificaciones en el escritorio.", self.app_name),
+                                    deferred: None,
+                                });
+                            }
+                            Ok(Val::Bool(false))
+                        }
+                    }
+                    ("NotificationKit", "send") | ("NotificationKit", "notify") => {
+                        let title = evals.first().map(|v| v.as_string()).unwrap_or_else(|| String::from("Notificación"));
+                        let body = evals.get(1).map(|v| v.as_string()).unwrap_or_default();
+                        let kind = evals.get(2).map(|v| v.as_string()).unwrap_or_else(|| String::from("info"));
+                        Ok(self
+                            .check_or_prompt(
+                                PERM_NOTIFY,
+                                "NotificationKit",
+                                "Permiso de Notificaciones",
+                                "quiere enviarte notificaciones en el escritorio.",
+                                PendingKitCall::Notify { title, body, kind },
+                            )
+                            .unwrap_or(Val::Int(0)))
+                    }
+                    ("NotificationKit", "count") => Ok(Val::Int(crate::notifications::count() as i64)),
+                    ("NotificationKit", "unread") => Ok(Val::Int(crate::notifications::unread_count() as i64)),
+                    ("NotificationKit", "dnd") => Ok(Val::Bool(crate::notifications::is_dnd())),
+                    ("NotificationKit", "last_id") => Ok(Val::Int(self.last_notif_id)),
+                    ("NotificationKit", "clear") => {
+                        crate::notifications::clear_for_app(&self.app_id);
+                        Ok(Val::Bool(true))
+                    }
+
+                    // ─── EmojiKit ───
+                    // Selector de emojis del sistema: el emoji elegido se escribe en el campo
+                    // con foco de la app y además queda disponible en EmojiKit.picked().
+                    ("EmojiKit", "open") | ("EmojiKit", "picker") | ("EmojiKit", "show") => {
+                        crate::emojikit::open(&self.app_id);
+                        Ok(Val::Bool(true))
+                    }
+                    ("EmojiKit", "close") => {
+                        crate::emojikit::close();
+                        Ok(Val::Bool(true))
+                    }
+                    ("EmojiKit", "is_open") => Ok(Val::Bool(crate::emojikit::is_open())),
+                    ("EmojiKit", "picked") => Ok(Val::Str(
+                        crate::emojikit::take_pick(&self.app_id).map(String::from).unwrap_or_default(),
+                    )),
+                    ("EmojiKit", "search") => {
+                        let q = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let max = evals.get(1).map(|v| v.as_int()).unwrap_or(40).clamp(1, 400) as usize;
+                        Ok(Val::List(
+                            orbyt_gfx::emoji::search(&q, max)
+                                .into_iter()
+                                .filter_map(orbyt_gfx::emoji::entry)
+                                .map(|(c, _, _)| Val::Str(String::from(c)))
+                                .collect(),
+                        ))
+                    }
+                    ("EmojiKit", "categories") => Ok(Val::List(
+                        orbyt_gfx::emoji::categories().iter().map(|c| Val::Str(String::from(*c))).collect(),
+                    )),
+                    ("EmojiKit", "list") => {
+                        let want = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let cat = orbyt_gfx::emoji::categories()
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(want.trim()));
+                        Ok(Val::List(
+                            (0..orbyt_gfx::emoji::count())
+                                .filter_map(orbyt_gfx::emoji::entry)
+                                .filter(|e| cat.map(|c| e.1 as usize == c).unwrap_or(true))
+                                .map(|(c, _, _)| Val::Str(String::from(c)))
+                                .collect(),
+                        ))
+                    }
+                    ("EmojiKit", "name") => {
+                        let e = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let name = e
+                            .chars()
+                            .find_map(orbyt_gfx::emoji::index_of)
+                            .and_then(orbyt_gfx::emoji::entry)
+                            .map(|(_, _, n)| String::from(n))
+                            .unwrap_or_default();
+                        Ok(Val::Str(name))
+                    }
+                    ("EmojiKit", "is_emoji") => {
+                        let e = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        Ok(Val::Bool(e.chars().any(orbyt_gfx::emoji::is_emoji)))
+                    }
+                    ("EmojiKit", "recent") => Ok(Val::List(
+                        crate::emojikit::recent().into_iter().map(|c| Val::Str(String::from(c))).collect(),
+                    )),
+                    ("EmojiKit", "random") => {
+                        let n = orbyt_gfx::emoji::count().max(1);
+                        let i = (orbyt_kernel::random::u32() as usize) % n;
+                        Ok(Val::Str(
+                            orbyt_gfx::emoji::entry(i).map(|(c, _, _)| String::from(c)).unwrap_or_default(),
+                        ))
+                    }
+                    ("EmojiKit", "count") => Ok(Val::Int(orbyt_gfx::emoji::count() as i64)),
+
+                    // ─── ZipKit ───
+                    // Trabaja en el hilo de la app: AppVault limita qué archivos puede tocar.
+                    ("ZipKit", "create") | ("ZipKit", "compress") => {
+                        let dest = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let paths: Vec<String> = match evals.get(1) {
+                            Some(Val::List(l)) => l.iter().map(|v| v.as_string()).collect(),
+                            Some(v) => alloc::vec![v.as_string()],
+                            None => Vec::new(),
+                        };
+                        let r = crate::zipkit::compress(&paths, &dest, &mut |_, _| true);
+                        Ok(Val::Bool(self.zip_result(r).is_some()))
+                    }
+                    ("ZipKit", "extract") => {
+                        let zip = fs::normalize_path("/", &evals.first().map(|v| v.as_string()).unwrap_or_default());
+                        let dir = match evals.get(1) {
+                            Some(v) => v.as_string(),
+                            None => String::from(crate::zipkit::parent_dir(&zip)),
+                        };
+                        let target = crate::zipkit::Target::Into { dir, overwrite: true };
+                        let r = crate::zipkit::extract(&zip, "", &[], target, &mut |_, _| true)
+                            .and_then(|r| if r.failed == 0 { Ok(r.files) } else { Err(r.first_error) });
+                        Ok(Val::Bool(self.zip_result(r).is_some()))
+                    }
+                    ("ZipKit", "list") => {
+                        let zip = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let ix = self.zip_result(crate::zipkit::open(&zip));
+                        Ok(Val::List(
+                            ix.map(|ix| ix.entries.into_iter().filter(|e| !e.is_dir).map(|e| Val::Str(e.name)).collect())
+                                .unwrap_or_default(),
+                        ))
+                    }
+                    ("ZipKit", "read") => {
+                        let zip = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        let name = evals.get(1).map(|v| v.as_string()).unwrap_or_default();
+                        let data = self.zip_result(crate::zipkit::read(&zip, &name)).unwrap_or_default();
+                        Ok(Val::Str(String::from_utf8_lossy(&data).into_owned()))
+                    }
+                    ("ZipKit", "error") => Ok(Val::Str(self.zip_error.clone())),
 
                     // ─── CameraKit ───
                     // CameraKit depende de la app Cámara: sin ella, todas las llamadas fallan.
@@ -3382,6 +3927,12 @@ impl OrbytRuntime {
                         self.pass_authed = false;
                         Ok(Val::Bool(true))
                     }
+
+                    // ─── KeyChainKit (solo escritura; las apps nunca leen claves) ───
+                    ("KeyChainKit", "available") => Ok(Val::Bool(prefs::has_password())),
+                    ("KeyChainKit", _) => Err(String::from(
+                        "KeyChainKit: por seguridad las apps no pueden ver ni leer contraseñas guardadas",
+                    )),
 
                     // ─── ConsoleKit ───
                     ("ConsoleKit", "allowed") => Ok(Val::Bool(has_perm(&self.app_id, PERM_CONSOLE))),
@@ -3709,13 +4260,7 @@ impl OrbytRuntime {
                     ("EditKit", "last_error") => Ok(Val::Str(self.edit_last_err.clone())),
 
                     // ─── SaveKit (isolated per-app storage; no perms except .orp files) ───
-                    ("SaveKit", "dir") => {
-                        let clean_app = orp::sanitize_id(&self.app_id);
-                        let dir = format!("{}/{}", APPDATA_ROOT, clean_app);
-                        let _ = fs::mkdir(APPDATA_ROOT);
-                        let _ = fs::mkdir(&dir);
-                        Ok(Val::Str(dir))
-                    }
+                    ("SaveKit", "dir") => Ok(Val::Str(crate::appvault::ensure_container(&self.app_id))),
                     ("SaveKit", "save") | ("SaveKit", "write") | ("SaveKit", "append") => {
                         let name = evals.first().map(|v| v.as_string()).unwrap_or_default();
                         let content = evals.get(1).map(|v| v.as_string()).unwrap_or_default();
@@ -3856,6 +4401,12 @@ impl OrbytRuntime {
                     ("AppInstallKit", "last_status") => Ok(Val::Str(self.last_install_status.clone())),
                     ("AppInstallKit", "last_app") => Ok(Val::Str(self.last_installed_app.clone())),
 
+                    // ─── LiquidKit ───
+                    ("LiquidKit", "available") | ("LiquidKit", "glass") => Ok(Val::Bool(crate::liquidkit::glass_allowed())),
+                    ("LiquidKit", "motion") => Ok(Val::Bool(crate::liquidkit::motion_allowed())),
+                    ("LiquidKit", "animating") => Ok(Val::Bool(crate::liquidkit::animating_here())),
+                    ("LiquidKit", "version") => Ok(Val::Str(String::from("1.0"))),
+
                     // ─── ClipboardKit ───
                     ("ClipboardKit", "copy") | ("ClipboardKit", "set") => {
                         let s = evals.first().map(|v| v.as_string()).unwrap_or_default();
@@ -3868,47 +4419,60 @@ impl OrbytRuntime {
                     ("ClipboardKit", "has") => Ok(Val::Bool(crate::clipboard::has_text())),
 
                     // ─── NetKit ───
-                    ("NetKit", "get") => {
-                        let target = evals.first().map(|v| v.as_string()).unwrap_or_default();
-                        let url = dolphin::normalize_url(&target);
+                    // NetKit.get(url [, cabeceras])
+                    // NetKit.post(url, cuerpo [, cabeceras])            (texto plano por defecto)
+                    // NetKit.put / patch (url, cuerpo [, cabeceras])
+                    // NetKit.delete / head / options (url [, cabeceras])
+                    // NetKit.request(metodo, url [, cuerpo [, cabeceras]])  cualquier método
+                    // NetKit.json(metodo, url [, cuerpo [, cabeceras]])     cuerpo JSON
+                    // cabeceras: "Nombre: valor" (varias separadas por saltos de línea) o lista.
+                    // Tras la petición: status(), headers(), header(nombre), error(), final_url().
+                    ("NetKit", m @ ("get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "request" | "json")) => {
+                        let arg = |i: usize| evals.get(i);
+                        let (method, rest) = match m {
+                            "request" | "json" => (arg(0).map(|v| v.as_string()).unwrap_or_default(), 1),
+                            other => (other.to_ascii_uppercase(), 0),
+                        };
+                        let url_arg = arg(rest).map(|v| v.as_string()).unwrap_or_default();
+                        let with_body = matches!(m, "post" | "put" | "patch" | "request" | "json");
+                        let body = if with_body { arg(rest + 1).map(|v| v.as_string()) } else { None };
+                        let hdr_val = if with_body { arg(rest + 2) } else { arg(rest + 1) };
+                        let mut hdrs = netkit_headers(hdr_val);
+                        let has_ct = hdrs.iter().any(|h| h.to_ascii_lowercase().starts_with("content-type:"));
+                        if body.is_some() && !has_ct {
+                            hdrs.push(String::from(if m == "json" {
+                                "Content-Type: application/json; charset=utf-8"
+                            } else if m == "request" {
+                                "Content-Type: application/octet-stream"
+                            } else {
+                                "Content-Type: text/plain; charset=utf-8"
+                            }));
+                        }
+                        self.last_net_headers.clear();
+                        self.last_net_url.clear();
+                        let method = method.trim().to_ascii_uppercase();
+                        if method.is_empty() || method.len() > 24 || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-' || b == b'_') {
+                            self.last_dl_status = 0;
+                            self.last_dl_err = format!("Método HTTP no válido: {}", method);
+                            return Ok(Val::Str(String::new()));
+                        }
+                        let url = dolphin::normalize_url(&url_arg);
                         if !prefs::is_network_allowed() || !net::is_ready() || url.is_empty() {
                             self.last_dl_status = 0;
                             self.last_dl_err = String::from("Red desactivada o URL invalida");
                             return Ok(Val::Str(String::new()));
                         }
-                        match net::http_get(&url, 10_000, 256 * 1024) {
+                        let mut extra = String::new();
+                        for h in &hdrs {
+                            extra.push_str(h);
+                            extra.push_str("\r\n");
+                        }
+                        match net::http::http_request(&method, &url, &extra, body.as_deref().map(|b| b.as_bytes()), 15_000, 1024 * 1024) {
                             Ok(resp) => {
                                 self.last_dl_status = resp.status_code as i64;
                                 self.last_dl_err.clear();
-                                Ok(Val::Str(String::from_utf8_lossy(&resp.body).into_owned()))
-                            }
-                            Err(e) => {
-                                self.last_dl_status = 0;
-                                self.last_dl_err = e;
-                                Ok(Val::Str(String::new()))
-                            }
-                        }
-                    }
-                    ("NetKit", "post") => {
-                        let target = evals.first().map(|v| v.as_string()).unwrap_or_default();
-                        let body = evals.get(1).map(|v| v.as_string()).unwrap_or_default();
-                        let url = dolphin::normalize_url(&target);
-                        if !prefs::is_network_allowed() || !net::is_ready() || url.is_empty() {
-                            self.last_dl_status = 0;
-                            self.last_dl_err = String::from("Red desactivada o URL invalida");
-                            return Ok(Val::Str(String::new()));
-                        }
-                        match net::http::http_request(
-                            "POST",
-                            &url,
-                            "Content-Type: text/plain; charset=utf-8\r\n",
-                            Some(body.as_bytes()),
-                            10_000,
-                            256 * 1024,
-                        ) {
-                            Ok(resp) => {
-                                self.last_dl_status = resp.status_code as i64;
-                                self.last_dl_err.clear();
+                                self.last_net_url = resp.final_url.clone();
+                                self.last_net_headers = resp.headers.clone();
                                 Ok(Val::Str(String::from_utf8_lossy(&resp.body).into_owned()))
                             }
                             Err(e) => {
@@ -3919,6 +4483,21 @@ impl OrbytRuntime {
                         }
                     }
                     ("NetKit", "status") => Ok(Val::Int(self.last_dl_status)),
+                    ("NetKit", "error") => Ok(Val::Str(self.last_dl_err.clone())),
+                    ("NetKit", "final_url") => Ok(Val::Str(self.last_net_url.clone())),
+                    ("NetKit", "headers") => Ok(Val::List(
+                        self.last_net_headers.iter().map(|(k, v)| Val::Str(format!("{}: {}", k, v))).collect(),
+                    )),
+                    ("NetKit", "header") => {
+                        let name = evals.first().map(|v| v.as_string()).unwrap_or_default();
+                        Ok(Val::Str(
+                            self.last_net_headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default(),
+                        ))
+                    }
 
                     // ─── RionKit ───
                     ("RionKit", "ask") => {
@@ -4086,7 +4665,9 @@ impl OrbytRuntime {
                     ("AppInfoKit", "focus_count") => Ok(Val::Int(self.focus_count.get())),
 
                     _ => Err(format!("Llamada desconocida {}.{}", module, method)),
-                }
+                };
+                drop(_vault);
+                kit_res
             }
         }
     }
@@ -4185,6 +4766,7 @@ impl OrbytRuntime {
     // ───────────────────────────── UI Renderer ─────────────────────────────
 
     pub fn render(&mut self, canvas: &mut Canvas, rect: Rect, theme: &Theme, blink_on: bool) {
+        let _vault = crate::appvault::enter(&self.app_id);
         self.hits.borrow_mut().clear();
         self.button_bodies.borrow_mut().clear();
         self.last_screen.set((canvas.width as i32, canvas.height as i32));
@@ -4301,6 +4883,9 @@ impl OrbytRuntime {
         } else if let Some(ref sheet) = self.account_sheet {
             self.hits.borrow_mut().clear();
             self.render_account_sheet(canvas, rect, sheet, theme);
+        } else if let Some(ref ks) = self.keychain_sheet {
+            self.hits.borrow_mut().clear();
+            self.render_keychain_sheet(canvas, rect, ks, theme, blink_on);
         } else if let Some(ref inst) = self.app_install_modal {
             self.hits.borrow_mut().clear();
             inst.render(canvas, rect, theme);
@@ -4545,12 +5130,31 @@ impl OrbytRuntime {
             ost::shadow_box(canvas, r.x, r.y, r.w, r.h, radius, s);
         }
         let fill = st.fill("background", def_fill, theme);
+        // LiquidKit: `material: glass` (frosted Liquid Glass panel, tinted by
+        // `background` if given) or `material: clear` (clear glass lens).
+        let material = st.get("material").map(|m| m.trim().to_ascii_lowercase());
+        if let Some(m) = material.as_deref().filter(|m| matches!(*m, "glass" | "liquid-glass" | "liquid" | "clear")) {
+            let tint = match (&fill, st.get("background").is_some()) {
+                (Fill::Solid(c), true) => Some(*c),
+                _ => None,
+            };
+            match (m, tint) {
+                ("clear", t) => {
+                    let dark = theme.mode == crate::theme::ThemeMode::Dark;
+                    let d = if dark { Color::rgba(40, 42, 52, 110) } else { Color::rgba(255, 255, 255, 100) };
+                    crate::liquidkit::tinted(canvas, r, radius, t.unwrap_or(d));
+                }
+                (_, Some(c)) => crate::liquidkit::tinted(canvas, r, radius, c),
+                (_, None) => crate::liquidkit::panel(canvas, r, radius, theme),
+            }
+        } else {
         match &fill {
             Fill::Image(p, m) => {
                 let (p, m) = (p.clone(), m.clone());
                 self.draw_bg_image(canvas, r, &p, &m);
             }
             f => ost::fill_box(canvas, r.x, r.y, r.w, r.h, radius, f),
+        }
         }
         if let Some(img) = st.get("background-image") {
             if let Some(Fill::Image(p, m)) = ost::parse_fill(img, theme, st) {
@@ -5144,7 +5748,7 @@ impl OrbytRuntime {
                 h
             }
             UiNode::Slider { var_name, min, max } => {
-                let cur = self.get_var(var_name, locals).as_int().clamp(*min, *max);
+                let cur = self.get_var(var_name, locals).as_int().clamp(*min, (*max).max(*min));
                 let h = st.int("height", 24);
                 let th_ = st.int("track-height", 6);
                 let show_val = !st.is("show-value", "false");
@@ -5163,7 +5767,7 @@ impl OrbytRuntime {
                     ost::fill_box(canvas, track.x, track.y, filled, track.h, trad, &f);
                 }
                 let kr = st.int("thumb-size", 7);
-                let kx = (track.x + filled).clamp(track.x + kr - 1, track.right() - kr + 1);
+                let kx = (track.x + filled).clamp(track.x + kr - 1, (track.right() - kr + 1).max(track.x + kr - 1));
                 let kc = st.color("thumb-color", Color::WHITE, theme);
                 if let Some(sh) = st.shadow(theme) {
                     ost::shadow_box(canvas, kx - kr, track.y + th_ / 2 - kr, kr * 2, kr * 2, kr, &sh);
@@ -5393,6 +5997,12 @@ impl OrbytRuntime {
                                 _ => st.accent(theme),
                             };
                             canvas.fill_rect(tr.x + 6, tr.bottom() - 2, tr.w - 12, 2, ac);
+                        } else if let Fill::Solid(c) = &af {
+                            // LiquidKit: the active tab slides between options as glass.
+                            if self.dry == 0 {
+                                let group = alloc::format!("os.tabs:{}", var_name);
+                                crate::liquidkit::select(canvas, &group, crate::liquidkit::id_of(&opt_s), tr, trad, *c);
+                            }
                         } else {
                             ost::fill_box(canvas, tr.x, tr.y, tr.w, tr.h, trad, &af);
                         }
@@ -5738,6 +6348,7 @@ impl OrbytRuntime {
     }
 
     pub fn on_mouse_down(&mut self, mx: i32, my: i32) {
+        let _vault = crate::appvault::enter(&self.app_id);
         if let Some((target_var, mut fp)) = self.file_picker.take() {
             match fp.on_mouse_down(self.last_rect.get(), mx, my) {
                 PickerResult::Open => {
@@ -5754,6 +6365,10 @@ impl OrbytRuntime {
         }
         if self.account_sheet.is_some() {
             self.account_sheet_click(mx, my);
+            return;
+        }
+        if self.keychain_sheet.is_some() {
+            self.keychain_sheet_click(mx, my);
             return;
         }
         if let Some(modal) = self.pass_modal.take() {
@@ -5830,9 +6445,9 @@ impl OrbytRuntime {
                         return;
                     }
                     HitAction::Slider { var, min, max } => {
-                        let rel = (mx - r.x).clamp(0, r.w) as i64;
+                        let rel = (mx - r.x).clamp(0, (r.w).max(0)) as i64;
                         let val = min + (rel * (max - min)) / (r.w.max(1) as i64);
-                        self.state.insert(var, Val::Int(val.clamp(min, max)));
+                        self.state.insert(var, Val::Int(val.clamp(min, (max).max(min))));
                         return;
                     }
                     HitAction::PermAllow => {
@@ -5863,6 +6478,7 @@ impl OrbytRuntime {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        let _vault = crate::appvault::enter(&self.app_id);
         if !key.pressed {
             return;
         }
@@ -5892,6 +6508,38 @@ impl OrbytRuntime {
                     }
                 }
                 _ => {}
+            }
+            return;
+        }
+        if let Some(mut ks) = self.keychain_sheet.take() {
+            match key.code {
+                KeyCode::Escape => {
+                    self.keychain_sheet = Some(ks);
+                    self.finish_keychain_sheet(false);
+                }
+                KeyCode::Enter => {
+                    let no_pw = ks.no_password;
+                    self.keychain_sheet = Some(ks);
+                    if no_pw {
+                        self.finish_keychain_sheet(false);
+                        self.pending_action = Some(AppAction::OpenSettingsTab(SettingsTab::Security));
+                    } else {
+                        self.finish_keychain_sheet(true);
+                    }
+                }
+                KeyCode::Backspace if !ks.no_password && ks.needs_unlock => {
+                    ks.os_pass_input.pop();
+                    ks.error = None;
+                    self.keychain_sheet = Some(ks);
+                }
+                KeyCode::Char(c) if !ks.no_password && ks.needs_unlock && !key.ctrl && !key.alt && !c.is_control() && ks.os_pass_input.len() < 48 => {
+                    ks.os_pass_input.push(c);
+                    ks.error = None;
+                    self.keychain_sheet = Some(ks);
+                }
+                _ => {
+                    self.keychain_sheet = Some(ks);
+                }
             }
             return;
         }
@@ -5972,6 +6620,7 @@ impl OrbytRuntime {
     }
 
     pub fn on_scroll(&mut self, delta: i32) {
+        let _vault = crate::appvault::enter(&self.app_id);
         if self.pass_modal.is_some() || self.app_install_modal.is_some() || self.account_sheet.is_some() {
             return;
         }
@@ -5979,6 +6628,32 @@ impl OrbytRuntime {
             fp.on_scroll(delta);
             return;
         }
-        self.scroll_y = (self.scroll_y + delta * 36).clamp(0, self.max_scroll.get());
+        self.scroll_y = (self.scroll_y + delta * 36).clamp(0, (self.max_scroll.get()).max(0));
     }
+}
+
+/// Cabeceras de NetKit: texto "Nombre: valor" (una por línea) o lista de textos.
+/// Quita las que gestiona la propia pila HTTP y cualquier salto de línea (sin inyección).
+fn netkit_headers(v: Option<&Val>) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    match v {
+        Some(Val::List(items)) => raw.extend(items.iter().map(|x| x.as_string())),
+        Some(other) => raw.extend(other.as_string().split('\n').map(String::from)),
+        None => {}
+    }
+    raw.into_iter()
+        .filter_map(|line| {
+            let line: String = line.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            let (k, val) = line.split_once(':')?;
+            let k = k.trim();
+            if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return None;
+            }
+            let lk = k.to_ascii_lowercase();
+            if matches!(lk.as_str(), "host" | "content-length" | "connection" | "transfer-encoding") {
+                return None;
+            }
+            Some(format!("{}: {}", k, val.trim()))
+        })
+        .collect()
 }

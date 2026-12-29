@@ -753,7 +753,7 @@ fn ffloor(x: f64) -> f64 {
         t
     }
 }
-fn fsqrt(x: f64) -> f64 {
+pub(crate) fn fsqrt(x: f64) -> f64 {
     if x <= 0.0 {
         return if x == 0.0 { 0.0 } else { f64::NAN };
     }
@@ -764,7 +764,7 @@ fn fsqrt(x: f64) -> f64 {
     y
 }
 const PI: f64 = core::f64::consts::PI;
-fn fexp(x: f64) -> f64 {
+pub(crate) fn fexp(x: f64) -> f64 {
     if x > 709.0 {
         return f64::INFINITY;
     }
@@ -784,7 +784,7 @@ fn fexp(x: f64) -> f64 {
     let ki = k as i64;
     sum * f64::from_bits(((1023 + ki) as u64) << 52)
 }
-fn fln(x: f64) -> f64 {
+pub(crate) fn fln(x: f64) -> f64 {
     if x <= 0.0 {
         return f64::NAN;
     }
@@ -804,7 +804,7 @@ fn fln(x: f64) -> f64 {
     }
     2.0 * sum + e as f64 * core::f64::consts::LN_2
 }
-fn fsin(x: f64) -> f64 {
+pub(crate) fn fsin(x: f64) -> f64 {
     let tau = 2.0 * PI;
     let mut x = x - ffloor(x / tau) * tau;
     if x > PI {
@@ -818,10 +818,10 @@ fn fsin(x: f64) -> f64 {
     }
     sum
 }
-fn fcos(x: f64) -> f64 {
+pub(crate) fn fcos(x: f64) -> f64 {
     fsin(x + PI / 2.0)
 }
-fn fpow(a: f64, b: f64) -> f64 {
+pub(crate) fn fpow(a: f64, b: f64) -> f64 {
     if b == ffloor(b) && fabs(b) < 1e9 {
         let mut e = fabs(b) as u64;
         let mut base = a;
@@ -1548,6 +1548,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("head", "Primeras líneas [-n N]"),
     ("tail", "Últimas líneas [-n N]"),
     ("wc", "Cuenta líneas, palabras y bytes [-l -w -c]"),
+    ("zip", "Comprime archivos y carpetas: zip destino.zip ruta..."),
+    ("unzip", "Extrae un ZIP: unzip archivo.zip [-d carpeta] [-o reemplazar] [-l sólo listar]"),
     ("grep", "Busca con expresiones regulares [-i -v -n -c -o -r -l]"),
     ("sed", "Edita texto: 's/a/b/g', '3d', '/re/d', -n '2p'"),
     ("awk", "Columnas: awk -F, '/re/ {print $1, $3}' (NR, NF)"),
@@ -2356,6 +2358,61 @@ pub fn run(argv: &[String], stdin: Option<&str>, ctx: &mut ShCtx) -> Option<Out>
             }
             orbyt_kernel::persist::mark_dirty();
             Out::ok(if has(&flags, 'v') { format!("{} archivo(s) copiado(s)\n", n) } else { String::new() })
+        }
+        "zip" => {
+            // Folders are always added whole, so -r is accepted and ignored.
+            let (_, ops) = getopts(args, &[]);
+            if ops.len() < 2 {
+                return Some(Out::err(String::from("uso: zip DESTINO.zip RUTA...")));
+            }
+            let mut dest = fs::normalize_path(ctx.cwd, ops[0]);
+            if !crate::zipkit::is_zip_filename(&dest) {
+                dest.push_str(".zip");
+            }
+            if fs::exists(&dest) {
+                return Some(Out::err(format!("zip: ya existe '{}'", dest)));
+            }
+            let paths: Vec<String> = ops[1..].iter().map(|o| fs::normalize_path(ctx.cwd, o)).collect();
+            match crate::zipkit::compress(&paths, &dest, &mut |_, _| true) {
+                Ok(n) => Out::ok(format!("{}: {} archivo(s), {}\n", dest, n, human(fs::file_size(&dest).unwrap_or(0) as u64))),
+                Err(e) => Out::err(format!("zip: {}", e)),
+            }
+        }
+        "unzip" => {
+            let (flags, ops) = getopts(args, &['d']);
+            let Some(file) = ops.first() else {
+                return Some(Out::err(String::from("uso: unzip [-l] [-o] ARCHIVO.zip [-d CARPETA]")));
+            };
+            let path = fs::normalize_path(ctx.cwd, file);
+            if has(&flags, 'l') {
+                return Some(match crate::zipkit::open(&path) {
+                    Ok(ix) => {
+                        let mut v: Vec<String> = ix
+                            .entries
+                            .iter()
+                            .map(|e| format!("{:>8}  {}{}", human(e.size), e.name, if e.is_dir { "/" } else { "" }))
+                            .collect();
+                        v.push(format!("{} elemento(s)", ix.entries.len()));
+                        Out::ok(join_lines(&v))
+                    }
+                    Err(e) => Out::err(format!("unzip: {}", e)),
+                });
+            }
+            let dir = fs::normalize_path(ctx.cwd, &val(&flags, 'd').unwrap_or_else(|| String::from(ctx.cwd)));
+            let target = crate::zipkit::Target::Into { dir, overwrite: has(&flags, 'o') };
+            match crate::zipkit::extract(&path, "", &[], target, &mut |_, _| true) {
+                Ok(r) => {
+                    let mut s = format!("{} archivo(s) extraído(s) en {}\n", r.files, r.path);
+                    if r.kept > 0 {
+                        s.push_str(&format!("{} ya existía(n) y no se han tocado (usa -o para reemplazar)\n", r.kept));
+                    }
+                    if r.failed > 0 {
+                        s.push_str(&format!("{}{} con error: {}{}\n", RED, r.failed, r.first_error, RESET));
+                    }
+                    Out { text: s, status: (r.failed > 0) as i32 }
+                }
+                Err(e) => Out::err(format!("unzip: {}", e)),
+            }
         }
         "rm" => {
             let (flags, ops) = getopts(args, &[]);

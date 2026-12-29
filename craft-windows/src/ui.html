@@ -40,7 +40,7 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
 /* body */
 .main { display: grid; grid-template-columns: 260px 1fr 380px; min-height: 0; }
 .side { background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
-.seg { display: grid; grid-template-columns: repeat(4,1fr); margin: 12px; background: var(--field); padding: 2px; border-radius: 9px; }
+.seg { display: grid; grid-template-columns: repeat(5,1fr); margin: 12px; background: var(--field); padding: 2px; border-radius: 9px; }
 .seg button { border: none; background: transparent; padding: 5px 0; border-radius: 7px; cursor: pointer; font-size: 12px; }
 .seg button.on { background: var(--panel); box-shadow: 0 1px 3px rgba(0,0,0,.15); font-weight: 600; }
 .pane { flex: 1; overflow: auto; padding: 0 12px 12px; display: none; }
@@ -53,6 +53,9 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
 .file .ic { width: 16px; text-align: center; opacity: .8; font-size: 12px; }
 .file .del { margin-left: auto; opacity: 0; border: none; background: none; color: inherit; cursor: pointer; }
 .file:hover .del { opacity: .7; }
+.file .ren { opacity: 0; border: none; background: none; color: inherit; cursor: pointer; }
+.file .ren + .del { margin-left: 2px; } .file .ren { margin-left: auto; }
+.file:hover .ren { opacity: .7; }
 .form label { display: block; font-size: 12px; color: var(--sub); margin: 10px 2px 4px; }
 .form input, .form select, .form textarea { width: 100%; }
 .group { background: var(--panel); border-radius: 10px; padding: 4px 12px 12px; box-shadow: var(--shadow); }
@@ -102,8 +105,50 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
 .o-err { color: var(--red); white-space: pre-wrap; font: 12px/1.5 Consolas, monospace; }
 .o-toast { position: fixed; right: 30px; bottom: 50px; background: rgba(30,30,32,.92); color: #fff; padding: 9px 16px; border-radius: 12px; font-weight: 600; box-shadow: var(--shadow); }
 /* icon editor */
+.icon-hero { display: flex; gap: 14px; align-items: center; background: var(--panel); border-radius: 12px; padding: 12px; box-shadow: var(--shadow); }
+.icon-hero canvas { width: 88px; height: 88px; border-radius: 22%; box-shadow: 0 0 0 1px var(--line), 0 4px 14px rgba(0,0,0,.15); flex: none; background: repeating-conic-gradient(#ccc 0 25%, #f4f4f4 0 50%) 0 0/12px 12px; }
+.icon-hero .info { font-size: 12px; color: var(--sub); line-height: 1.4; min-width: 0; }
+.icon-hero .info b { color: var(--text); display: block; font-size: 13px; }
+.icon-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; }
+.icon-btns .tb-btn { justify-content: center; background: var(--panel); box-shadow: 0 0 0 1px var(--line) inset; }
+.gen { background: var(--panel); border-radius: 12px; padding: 4px 12px 12px; margin-top: 10px; box-shadow: var(--shadow); }
+.gen .grads { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; margin-top: 6px; }
+.gen .grads button { aspect-ratio: 1; border-radius: 7px; border: 2px solid transparent; cursor: pointer; }
+.gen .grads button.on { border-color: var(--text); }
+.gen .glyphs { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; margin-top: 6px; }
+.gen .glyphs button { aspect-ratio: 1; border: none; border-radius: 7px; background: var(--field); cursor: pointer; font-size: 15px; padding: 0; }
+.gen .glyphs button.on { background: var(--accent); color: #fff; }
+.pix-wrap { position: relative; margin-top: 10px; }
+.pix-lock { position: absolute; inset: 0; border-radius: 10px; display: grid; place-items: center; text-align: center; background: color-mix(in srgb, var(--side) 82%, transparent); backdrop-filter: blur(2px); padding: 14px; font-size: 12px; color: var(--sub); }
+.pix-lock[hidden] { display: none; }
+/* store */
+.st-card { background: var(--panel); border-radius: 10px; padding: 10px 12px; box-shadow: var(--shadow); margin-bottom: 10px; }
+.st-me { display: flex; align-items: center; gap: 10px; }
+.st-me .av { width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg,#0ea5e9,#6366f1); color: #fff; display: grid; place-items: center; font-weight: 700; flex: none; }
+.st-me .who { flex: 1; min-width: 0; font-size: 12px; color: var(--sub); line-height: 1.3; }
+.st-me .who b { display: block; color: var(--text); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-sub { display: grid; grid-template-columns: 1fr 1fr; background: var(--field); padding: 2px; border-radius: 9px; margin: 6px 0 10px; }
+.st-sub button { border: none; background: transparent; padding: 5px 0; border-radius: 7px; cursor: pointer; font-size: 12px; }
+.st-sub button.on { background: var(--panel); box-shadow: 0 1px 3px rgba(0,0,0,.15); font-weight: 600; }
+.st-app { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 9px; background: var(--panel); box-shadow: var(--shadow); margin-bottom: 8px; }
+.st-app img, .st-app .ph { width: 36px; height: 36px; border-radius: 22%; flex: none; object-fit: cover; background: var(--field); }
+.st-app .m { flex: 1; min-width: 0; font-size: 12px; color: var(--sub); line-height: 1.3; }
+.st-app .m b { display: block; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-app button { border: none; background: none; cursor: pointer; color: var(--accent); font-size: 12px; padding: 2px 4px; }
+.st-app button.d { color: var(--red); }
+.st-note { font-size: 12px; color: var(--sub); margin: 6px 2px; line-height: 1.4; }
+.st-note.err { color: var(--red); } .st-note.ok { color: #248a3d; }
+.chk { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--text); margin: 10px 2px 0; cursor: pointer; }
+.chk input { margin-top: 2px; }
+.ks { font: 11px/1.4 Consolas, monospace; color: var(--sub); word-break: break-all; margin-top: 6px; }
+/* menu */
+.menu { position: fixed; z-index: 20; min-width: 260px; background: var(--panel); border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.3); padding: 5px; border: 1px solid var(--line); display: none; }
+.menu.on { display: block; }
+.menu button { display: block; width: 100%; text-align: left; border: none; background: none; padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+.menu button:hover { background: var(--accent); color: #fff; }
 .pix { display: grid; grid-template-columns: repeat(16, 1fr); width: 100%; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: repeating-conic-gradient(#bbb 0 25%, #eee 0 50%) 0 0/16px 16px; box-shadow: var(--shadow); cursor: crosshair; }
 .pix div { border: .5px solid rgba(0,0,0,.05); }
+.pix.small { width: 70%; margin: 0 auto; }
 .swatches { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-top: 10px; }
 .swatches button { aspect-ratio: 1; border-radius: 8px; border: 2px solid transparent; cursor: pointer; }
 .swatches button.on { border-color: var(--text); }
@@ -122,6 +167,14 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
 .rion-link.ok .dot { background: #34c759; } .rion-link.wait .dot { background: #ff9f0a; }
 .rion-link .lt { flex: 1; min-width: 0; font-size: 12px; color: var(--sub); line-height: 1.35; } .rion-link .lt b { color: var(--text); }
 .rion-link code { font: 600 13px Consolas, monospace; color: var(--text); letter-spacing: .5px; }
+.ai-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; background: var(--side); border-radius: 10px; padding: 3px; margin: 8px 0 10px; }
+.ai-tabs button { display: flex; flex-direction: column; align-items: center; gap: 3px; border: 0; background: none; color: var(--sub); font: 600 11px inherit; padding: 6px 2px; border-radius: 8px; cursor: pointer; }
+.ai-tabs button .r { width: 20px; height: 20px; border-radius: 6px; background: linear-gradient(135deg,#7c3aed,#ec4899); color: #fff; display: grid; place-items: center; font-size: 11px; }
+.ai-tabs button.on { background: var(--panel); color: var(--text); box-shadow: var(--shadow); }
+.ai-tabs button.use::after { content: "En uso"; font-size: 9px; color: #34c759; }
+#p-rion [hidden] { display: none !important; }
+.key-row { display: flex; gap: 6px; width: 100%; } .rion-link .key-row .tb-btn { width: auto; flex: none; } .key-row .field { flex: 1; min-width: 0; font-family: Consolas, monospace; }
+.ai-model { display: flex; align-items: center; gap: 8px; margin: 0 2px 10px; font-weight: 600; } .ai-model select { flex: 1; min-width: 0; }
 .statusbar { display: flex; align-items: center; gap: 16px; padding: 0 14px; background: var(--panel); border-top: 1px solid var(--line); color: var(--sub); font-size: 12px; }
 /* modal */
 .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; place-items: center; backdrop-filter: blur(4px); }
@@ -141,18 +194,20 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
     <div class="brand"><div class="logo">&lt;/&gt;</div>Craft</div>
     <select id="proj" title="Proyecto"></select>
     <button class="tb-btn" id="bNew" title="Nuevo proyecto"><svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>Nuevo</button>
+    <button class="tb-btn" id="bTpl" title="Empezar desde una plantilla de Craft"><svg viewBox="0 0 16 16"><path d="M2.5 2.5h4.5v4.5h-4.5z M9 2.5h4.5v4.5h-4.5z M2.5 9h4.5v4.5h-4.5z M9 9h4.5v4.5h-4.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>Plantillas</button>
     <button class="tb-btn" id="bSave" title="Guardar (Ctrl+S)"><svg viewBox="0 0 16 16"><path d="M3 2.5h8l2.5 2.5v8.5h-10.5z M5 2.5v4h5v-4 M5 13.5v-4h6v4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>Guardar</button>
     <div class="spacer"></div>
     <div class="run-pill"><span class="dot" id="runDot"></span><span id="runTxt">Vista previa en vivo</span></div>
     <div class="spacer"></div>
     <button class="tb-btn" id="bFolder" title="Abrir carpeta"><svg viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-6.5h-6.5l-1.5-1.5z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>Carpeta</button>
     <button class="tb-btn" id="bBuild" title="Crear paquete .orp"><svg viewBox="0 0 16 16"><path d="M8 1.5l6 3v7l-6 3-6-3v-7z M2 4.5l6 3 6-3 M8 7.5v7" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>Empaquetar .orp</button>
+    <button class="tb-btn green" id="bPublish" title="Publicar en Dolphin Store"><svg viewBox="0 0 16 16"><path d="M8 10.5V2.5M5 5.5l3-3 3 3M2.5 10.5v3h11v-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Publicar</button>
     <button class="tb-btn primary" id="bInstall"><svg viewBox="0 0 16 16"><path d="M8 2v8M4.5 6.5L8 10l3.5-3.5M2.5 13.5h11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Instalar en OrbytOS</button>
   </div>
   <div class="main">
     <aside class="side">
       <div class="seg" id="seg">
-        <button data-p="files" class="on">Archivos</button><button data-p="meta">App</button><button data-p="icon">Icono</button><button data-p="rion">RionAI</button>
+        <button data-p="files" class="on">Archivos</button><button data-p="meta">App</button><button data-p="icon">Icono</button><button data-p="rion">IA</button><button data-p="store">Store</button>
       </div>
       <div class="pane on" id="p-files">
         <div class="sec">Proyecto<button class="act" id="bAddImg" title="Subir imagen (se guarda en assets/ a su resolución real)" style="font-size:14px">🖼</button><input type="file" id="fAddImg" accept="image/*" multiple hidden><button class="act" id="bAddFile" title="Nuevo archivo" style="margin-left:8px">+</button></div>
@@ -165,21 +220,54 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
           <label>Versión</label><input type="text" id="m-version">
           <label>Autor</label><input type="text" id="m-author">
           <label>Categoría</label>
-          <select id="m-category"><option>Utilidades</option><option>Productividad</option><option>Juegos</option><option>Educación</option><option>Multimedia</option><option>Desarrollo</option><option>Redes</option></select>
+          <select id="m-category"><option>Utilidades</option><option>Productividad</option><option>Desarrollo</option><option>Internet</option><option>Multimedia</option><option>Sistema</option><option>Juegos</option><option>Social</option></select>
           <label>Descripción</label><textarea class="field" id="m-description" rows="3"></textarea>
+        </div>
+        <div class="sec" style="margin-top:16px">KeySign</div>
+        <div class="group" style="padding-top:10px">
+          <div id="ksInfo" class="st-note" style="margin:0">Comprobando tu OrbytAccount…</div>
+          <label class="chk"><input type="checkbox" id="ksAuto"> Firmar al empaquetar, instalar y publicar</label>
+          <div style="display:flex;gap:8px;margin-top:10px"><button class="tb-btn primary" id="bSign">Firmar ahora</button></div>
+          <div class="ks" id="ksLast"></div>
         </div>
       </div>
       <div class="pane" id="p-icon">
-        <div class="sec">Icono 16 × 16</div>
-        <div class="pix" id="pix"></div>
+        <div class="sec">Icono de la app</div>
+        <div class="icon-hero"><canvas id="iconPrev" width="176" height="176"></canvas><div class="info"><b id="iconKind">Icono</b><span id="iconDesc"></span></div></div>
+        <div class="icon-btns">
+          <button class="tb-btn" id="bImport" title="PNG, JPG, WebP, GIF, BMP, ICO o SVG">Elegir imagen…</button>
+          <button class="tb-btn" id="bGenToggle">Crear icono</button>
+        </div>
+        <input type="file" id="fImport" accept="image/*,.svg,.ico,.webp,.avif" hidden>
+        <div class="gen" id="gen" hidden>
+          <div class="sec">Símbolo</div>
+          <div style="display:flex;gap:6px"><input type="text" id="genText" maxlength="4" placeholder="Emoji o letras" style="flex:1"><button class="tb-btn primary" id="bGenApply">Usar</button></div>
+          <div class="glyphs" id="genGlyphs"></div>
+          <div class="sec">Fondo</div>
+          <div class="grads" id="genGrads"></div>
+        </div>
+        <div class="sec">Pixel art 16 × 16</div>
+        <div class="pix-wrap"><div class="pix" id="pix"></div><div class="pix-lock" id="pixLock" hidden><div>Tu icono está en alta resolución y no se pixela.<br><br><button class="tb-btn" id="bPixEdit">Dibujar pixel art (sustituye el icono)</button></div></div></div>
         <div class="swatches" id="sw"></div>
-        <div class="icon-prev"><canvas id="iconPrev" width="128" height="128"></canvas>
-          <div><button class="tb-btn" id="bImport">Importar imagen…</button><input type="file" id="fImport" accept="image/*" hidden><br><span style="color:var(--sub);font-size:12px">Se guarda en alta resolución</span></div></div>
       </div>
       <div class="pane" id="p-rion">
-        <div class="rion-head"><span class="r">R</span>RionAI</div>
-        <div class="rion-link" id="rionLink"><span class="dot"></span><div class="lt" id="rionLinkTxt">Comprobando RionAI…</div><button class="tb-btn" id="bLink" hidden>Vincular RionAI</button></div>
-        <p style="color:var(--sub);margin:0 2px">Describe tu app y RionAI escribirá el código OrbytScript.</p>
+        <div class="ai-tabs" id="aiTabs">
+          <button data-ai="rion"><span class="r">R</span>RionAI</button>
+          <button data-ai="openai"><span class="r" style="background:#10a37f">O</span>OpenAI</button>
+          <button data-ai="grok"><span class="r" style="background:#111">X</span>Grok</button>
+          <button data-ai="anthropic"><span class="r" style="background:#d97757">A</span>Anthropic</button>
+        </div>
+        <div id="aiRion">
+          <div class="rion-link" id="rionLink"><span class="dot"></span><div class="lt" id="rionLinkTxt">Comprobando RionAI…</div><button class="tb-btn" id="bLink" hidden>Vincular RionAI</button></div>
+        </div>
+        <div id="aiOwn" hidden>
+          <div class="rion-link" id="keyBox"><span class="dot"></span><div class="lt" id="keyTxt"></div>
+            <div class="key-row" id="keyForm"><input class="field" id="keyIn" type="password" autocomplete="off" spellcheck="false" placeholder="Pega tu clave de API"><button class="tb-btn primary" id="bKey">Guardar</button></div>
+            <div class="key-row" id="keyActions" hidden><button class="tb-btn" id="bKeyChange">Cambiar clave</button><button class="tb-btn" id="bKeyDel">Quitar</button></div>
+          </div>
+          <label class="ai-model" id="modelRow" hidden>Modelo <select class="field" id="modelSel"></select></label>
+        </div>
+        <p style="color:var(--sub);margin:0 2px" id="aiHint">Describe tu app y la IA escribirá el código OrbytScript.</p>
         <div class="chips" id="chips"></div>
         <textarea class="field" id="rionIn" rows="5" style="width:100%" placeholder="Ej.: una app de lista de la compra con casillas y guardado"></textarea>
         <div style="display:flex;gap:8px;margin-top:8px">
@@ -187,6 +275,10 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
           <button class="tb-btn green" id="bApply" disabled>Aplicar código</button>
         </div>
         <div class="rion-reply" id="rionOut">RionAI está listo.</div>
+      </div>
+      <div class="pane" id="p-store">
+        <div class="rion-head"><span class="r" style="background:linear-gradient(160deg,#0ea5e9,#2563eb)">D</span>Dolphin Store</div>
+        <div id="storeBox"></div>
       </div>
     </aside>
     <section class="editor-wrap">
@@ -208,6 +300,7 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
   <div class="statusbar"><span id="status">Listo</span><span class="spacer"></span><span id="pos">Ln 1, Col 1</span><span>OrbytScript</span></div>
 </div>
 
+<div class="menu" id="tplMenu"></div>
 <div class="modal-bg" id="modal"><div class="modal">
   <h3 id="mTitle">Instalar en OrbytOS</h3>
   <p id="mText"></p>
@@ -219,6 +312,7 @@ select:focus, input[type=text]:focus, textarea.field:focus { border-color: var(-
 <script>
 "use strict";
 const $ = s => document.querySelector(s);
+const CRAFT_TOKEN = "__CRAFT_TOKEN__";   // el servidor local de Craft lo cambia por el token de esta sesión
 const enc = new TextEncoder(), dec = new TextDecoder();
 let P = null;          // { name, meta:{}, files: Map(path -> Uint8Array|string) }
 let active = "main.orb";
@@ -254,7 +348,7 @@ function buildPkg() {
 const isText = p => /\.(orb|orst|js|txt|json|md|html|css)$/i.test(p);
 
 // ─────────────── projects ───────────────
-async function api(path, opts) { const r = await fetch(path, opts); const t = opts && opts.raw ? await r.arrayBuffer() : await r.text(); if (!r.ok) throw new Error(typeof t === "string" ? t : "Error " + r.status); return t; }
+async function api(path, opts) { opts = Object.assign({}, opts); opts.headers = Object.assign({ "X-Craft-Token": CRAFT_TOKEN }, opts.headers); const r = await fetch(path, opts); const t = opts && opts.raw ? await r.arrayBuffer() : await r.text(); if (!r.ok) throw new Error(typeof t === "string" ? t : "Error " + r.status); return t; }
 async function refreshList(select) {
   const names = (await api("/api/list")).split("\n").filter(Boolean);
   $("#proj").innerHTML = names.map(n => `<option>${esc(n)}</option>`).join("");
@@ -266,7 +360,7 @@ async function openProject(name) {
   const { meta, files } = parsePkg(buf);
   P = { name, meta, files }; active = files.has("main.orb") ? "main.orb" : [...files.keys()][0];
   localStorage.setItem("craft.last", name);
-  fillMeta(); loadIcon(); renderFiles(); openFile(active); runPreview(); setStatus("Proyecto “" + name + "” abierto");
+  fillMeta(); loadIcon(); renderFiles(); openFile(active); runPreview(); editingRec = null; renderStore(); setStatus("Proyecto “" + name + "” abierto");
 }
 async function save(quiet) {
   if (!P) return;
@@ -279,9 +373,23 @@ function setStatus(t) { $("#status").textContent = t; }
 // ─────────────── files / editor ───────────────
 function renderFiles() {
   $("#fileList").innerHTML = [...P.files.keys()].sort((a, b) => (a === "main.orb" ? -1 : b === "main.orb" ? 1 : a.localeCompare(b))).map(f =>
-    `<div class="file ${f === active ? "on" : ""}" data-f="${esc(f)}"><span class="ic">${/\.png$/i.test(f) ? "▣" : /\.js$/i.test(f) ? "JS" : /\.orst$/i.test(f) ? "✦" : "◇"}</span>${esc(f)}${f !== "main.orb" ? `<button class="del" data-del="${esc(f)}" title="Eliminar">✕</button>` : ""}</div>`).join("");
+    `<div class="file ${f === active ? "on" : ""}" data-f="${esc(f)}"><span class="ic">${/\.png$/i.test(f) ? "▣" : /\.js$/i.test(f) ? "JS" : /\.orst$/i.test(f) ? "✦" : "◇"}</span>${esc(f)}${f !== "main.orb" ? `<button class="ren" data-ren="${esc(f)}" title="Renombrar">✎</button><button class="del" data-del="${esc(f)}" title="Eliminar">✕</button>` : ""}</div>`).join("");
 }
 $("#fileList").onclick = e => {
+  const rn = e.target.closest("[data-ren]");
+  if (rn) {
+    const from = rn.dataset.ren; stash();
+    const to = (prompt("Nuevo nombre de " + from + ":", from) || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!to || to === from) return;
+    if (to.includes("..") || to === "main.orb") return setStatus("Nombre no válido");
+    if (P.files.has(to)) return setStatus("Ya existe " + to);
+    P.files.set(to, P.files.get(from)); P.files.delete(from);
+    // Keep references in the code working (import "x.orb", image("assets/x.png")).
+    for (const [k, v] of P.files) if (typeof v === "string") P.files.set(k, v.split('"' + from + '"').join('"' + to + '"'));
+    if (active === from) active = to;
+    dirty = true; renderFiles(); openFile(active); runPreview(); setStatus(`Renombrado a ${to}`);
+    return;
+  }
   const d = e.target.closest("[data-del]");
   if (d) { if (confirm("¿Eliminar " + d.dataset.del + "?")) { P.files.delete(d.dataset.del); if (active === d.dataset.del) active = "main.orb"; dirty = true; renderFiles(); openFile(active); runPreview(); } return; }
   const f = e.target.closest("[data-f]"); if (f) { stash(); openFile(f.dataset.f); }
@@ -392,20 +500,24 @@ function syncMeta() { if (!P) return; for (const k of MK) P.meta[k] = $("#m-" + 
 MK.forEach(k => $("#m-" + k).addEventListener("input", () => { dirty = true; if (k === "name") { $("#pvTitle").textContent = $("#m-name").value; if (!$("#m-id").dataset.touched) $("#m-id").value = $("#m-name").value.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""); } if (k === "id") $("#m-id").dataset.touched = 1; }));
 
 // ─────────────── icon ───────────────
+// The app icon is a 256 × 256 PNG with smooth edges: OrbytOS scales it down to 24/48/64 px with area
+// filtering, so it never looks pixelated. Any image works (PNG, JPG, WebP, GIF, BMP, ICO, AVIF and SVG, which is
+// drawn as a vector at full size). The 16 × 16 grid is only for deliberate pixel art.
+const ICON_HD = 256;
 const SW = ["#2563eb", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#a855f7", "#ec4899", "#ffffff", "#111827", "#64748b", "#facc15", "transparent"];
 let pen = SW[7], px = new Array(256).fill("transparent");
+let iconHd = null;          // canvas/image of the high-resolution icon, or null when it is pixel art
+let iconSrcSize = 0;
 $("#sw").innerHTML = SW.map((c, i) => `<button data-c="${c}" title="${c}" style="background:${c === "transparent" ? "repeating-conic-gradient(#bbb 0 25%,#eee 0 50%) 0 0/8px 8px" : c}" class="${i === 7 ? "on" : ""}"></button>`).join("");
 $("#sw").onclick = e => { const b = e.target.closest("button"); if (!b) return; pen = b.dataset.c; [...$("#sw").children].forEach(x => x.classList.toggle("on", x === b)); };
 $("#pix").innerHTML = "<div></div>".repeat(256);
 let painting = false;
-$("#pix").addEventListener("mousedown", e => { painting = true; paint(e); });
+$("#pix").addEventListener("mousedown", e => { if (iconHd) return; painting = true; paint(e); });
 $("#pix").addEventListener("mouseover", e => painting && paint(e));
 window.addEventListener("mouseup", () => { if (painting) { painting = false; commitIcon(); } });
-function paint(e) { const i = [...$("#pix").children].indexOf(e.target); if (i < 0) return; iconHd = null; px[i] = pen; e.target.style.background = pen; drawIconPrev(); }
+function paint(e) { const i = [...$("#pix").children].indexOf(e.target); if (i < 0) return; px[i] = pen; e.target.style.background = pen; drawIconPrev(); }
 function drawPix() { [...$("#pix").children].forEach((d, i) => d.style.background = px[i]); drawIconPrev(); }
-// Icon: an imported image is kept in high resolution (iconHd); painting on the grid turns it into 16×16 pixel art.
-let iconHd = null;
-const ICON_HD = 256;
+$("#bPixEdit").onclick = () => { if (!confirm("El icono pasará a ser pixel art de 16 × 16 (se verá pixelado a propósito). ¿Seguir?")) return; iconHd = null; commitIcon(); drawPix(); };
 // High-quality downscale: halve step by step so big photos don't alias.
 function smoothScale(src, w, h) {
   let cur = src, cw = src.naturalWidth || src.width, ch = src.naturalHeight || src.height;
@@ -423,39 +535,83 @@ function pxFromImage(img) {
   for (let i = 0; i < 256; i++) px[i] = d[i * 4 + 3] < 20 ? "transparent" : `rgb(${d[i * 4]},${d[i * 4 + 1]},${d[i * 4 + 2]})`;
 }
 function drawIconPrev() {
-  const cv = $("#iconPrev"), c = cv.getContext("2d"); c.clearRect(0, 0, 128, 128);
-  if (iconHd) { c.drawImage(smoothScale(iconHd, 128, 128), 0, 0); return; }
-  px.forEach((col, i) => { if (col !== "transparent") { c.fillStyle = col; c.fillRect((i % 16) * 8, (i / 16 | 0) * 8, 8, 8); } });
+  const cv = $("#iconPrev"), c = cv.getContext("2d"), S = cv.width; c.clearRect(0, 0, S, S);
+  if (iconHd) c.drawImage(smoothScale(iconHd, S, S), 0, 0);
+  else { c.imageSmoothingEnabled = false; const k = S / 16; px.forEach((col, i) => { if (col !== "transparent") { c.fillStyle = col; c.fillRect(Math.floor((i % 16) * k), Math.floor((i / 16 | 0) * k), Math.ceil(k), Math.ceil(k)); } }); }
+  $("#pixLock").hidden = !iconHd;
+  $("#iconKind").textContent = iconHd ? "Alta resolución" : "Pixel art 16 × 16";
+  $("#iconDesc").textContent = iconHd ? `${ICON_HD} × ${ICON_HD} px, bordes suaves en Dock, Launchpad y Dolphin Store.` : "Se verá pixelado a propósito. Elige una imagen o crea un icono para alta resolución.";
 }
-function loadIcon() {
+const loadImg = src => new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ko(new Error("No se pudo leer la imagen")); i.src = src; });
+async function loadIcon() {
   const data = P.files.get("assets/icon.png"); px = new Array(256).fill("transparent"); iconHd = null;
-  if (!data) return drawPix();
-  const img = new Image(); img.onload = () => {
-    pxFromImage(img); iconHd = img.naturalWidth > 16 || img.naturalHeight > 16 ? img : null;
-    drawPix();
-  }; img.src = URL.createObjectURL(new Blob([data], { type: "image/png" }));
+  if (!data) { makeGeneratedIcon(defaultGlyph(), GRADS[0]); return; }   // new project: smooth default icon
+  try {
+    const img = await loadImg(URL.createObjectURL(new Blob([data], { type: "image/png" })));
+    pxFromImage(img); iconHd = img.naturalWidth > 16 || img.naturalHeight > 16 ? img : null; iconSrcSize = img.naturalWidth;
+  } catch (e) { setStatus("El icono no es una imagen válida"); }
+  drawPix();
 }
+async function ensureIcon() { if (P && !P.files.has("assets/icon.png")) await commitIcon(); }
 function commitIcon() {
   drawIconPrev();
   let out;
   if (iconHd) out = smoothScale(iconHd, ICON_HD, ICON_HD);
   else { out = document.createElement("canvas"); out.width = out.height = 16; const x = out.getContext("2d"); px.forEach((col, i) => { if (col !== "transparent") { x.fillStyle = col; x.fillRect(i % 16, i / 16 | 0, 1, 1); } }); }
-  out.toBlob(async b => { P.files.set("assets/icon.png", new Uint8Array(await b.arrayBuffer())); dirty = true; if (active === "assets/icon.png") openFile(active); }, "image/png"); }
+  return new Promise(res => out.toBlob(async b => { P.files.set("assets/icon.png", new Uint8Array(await b.arrayBuffer())); dirty = true; if (active === "assets/icon.png") openFile(active); renderFiles(); res(); }, "image/png"));
+}
+// Square, centred and NOT cropped (contain) on a 256 × 256 canvas. SVG is rasterised directly at 256 px.
+function squareIcon(img, isVector) {
+  const iw = img.naturalWidth || img.width || ICON_HD, ih = img.naturalHeight || img.height || ICON_HD;
+  const k = ICON_HD / Math.max(iw, ih), w = Math.max(1, Math.round(iw * k)), h = Math.max(1, Math.round(ih * k));
+  const sq = document.createElement("canvas"); sq.width = sq.height = ICON_HD;
+  const x = sq.getContext("2d"); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
+  x.drawImage(isVector || Math.max(iw, ih) < ICON_HD ? img : smoothScale(img, w, h), Math.round((ICON_HD - w) / 2), Math.round((ICON_HD - h) / 2), w, h);
+  return sq;
+}
 $("#bImport").onclick = () => $("#fImport").click();
-$("#fImport").onchange = () => { const f = $("#fImport").files[0]; if (!f) return; const img = new Image(); img.onload = () => {
+$("#fImport").onchange = async () => {
+  const f = $("#fImport").files[0]; $("#fImport").value = ""; if (!f) return;
+  const isSvg = /svg/i.test(f.type) || /\.svg$/i.test(f.name);
+  let img;
+  try { img = await loadImg(URL.createObjectURL(f)); } catch (e) { return setStatus("No se pudo leer " + f.name + " (¿es una imagen?)"); }
   const iw = img.naturalWidth, ih = img.naturalHeight;
-  if (iw <= 16 && ih <= 16) { iconHd = null; pxFromImage(img); drawPix(); commitIcon(); $("#fImport").value = ""; return; } // ya es pixel art
-  // Square, centred and NOT cropped (contain), at up to 256×256 with high-quality smoothing.
-  const side = Math.min(ICON_HD, Math.max(iw, ih)), k = side / Math.max(iw, ih);
-  const w = Math.max(1, Math.round(iw * k)), h = Math.max(1, Math.round(ih * k));
-  const sq = document.createElement("canvas"); sq.width = sq.height = side;
-  sq.getContext("2d").drawImage(smoothScale(img, w, h), Math.round((side - w) / 2), Math.round((side - h) / 2));
-  iconHd = sq; pxFromImage(sq); drawPix(); commitIcon(); $("#fImport").value = "";
-  setStatus(`Icono importado en alta resolución (${side} × ${side})`);
-}; img.src = URL.createObjectURL(f); };
+  if (!isSvg && iw <= 16 && ih <= 16) { iconHd = null; pxFromImage(img); drawPix(); await commitIcon(); return setStatus("Icono de pixel art importado (16 × 16)"); }
+  iconHd = squareIcon(img, isSvg); iconSrcSize = Math.max(iw, ih); pxFromImage(iconHd); drawPix(); await commitIcon();
+  setStatus(isSvg ? `Icono SVG dibujado a ${ICON_HD} × ${ICON_HD} sin perder calidad` : iconSrcSize < 128 ? `Icono importado (${iw} × ${ih}). Es pequeño: para máxima nitidez usa una imagen de 256 px o más.` : `Icono importado en alta resolución (${ICON_HD} × ${ICON_HD})`);
+};
+// Icon generator: emoji / letters on a gradient squircle, drawn as vectors at 256 px.
+const GRADS = [["#2563eb", "#0ea5e9"], ["#7c3aed", "#ec4899"], ["#059669", "#34d399"], ["#ea580c", "#facc15"], ["#dc2626", "#fb7185"], ["#0f172a", "#475569"], ["#0891b2", "#22d3ee"], ["#f8fafc", "#cbd5e1"]];
+const GLYPHS = ["★", "✓", "♪", "✎", "☀", "⚡", "♥", "☁", "📝", "🎮", "📷", "🧮", "🎨", "🛒", "⏱️", "💬"];
+let genGrad = GRADS[0], genGlyph = null;
+const defaultGlyph = () => ((P && (P.meta.name || P.name)) || "A").trim().charAt(0).toUpperCase() || "A";
+$("#genGrads").innerHTML = GRADS.map((g, i) => `<button data-g="${i}" class="${i ? "" : "on"}" style="background:linear-gradient(160deg,${g[0]},${g[1]})"></button>`).join("");
+$("#genGlyphs").innerHTML = GLYPHS.map(g => `<button data-y="${g}">${g}</button>`).join("");
+$("#bGenToggle").onclick = () => { $("#gen").hidden = !$("#gen").hidden; if (!$("#gen").hidden) $("#genText").value = genGlyph || defaultGlyph(); };
+$("#genGrads").onclick = e => { const b = e.target.closest("[data-g]"); if (!b) return; genGrad = GRADS[+b.dataset.g]; [...$("#genGrads").children].forEach(x => x.classList.toggle("on", x === b)); makeGeneratedIcon($("#genText").value || defaultGlyph(), genGrad); };
+$("#genGlyphs").onclick = e => { const b = e.target.closest("[data-y]"); if (!b) return; $("#genText").value = b.dataset.y; makeGeneratedIcon(b.dataset.y, genGrad); };
+$("#bGenApply").onclick = () => makeGeneratedIcon($("#genText").value || defaultGlyph(), genGrad);
+$("#genText").addEventListener("keydown", e => { if (e.key === "Enter") $("#bGenApply").click(); });
+function makeGeneratedIcon(glyph, grad) {
+  genGlyph = glyph = [...String(glyph).trim()].slice(0, 3).join("") || "A";
+  const S = ICON_HD, cv = document.createElement("canvas"); cv.width = cv.height = S;
+  const x = cv.getContext("2d"), r = S * 0.225, m = S * 0.04;
+  // superellipse-ish rounded square
+  x.beginPath(); x.moveTo(m + r, m); x.lineTo(S - m - r, m); x.quadraticCurveTo(S - m, m, S - m, m + r); x.lineTo(S - m, S - m - r); x.quadraticCurveTo(S - m, S - m, S - m - r, S - m);
+  x.lineTo(m + r, S - m); x.quadraticCurveTo(m, S - m, m, S - m - r); x.lineTo(m, m + r); x.quadraticCurveTo(m, m, m + r, m); x.closePath();
+  const g = x.createLinearGradient(0, 0, S * 0.35, S); g.addColorStop(0, grad[0]); g.addColorStop(1, grad[1]); x.fillStyle = g; x.fill();
+  const hl = x.createLinearGradient(0, 0, 0, S); hl.addColorStop(0, "rgba(255,255,255,.22)"); hl.addColorStop(.5, "rgba(255,255,255,0)"); x.fillStyle = hl; x.fill();
+  const light = grad === GRADS[7];
+  const size = glyph.length > 2 ? S * 0.34 : glyph.length > 1 && /^[\x20-\x7e]+$/.test(glyph) ? S * 0.42 : S * 0.52;
+  x.font = `700 ${size}px "Segoe UI Variable Display", "Segoe UI", "Segoe UI Emoji", "Apple Color Emoji", sans-serif`;
+  x.textAlign = "center"; x.textBaseline = "middle";
+  x.shadowColor = "rgba(0,0,0,.25)"; x.shadowBlur = S * 0.03; x.shadowOffsetY = S * 0.012;
+  x.fillStyle = light ? "#1e293b" : "#ffffff"; x.fillText(glyph, S / 2, S / 2 + S * 0.03);
+  iconHd = cv; pxFromImage(cv); drawPix(); commitIcon(); setStatus(`Icono creado (${S} × ${S}, sin pixelar)`);
+}
 
 // ─────────────── side panes ───────────────
-$("#seg").onclick = e => { const b = e.target.closest("button"); if (!b) return; [...$("#seg").children].forEach(x => x.classList.toggle("on", x === b)); document.querySelectorAll(".pane").forEach(p => p.classList.toggle("on", p.id === "p-" + b.dataset.p)); };
+$("#seg").onclick = e => { const b = e.target.closest("button"); if (!b) return; [...$("#seg").children].forEach(x => x.classList.toggle("on", x === b)); document.querySelectorAll(".pane").forEach(p => p.classList.toggle("on", p.id === "p-" + b.dataset.p)); if (b.dataset.p === "store") { syncMeta(); renderStore(); } };
 
 // ─────────────── RionAI ───────────────
 const CHIPS = ["Lista de la compra con SaveKit", "Temporizador Pomodoro", "Conversor de unidades", "Diario personal", "Calculadora de propinas", "Juego de adivinar el número"];
@@ -464,9 +620,10 @@ $("#chips").onclick = e => { const b = e.target.closest(".chip"); if (b) { $("#r
 $("#bRion").onclick = askRion;
 async function askRion() {
   const q = $("#rionIn").value.trim(); if (!q) return;
-  stash(); $("#bRion").disabled = true; $("#rionOut").textContent = "RionAI está escribiendo el código…";
+  const who = AI_NAMES[aiCfg.active] || "RionAI";
+  stash(); $("#bRion").disabled = true; $("#rionOut").textContent = `${who} está escribiendo el código…`;
   try {
-    const t = await api("/api/rion", { method: "POST", body: JSON.stringify({ sid: "craft-win-" + P.name, prompt: q, code: (P.files.get("main.orb") || "") + (typeof P.files.get("style.orst") === "string" ? "\n/*@orbytstyle (style.orst)\n" + P.files.get("style.orst") + "\n*/\n" : "") }) });
+    const t = await api("/api/ai/ask", { method: "POST", body: JSON.stringify({ sid: "craft-win-" + P.name, prompt: q, code: (P.files.get("main.orb") || "") + (typeof P.files.get("style.orst") === "string" ? "\n/*@orbytstyle (style.orst)\n" + P.files.get("style.orst") + "\n*/\n" : "") }) });
     const blocks = [...t.matchAll(/```([\w-]*)[ \t]*\n([\s\S]*?)```/g)];
     const isStyle = b => /^(orst|orbytstyle|css)$/i.test(b[1]);
     const m = blocks.find(b => !isStyle(b)); const st = blocks.find(isStyle);
@@ -474,7 +631,7 @@ async function askRion() {
     let rest = t; for (const b of blocks) rest = rest.replace(b[0], "");
     $("#rionOut").textContent = rest.trim() || (rionStyle ? "Código y diseño (.orst) listos." : "Código listo.");
     $("#bApply").disabled = !rionCode;
-    if (rionCode) setStatus("RionAI: código listo, pulsa Aplicar código");
+    if (rionCode) setStatus(`${who}: código listo, pulsa Aplicar código`);
   } catch (err) { $("#rionOut").textContent = err.message.replace(/^NO_LINK:\s*/, ""); if (/NO_LINK|Vuelve a vincular/.test(err.message)) refreshLink(); }
   $("#bRion").disabled = false;
 }
@@ -522,19 +679,256 @@ refreshLink();
 $("#bApply").onclick = () => {
   if (!rionCode) return; P.files.set("main.orb", rionCode);
   if (rionStyle) P.files.set("style.orst", rionStyle);
-  dirty = true; openFile("main.orb"); runPreview(); setStatus(rionStyle ? "Código y diseño (style.orst) de RionAI aplicados ✓" : "Código de RionAI aplicado ✓");
+  const who = AI_NAMES[aiCfg.active] || "RionAI";
+  dirty = true; openFile("main.orb"); runPreview(); setStatus(rionStyle ? `Código y diseño (style.orst) de ${who} aplicados ✓` : `Código de ${who} aplicado ✓`);
 };
+
+// ─────────────── proveedores de IA: RionAI o tu clave de OpenAI, Grok (xAI) o Anthropic ───────────────
+// Las claves se guardan cifradas por Craft (DPAPI de Windows) y nunca vuelven aquí: solo sus 4 últimas letras.
+const AI_NAMES = { rion: "RionAI", openai: "OpenAI", grok: "Grok", anthropic: "Claude" };
+const AI_INFO = {
+  openai: { name: "OpenAI", url: "https://platform.openai.com/api-keys", ph: "sk-…" },
+  grok: { name: "Grok (xAI)", url: "https://console.x.ai", ph: "xai-…" },
+  anthropic: { name: "Anthropic", url: "https://platform.claude.com/settings/keys", ph: "sk-ant-…" },
+};
+let aiCfg = { provider: "rion", active: "rion" }, aiView = "rion";
+async function loadAi() { try { aiCfg = JSON.parse(await api("/api/ai/config")); } catch (e) {} aiView = aiCfg.active; renderAi(); }
+function renderAi() {
+  document.querySelectorAll("#aiTabs button").forEach(b => { b.classList.toggle("on", b.dataset.ai === aiView); b.classList.toggle("use", b.dataset.ai === aiCfg.active); });
+  $("#aiRion").hidden = aiView !== "rion"; $("#aiOwn").hidden = aiView === "rion";
+  const who = AI_NAMES[aiCfg.active];
+  $("#bRion").textContent = `Crear con ${who}`;
+  $("#aiHint").textContent = `Describe tu app y ${who} escribirá el código OrbytScript.`;
+  if (aiView === "rion") return;
+  const info = AI_INFO[aiView], c = aiCfg[aiView] || {};
+  const has = !!c.key;
+  $("#keyBox").className = "rion-link" + (has ? " ok" : "");
+  $("#keyTxt").innerHTML = has
+    ? `<b>Clave de ${info.name} guardada</b> (…${esc(c.key)}), cifrada en este PC.` + (aiCfg.active === aiView ? "" : ` <a href="#" id="aiUse">Usar ${info.name}</a>`)
+    : `Pega tu clave de API de <b>${info.name}</b>. Consíguela en <a href="#" id="aiKeyUrl">${esc(info.url.replace("https://", ""))}</a>. Se guarda cifrada y solo se envía a ${info.name}.`;
+  $("#keyForm").hidden = has; $("#keyActions").hidden = !has; $("#keyIn").placeholder = info.ph; $("#keyIn").value = "";
+  $("#modelRow").hidden = !has;
+  if (has) fillModels(aiView);
+  const u = $("#aiUse"); if (u) u.onclick = e => { e.preventDefault(); useAi(aiView); };
+  const k = $("#aiKeyUrl"); if (k) k.onclick = e => { e.preventDefault(); api("/api/open-url?u=" + encodeURIComponent(info.url), { method: "POST" }); };
+}
+const modelCache = {};
+async function fillModels(p, fresh) {
+  const sel = $("#modelSel"), cur = (aiCfg[p] || {}).model || "";
+  const put = list => { if (aiView !== p) return; const all = list.includes(cur) || !cur ? list : [cur, ...list]; sel.innerHTML = all.map(m => `<option${m === cur ? " selected" : ""}>${esc(m)}</option>`).join(""); };
+  if (fresh) modelCache[p] = fresh;
+  if (modelCache[p]) return put(modelCache[p]);
+  put(cur ? [cur] : []);
+  try { modelCache[p] = (await api("/api/ai/models?p=" + p)).split("\n").filter(Boolean); put(modelCache[p]); } catch (e) { setStatus(e.message); }
+}
+async function useAi(p) {
+  try { aiCfg = JSON.parse(await api("/api/ai/config", { method: "POST", body: JSON.stringify({ provider: p }) })); setStatus(`IA: ahora usas ${AI_NAMES[p]}`); }
+  catch (e) { setStatus(e.message); }
+  renderAi();
+}
+$("#aiTabs").onclick = e => {
+  const b = e.target.closest("[data-ai]"); if (!b) return;
+  aiView = b.dataset.ai;
+  // Elegir una pestaña con la clave ya guardada (o RionAI) la pone en uso.
+  if (aiView === "rion" || (aiCfg[aiView] || {}).key) { if (aiCfg.active !== aiView) return useAi(aiView); }
+  renderAi();
+};
+$("#bKey").onclick = async () => {
+  const p = aiView, key = $("#keyIn").value.trim(); if (!key) return;
+  $("#bKey").disabled = true; $("#keyTxt").textContent = "Comprobando la clave…";
+  try {
+    const models = (await api("/api/ai/key", { method: "POST", body: JSON.stringify({ provider: p, key }) })).split("\n").filter(Boolean);
+    modelCache[p] = models; aiCfg = JSON.parse(await api("/api/ai/config"));
+    setStatus(`Clave de ${AI_INFO[p].name} guardada ✓ · ${models.length} modelos`);
+  } catch (e) { $("#keyIn").value = ""; setStatus(e.message); alert(e.message); }
+  $("#bKey").disabled = false; renderAi();
+};
+$("#keyIn").onkeydown = e => { if (e.key === "Enter") $("#bKey").click(); };
+$("#bKeyChange").onclick = () => { $("#keyForm").hidden = false; $("#keyActions").hidden = true; $("#keyIn").focus(); };
+$("#bKeyDel").onclick = async () => {
+  const p = aiView; if (!confirm(`¿Quitar tu clave de ${AI_INFO[p].name} de este PC?`)) return;
+  try { await api("/api/ai/key", { method: "POST", body: JSON.stringify({ provider: p, key: "" }) }); delete modelCache[p]; aiCfg = JSON.parse(await api("/api/ai/config")); setStatus("Clave quitada"); } catch (e) { setStatus(e.message); }
+  renderAi();
+};
+$("#modelSel").onchange = async () => {
+  try { aiCfg = JSON.parse(await api("/api/ai/config", { method: "POST", body: JSON.stringify({ for: aiView, model: $("#modelSel").value }) })); setStatus("Modelo: " + $("#modelSel").value); } catch (e) { setStatus(e.message); }
+};
+loadAi();
+
+// ─────────────── plantillas (las mismas que Craft en OrbytOS) ───────────────
+const TEMPLATES = [{"t": "Prueba AppVault (sandbox)", "c": "// AppVault: cada app está encerrada estrictamente en su bóveda.\n// No existen permisos para salir ni acceder a carpetas de otras apps.\nstate res = \"Pulsa un botón para probar el encierro\"\nstate bov = AppVault.container()\n\nui {\n    vstack {\n        title(\"Prueba AppVault\")\n        muted(\"Mi bóveda: \" + bov)\n        card(\"Siempre permitido\") {\n            button(\"Escribir en mi bóveda\", \"primary\") {\n                SaveKit.save(\"hola.txt\", \"dentro de la bóveda\")\n                res = \"Bóveda: \" + SaveKit.load(\"hola.txt\")\n            }\n        }\n        card(\"Bloqueado fuera de la bóveda\") {\n            button(\"Leer Documentos / Descargas\", \"danger\") {\n                res = \"Documentos: \" + str(FileKit.list(\"/Users/orbyt/Documents\"))\n            }\n            button(\"Abrir carpeta de otra app\", \"danger\") {\n                res = \"Otra app: \" + str(FileKit.list(\"/Users/orbyt/.appdata/terminal\"))\n            }\n            button(\"Leer contraseñas / /System\", \"danger\") {\n                res = \"/System: '\" + FileKit.read(\"/System/Kernel/boot.log\") + \"' (vacío = bloqueado)\"\n            }\n        }\n        text(res)\n        muted(AppVault.info())\n    }\n}\n"}, {"t": "Suite Kits (Save + Edit + Install)", "c": "// Suite completa: SaveKit (sin permiso salvo .orp), EditKit (1 permiso) y AppInstallKit\nstate tab = \"Save\"\nstate nota = SaveKit.get(\"nota\", \"Dato privado sin permisos\")\nstate archivo = \"/Users/orbyt/Documents/craft_edit.txt\"\nstate contenido = \"Editado directamente con EditKit.\"\nstate origen = \"pomodoro\"\nstate estado = \"Listo\"\n\nui {\n    vstack {\n        title(\"Suite OrbytKits\")\n        tabs(tab, \"Save\", \"Edit\", \"Instalar\")\n        if tab == \"Save\" {\n            badge(\"SaveKit: sin permiso (salvo .orp)\", \"green\")\n            input(nota, \"Texto guardado en appdata\")\n            hstack(6) {\n                button(\"Guardar\", \"primary\") {\n                    SaveKit.set(\"nota\", nota)\n                    estado = \"Guardado en SaveKit\"\n                    toast(\"SaveKit guardado\")\n                }\n                button(\"Probar .orp\", \"danger\") {\n                    SaveKit.save(\"test_pkg.orp\", \"bloqueado sin permiso\")\n                }\n            }\n            button(\"Test ConsoleKit block\", \"\") {\n                estado = ConsoleKit.run(\"kit - list\")\n            }\n        } else if tab == \"Edit\" {\n            if EditKit.allowed() {\n                badge(\"EditKit: permiso concedido\", \"green\")\n            } else {\n                badge(\"EditKit: pedirá permiso 1 vez\", \"amber\")\n            }\n            input(archivo, \"/Users/orbyt/Documents/archivo.txt\")\n            textarea(contenido, \"Contenido...\", 68)\n            hstack(6) {\n                button(\"Guardar EditKit\", \"primary\") {\n                    EditKit.write(archivo, contenido)\n                    estado = EditKit.last_path()\n                    toast(\"EditKit listo\")\n                }\n                button(\"Leer\", \"\") {\n                    contenido = EditKit.read(archivo)\n                }\n            }\n        } else {\n            muted(\"AppInstallKit pide confirmación al usuario\")\n            input(origen, \"pomodoro, ruta .orp o URL\")\n            hstack(6) {\n                button(\"Instalar\", \"primary\") {\n                    AppInstallKit.install(origen)\n                }\n                button(\"Paleta\", \"\") {\n                    AppInstallKit.install(\"palette\")\n                }\n            }\n            stat(\"Estado\", AppInstallKit.last_status())\n        }\n        muted(estado)\n    }\n}\n"}, {"t": "Notas Privadas (SaveKit)", "c": "// Notas privadas en /Users/orbyt/.appdata/ sin pedir permisos\nstate titulo = \"apunte.txt\"\nstate texto = \"Mis ideas rápidas...\"\nstate lista = SaveKit.list()\n\nui {\n    vstack {\n        title(\"Notas SaveKit\")\n        hstack(6) {\n            input(titulo, \"Nombre del archivo\")\n            button(\"Guardar\", \"primary\") {\n                SaveKit.save(titulo, texto)\n                lista = SaveKit.list()\n                toast(\"Guardado en SaveKit\")\n            }\n        }\n        textarea(texto, \"Escribe aquí...\", 96)\n        card(\"Guardados\") {\n            for f in lista {\n                list_item(f, \"Abrir nota\") {\n                    titulo = f\n                    texto = SaveKit.load(f)\n                }\n            }\n        }\n    }\n}\n"}, {"t": "Editor Directo (EditKit)", "c": "// EditKit crea y modifica archivos sin FileKit (1 permiso persistente)\nstate ruta = \"/Users/orbyt/Documents/nota_directa.txt\"\nstate texto = \"Creado sin abrir selector de archivos.\"\n\nui {\n    vstack {\n        title(\"Editor EditKit\")\n        input(ruta, \"/Users/orbyt/Documents/archivo.txt\")\n        textarea(texto, \"Contenido...\", 100)\n        hstack(6) {\n            button(\"Crear / Guardar\", \"primary\") {\n                EditKit.write(ruta, texto)\n                toast(\"Guardado con EditKit\")\n            }\n            button(\"Leer\", \"\") {\n                texto = EditKit.read(ruta)\n            }\n        }\n        muted(EditKit.last_error())\n    }\n}\n"}, {"t": "Instalador Seguro (AppInstallKit)", "c": "// Instala paquetes .orp mostrando '¿Quiere instalar esta app?'\nstate pkg_src = \"pomodoro\"\n\nui {\n    vstack {\n        title(\"Centro AppInstallKit\")\n        muted(\"Acepta ID oficial, ruta local o URL .orp\")\n        input(pkg_src, \"pomodoro, palette, counter, URL...\")\n        button(\"Solicitar instalación\", \"primary\") {\n            AppInstallKit.install(pkg_src)\n        }\n        grid(2, 6) {\n            button(\"Pomodoro\", \"\") { AppInstallKit.install(\"pomodoro\") }\n            button(\"Contador\", \"\") { AppInstallKit.install(\"counter\") }\n        }\n        stat(\"Estado\", AppInstallKit.last_status())\n    }\n}\n"}, {"t": "Panel RionAI + JavaKit", "c": "// Asistente RionKit + expresiones JS con JavaKit\nstate pregunta = \"Resume qué es OrbytOS en una línea\"\nstate respuesta = \"Pulsa Preguntar a RionAI\"\nstate expr = \"Math.pow(2, 10)\"\nstate js_res = JavaKit.eval(expr)\n\nui {\n    vstack {\n        title(\"RionAI + JavaKit\")\n        input(pregunta, \"Pregunta para RionAI...\")\n        button(\"Preguntar a RionAI\", \"primary\") {\n            respuesta = RionKit.ask(pregunta)\n        }\n        card(\"Respuesta\") {\n            text(respuesta)\n        }\n        input(expr, \"Expresión JS\")\n        hstack(6) {\n            button(\"Eval JS\", \"\") { js_res = JavaKit.eval(expr) }\n            stat(\"Resultado\", js_res)\n        }\n    }\n}\n"}, {"t": "AudioxKit + AppInfoKit", "c": "// Reproductor AudioxKit + Estado en vivo AppInfoKit\nstate ruta = \"/Users/orbyt/Music/Orbyt_Chime.wav\"\n\nui {\n    vstack {\n        title(\"AudioxKit + AppInfoKit\")\n        card(\"Estado de ventana (AppInfoKit)\") {\n            hstack(8) {\n                stat(\"Estado\", AppInfoKit.state())\n                stat(\"Abierta\", str(AppInfoKit.open()))\n                stat(\"Usuario en app\", str(AppInfoKit.focused()))\n            }\n            hstack(8) {\n                stat(\"Minimizada\", str(AppInfoKit.minimized()))\n                stat(\"Veces min.\", str(AppInfoKit.minimized_count()))\n                stat(\"Focos\", str(AppInfoKit.focus_count()))\n            }\n        }\n        card(\"Reproductor (AudioxKit)\") {\n            hstack(8) {\n                stat(\"Pista\", AudioxKit.track())\n                stat(\"Sonando\", str(AudioxKit.playing()))\n            }\n            input(ruta, \"Ruta .mp3 o .wav\")\n            hstack(8) {\n                button(\"Reproducir\", \"primary\") {\n                    AudioxKit.play(ruta)\n                }\n                button(\"Pausa / Seguir\", \"\") {\n                    AudioxKit.toggle()\n                }\n                button(\"Abrir Audiox\", \"\") {\n                    AudioxKit.open(ruta)\n                }\n                button(\"Tono\", \"\") {\n                    AudioxKit.tone(523, 180)\n                }\n            }\n            if AudioxKit.last_error() != \"\" {\n                muted(\"Error: \" + AudioxKit.last_error())\n            }\n        }\n    }\n}\n"}];
+$("#tplMenu").innerHTML = TEMPLATES.map((t, i) => `<button data-t="${i}">${esc(t.t)}</button>`).join("");
+$("#bTpl").onclick = e => { const m = $("#tplMenu"), r = e.currentTarget.getBoundingClientRect(); m.style.left = r.left + "px"; m.style.top = r.bottom + 4 + "px"; m.classList.toggle("on"); e.stopPropagation(); };
+document.addEventListener("click", e => { if (!e.target.closest("#tplMenu")) $("#tplMenu").classList.remove("on"); });
+$("#tplMenu").onclick = e => {
+  const b = e.target.closest("[data-t]"); if (!b) return; $("#tplMenu").classList.remove("on");
+  const t = TEMPLATES[+b.dataset.t];
+  if (!confirm(`¿Sustituir main.orb por la plantilla «${t.t}»? Puedes deshacerlo con Ctrl+Z en el editor.`)) return;
+  stash(); openFile("main.orb"); code.focus(); code.select(); document.execCommand("insertText", false, t.c);
+  dirty = true; runPreview(); setStatus(`Plantilla «${t.t}» aplicada`);
+};
+
+// ─────────────── OrbytAccount + Dolphin Store ───────────────
+// Inicia sesión en account.erikhub.com/?from=craftforwindows (Craft guarda la sesión en tu PC). Con ella publicas
+// en Dolphin Store con el mismo perfil de desarrollador que en OrbytOS y firmas apps con KeySign.
+const STORE_CATS = ["Utilidades", "Productividad", "Desarrollo", "Internet", "Multimedia", "Sistema", "Juegos", "Social"];
+let account = null, dev = null, devApps = [], storeTab = 0, editingRec = null, storeMsg = null, loginTimer = null;
+async function store(method, path, body) {
+  const r = await fetch(`/api/store?m=${method}&path=${encodeURIComponent(path)}`, { method: "POST", headers: { "X-Craft-Token": CRAFT_TOKEN }, body: body === undefined ? "" : JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401) { account = null; dev = null; renderStore(); refreshKs(); }
+  if (!r.ok) throw new Error(data.message || data.error || "Error " + r.status);
+  return data;
+}
+const pbq = s => String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+async function refreshAccount() {
+  const t = await api("/api/account").catch(() => "none");
+  const l = t.split("\n");
+  account = l[0] === "signed" ? { id: l[1], name: l[2], email: l[3], cert: l[4] } : null;
+  if (l[0] === "pending" && !loginTimer) pollLogin();
+  return account;
+}
+function pollLogin() {
+  clearInterval(loginTimer); const started = Date.now();
+  loginTimer = setInterval(async () => {
+    if (Date.now() - started > 15 * 60 * 1000) { clearInterval(loginTimer); loginTimer = null; return renderStore(); }
+    await refreshAccount();
+    if (account) { clearInterval(loginTimer); loginTimer = null; setStatus(`Sesión iniciada como ${account.name || account.email} ✓`); await loadDev(); refreshKs(); }
+  }, 2000);
+}
+async function loadDev() {
+  dev = null; devApps = [];
+  if (!account) return renderStore();
+  try {
+    const d = await store("GET", `/api/collections/store_developers/records?perPage=1&filter=${encodeURIComponent(`account_id='${pbq(account.id)}'`)}`);
+    dev = (d.items || [])[0] || null;
+    if (dev) await loadDevApps();
+    storeMsg = null;
+  } catch (e) { storeMsg = { err: true, t: e.message }; }
+  renderStore();
+}
+async function loadDevApps() {
+  const d = await store("GET", `/api/collections/store_apps/records?perPage=100&sort=-updated&fields=id,app_id,name,version,category,downloads,icon_b64,updated&filter=${encodeURIComponent(`developer_account_id='${pbq(account.id)}'`)}`);
+  devApps = d.items || [];
+}
+function renderStore() {
+  const box = $("#storeBox");
+  if (!P) { box.innerHTML = `<p class="st-note">Cargando proyecto…</p>`; return; } const note = storeMsg ? `<div class="st-note ${storeMsg.err ? "err" : "ok"}">${esc(storeMsg.t)}</div>` : "";
+  if (!account) {
+    const waiting = !!loginTimer;
+    box.innerHTML = `<div class="st-card"><b>Publica en Dolphin Store</b><p class="st-note">Inicia sesión con tu <b>OrbytAccount</b> para usar tu perfil de desarrollador de OrbytOS, publicar apps y firmarlas con KeySign.</p>
+      ${waiting ? `<p class="st-note">Se ha abierto <b>account.erikhub.com</b> en tu navegador. Acepta allí y vuelve a Craft…</p><button class="tb-btn" id="bAccCancel">Cancelar</button>` : `<button class="tb-btn primary" id="bAccIn" style="width:100%;justify-content:center">Iniciar sesión con OrbytAccount</button>`}</div>${note}`;
+    if (waiting) $("#bAccCancel").onclick = async () => { clearInterval(loginTimer); loginTimer = null; await api("/api/account/cancel", { method: "POST" }); renderStore(); };
+    else $("#bAccIn").onclick = async () => { await api("/api/account/login", { method: "POST" }); pollLogin(); renderStore(); };
+    return;
+  }
+  const me = `<div class="st-card st-me"><div class="av">${esc((account.name || account.email || "?").charAt(0).toUpperCase())}</div><div class="who"><b>${esc(account.name || "OrbytAccount")}</b>${esc(account.email)}</div><button class="tb-btn" id="bAccOut" title="Cerrar sesión">Salir</button></div>`;
+  if (!dev) {
+    box.innerHTML = me + `<div class="st-card form"><b>Cuenta de desarrollador</b><p class="st-note">Crea tu perfil de Dolphin Store (es el mismo que en Craft de OrbytOS).</p>
+      <label>Nombre de desarrollador</label><input type="text" id="dvName" maxlength="60" value="${esc(account.name)}">
+      <label>Bio</label><input type="text" id="dvBio" maxlength="300">
+      <label>Web</label><input type="text" id="dvWeb" maxlength="200" placeholder="https://">
+      <div style="display:flex;gap:6px;margin-top:10px"><button class="tb-btn primary" id="bDvCreate">Crear cuenta Dev</button><button class="tb-btn" id="bDvSync">Comprobar</button></div></div>${note}`;
+    $("#bDvSync").onclick = loadDev;
+    $("#bDvCreate").onclick = async () => {
+      const dev_name = $("#dvName").value.trim(); if (!dev_name) return setStatus("Escribe un nombre de desarrollador");
+      try { dev = await store("POST", "/api/collections/store_developers/records", { account_id: account.id, email: account.email, dev_name, bio: $("#dvBio").value.trim(), website: $("#dvWeb").value.trim(), verified: true });
+        storeMsg = { t: `Cuenta de desarrollador «${dev_name}» creada. Ya puedes publicar.` }; await loadDevApps(); renderStore(); }
+      catch (e) { storeMsg = { err: true, t: e.message }; renderStore(); }
+    };
+  } else {
+    const upd = editingRec ? devApps.find(a => a.id === editingRec) : devApps.find(a => a.app_id === sanitizeId(P ? P.meta.id || "" : ""));
+    const pub = `<div class="st-card form">
+      <div class="st-note" style="margin-top:0">${upd ? `Actualizarás <b>${esc(upd.name)}</b> (v${esc(upd.version)} → v${esc(P.meta.version || "1.0.0")}).` : `Nueva app: <b>${esc(P ? P.meta.name || P.name : "")}</b> v${esc(P ? P.meta.version || "1.0.0" : "")}`}</div>
+      <label>Categoría</label><select id="pbCat">${STORE_CATS.map(c => `<option ${c === (P && P.meta.category) ? "selected" : ""}>${c}</option>`).join("")}</select>
+      <label>Novedades / changelog</label><textarea class="field" id="pbLog" rows="3" style="width:100%" placeholder="¿Qué hay de nuevo?"></textarea>
+      <label class="chk"><input type="checkbox" id="pbSign" ${$("#ksAuto").checked ? "checked" : ""}> Firmar con KeySign</label>
+      <div style="display:flex;gap:6px;margin-top:10px"><button class="tb-btn green" id="bPubNow">${upd ? "Publicar actualización" : "Publicar en Dolphin Store"}</button>${editingRec ? `<button class="tb-btn" id="bPubNew">Nueva</button>` : ""}</div></div>`;
+    const mine = devApps.length ? devApps.map(a => `<div class="st-app">${a.icon_b64 ? `<img src="data:image/png;base64,${a.icon_b64}" alt="">` : `<div class="ph"></div>`}<div class="m"><b>${esc(a.name)}</b>v${esc(a.version)} · ${+a.downloads || 0} descargas</div><button data-upd="${esc(a.id)}">Actualizar</button><button class="d" data-del="${esc(a.id)}">Borrar</button></div>`).join("") : `<p class="st-note">Aún no has publicado ninguna app.</p>`;
+    box.innerHTML = me + `<div class="st-note" style="margin-top:-4px">Desarrollador: <b>${esc(dev.dev_name)}</b></div>
+      <div class="st-sub"><button data-s="0" class="${storeTab ? "" : "on"}">Publicar</button><button data-s="1" class="${storeTab ? "on" : ""}">Mis apps (${devApps.length})</button></div>
+      ${storeTab ? mine + `<button class="tb-btn" id="bDvRefresh">Actualizar lista</button>` : pub}${note}`;
+    box.querySelector(".st-sub").onclick = e => { const b = e.target.closest("[data-s]"); if (b) { storeTab = +b.dataset.s; renderStore(); } };
+    if (storeTab) {
+      $("#bDvRefresh").onclick = async () => { try { await loadDevApps(); storeMsg = null; } catch (e) { storeMsg = { err: true, t: e.message }; } renderStore(); };
+      box.querySelectorAll("[data-upd]").forEach(b => b.onclick = () => {
+        const a = devApps.find(x => x.id === b.dataset.upd);
+        if (a && sanitizeId(P.meta.id || "") !== a.app_id) { storeMsg = { err: true, t: `Abre el proyecto de «${a.name}» (identificador ${a.app_id}) para actualizarla.` }; return renderStore(); }
+        editingRec = b.dataset.upd; storeTab = 0; storeMsg = null; renderStore();
+      });
+      box.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+        const a = devApps.find(x => x.id === b.dataset.del); if (!a || !confirm(`¿Borrar «${a.name}» de Dolphin Store?`)) return;
+        try { await store("DELETE", `/api/collections/store_apps/records/${a.id}`); devApps = devApps.filter(x => x !== a); storeMsg = { t: `${a.name} borrada de Dolphin Store` }; }
+        catch (e) { storeMsg = { err: true, t: e.message }; }
+        renderStore();
+      });
+    } else {
+      $("#bPubNow").onclick = publishApp;
+      if ($("#bPubNew")) $("#bPubNew").onclick = () => { editingRec = null; renderStore(); };
+    }
+  }
+  $("#bAccOut").onclick = async () => { if (!confirm("¿Cerrar la sesión de OrbytAccount en Craft?")) return; await api("/api/account/logout", { method: "POST" }); account = dev = null; devApps = []; storeMsg = null; renderStore(); refreshKs(); };
+}
+const toB64 = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+async function publishApp() {
+  const btn = $("#bPubNow"); btn.disabled = true; btn.textContent = "Publicando…";
+  try {
+    if (!P.meta.name || !(P.meta.id || "").trim()) throw new Error("Pon nombre e identificador a la app (pestaña App).");
+    P.meta.category = $("#pbCat").value; $("#m-category").value = P.meta.category;
+    const b = await build({ sign: $("#pbSign").checked, store: true, author: dev.dev_name });
+    if (b.check) throw new Error("Bloqueada por AppCheck: " + b.check);
+    const icon = P.files.get("assets/icon.png");
+    const upd = editingRec ? devApps.find(a => a.id === editingRec) : devApps.find(a => a.app_id === b.id);
+    const body = { app_id: b.id, name: P.meta.name, version: P.meta.version || "1.0.0", category: P.meta.category || "Utilidades", description: P.meta.description || "",
+      changelog: $("#pbLog").value.trim() || "Versión publicada desde Craft para Windows.", developer_account_id: account.id, developer_name: dev.dev_name, developer_email: account.email,
+      icon_b64: icon instanceof Uint8Array ? toB64(icon) : "", orp_b64: toB64(b.bytes), size_bytes: b.size, appcheck_score: 0 };
+    if (upd) await store("PATCH", `/api/collections/store_apps/records/${upd.id}`, body);
+    else await store("POST", "/api/collections/store_apps/records", { ...body, downloads: 0 });
+    editingRec = null; await loadDevApps();
+    storeMsg = { t: `${P.meta.name} v${P.meta.version || "1.0.0"} publicada en Dolphin Store${b.cert ? " (firmada con KeySign)" : ""} ✓` };
+    setStatus(storeMsg.t);
+  } catch (e) { storeMsg = { err: true, t: "Error publicando: " + e.message }; setStatus(storeMsg.t); }
+  renderStore();
+}
+$("#bPublish").onclick = () => { document.querySelector('#seg [data-p="store"]').click(); };
+
+// KeySign status in the App tab
+function refreshKs() {
+  $("#ksInfo").innerHTML = account
+    ? `Firmarás como <b>${esc(account.name || account.email)}</b>.<div class="ks">Certificado ${esc(account.cert)} · Craft para Windows</div>`
+    : `Inicia sesión con tu OrbytAccount en la pestaña <b>Store</b> para firmar apps con KeySign.`;
+  $("#bSign").disabled = !account;
+  if (!account) $("#ksAuto").checked = false;
+}
+$("#ksAuto").checked = localStorage.getItem("craft.ksAuto") === "1";
+$("#ksAuto").onchange = () => { if ($("#ksAuto").checked && !account) { $("#ksAuto").checked = false; return setStatus("Inicia sesión con OrbytAccount (pestaña Store) para firmar"); } localStorage.setItem("craft.ksAuto", $("#ksAuto").checked ? "1" : "0"); };
+$("#bSign").onclick = async () => {
+  try { const b = await build({ sign: true }); setStatus(`KeySign: «${P.meta.name}» firmado (${b.cert}) → ${b.path}`); }
+  catch (e) { setStatus("KeySign: " + e.message); }
+};
+(async () => { await refreshAccount(); refreshKs(); renderStore(); if (account) loadDev(); })();
 
 // ─────────────── toolbar ───────────────
 $("#proj").onchange = () => openProject($("#proj").value);
 $("#bNew").onclick = async () => { const n = prompt("Nombre del nuevo proyecto:", "MiApp"); if (!n) return; if (dirty) await save(true); const real = await api("/api/new?p=" + encodeURIComponent(n), { method: "POST" }); await refreshList(real); openProject(real); };
 $("#bSave").onclick = () => save();
 $("#bFolder").onclick = () => api("/api/reveal?p=" + encodeURIComponent(P.name), { method: "POST" });
-async function build() {
-  stash(); const r = (await api("/api/build?p=" + encodeURIComponent(P.name), { method: "POST", body: buildPkg() })).split("\n"); dirty = false;
-  return { id: r[0], size: +r[1], path: r[2] };
+// Builds the final .orp in Rust (KeySign if requested, store=true → only installable from Dolphin Store).
+async function build(o = {}) {
+  stash(); await ensureIcon();
+  const sign = o.sign ?? $("#ksAuto").checked;
+  const q = new URLSearchParams({ p: P.name, sign: sign ? "1" : "0", store: o.store ? "1" : "0" });
+  if (o.author) q.set("author", o.author);
+  const r = await fetch("/api/package?" + q, { method: "POST", body: buildPkg(), headers: { "X-Craft-Token": CRAFT_TOKEN } });
+  if (!r.ok) throw new Error(await r.text());
+  const bytes = new Uint8Array(await r.arrayBuffer()); dirty = false;
+  const cert = r.headers.get("X-Orp-Cert") || "", check = decodeURIComponent(r.headers.get("X-Orp-Check") || "");
+  if (cert) $("#ksLast").textContent = `Última firma: ${P.meta.id || ""} · ${cert}`;
+  return { id: sanitizeId(P.meta.id || "mi_app"), size: bytes.length, bytes, path: decodeURIComponent(r.headers.get("X-Orp-Path") || ""), cert, check };
 }
-$("#bBuild").onclick = async () => { try { const b = await build(); setStatus(`Paquete creado: ${b.path} (${(b.size / 1024).toFixed(1)} KB)`); } catch (e) { setStatus("Error: " + e.message); } };
+const sanitizeId = s => s.trim().toLowerCase().replace(/ +/g, "_").replace(/[^a-z0-9_-]/g, "") || "mi_app";
+const checkTag = b => b.check ? ` · AppCheck: riesgo (${b.check})` : " · AppCheck: seguro";
+$("#bBuild").onclick = async () => { try { const b = await build(); setStatus(`Paquete creado${b.cert ? " y firmado con KeySign" : ""}: ${b.path} (${(b.size / 1024).toFixed(1)} KB)${checkTag(b)}`); } catch (e) { setStatus("Error: " + e.message); } };
 $("#bInstall").onclick = async () => {
   try { const b = await build(); const url = `http://10.0.2.2:8089/orp/${b.id}.orp`;
     $("#mText").innerHTML = `Paquete <b>${esc(b.id)}.orp</b> listo (${(b.size / 1024).toFixed(1)} KB). Mientras Craft esté abierto, OrbytOS puede descargarlo en:`;
@@ -544,7 +938,9 @@ $("#mCopy").onclick = () => { navigator.clipboard.writeText($("#mUrl").value); $
 $("#mOk").onclick = () => $("#modal").classList.remove("on");
 $("#mPkg").onclick = () => api("/api/reveal?what=pkg", { method: "POST" });
 setInterval(() => { if (dirty && P) save(true); }, 15000);
-window.addEventListener("beforeunload", () => { if (dirty && P) { stash(); navigator.sendBeacon("/api/save?p=" + encodeURIComponent(P.name), buildPkg()); } });
+// Ventana nativa (Craft instalado): al cerrar, la app llama a esto, espera a que se guarde y luego se cierra.
+window.craftBeforeClose = async () => { try { if (dirty && P) await save(true); } catch (e) {} if (window.ipc) window.ipc.postMessage("close"); };
+window.addEventListener("beforeunload", () => { if (dirty && P) { stash(); navigator.sendBeacon("/api/save?t=" + CRAFT_TOKEN + "&p=" + encodeURIComponent(P.name), buildPkg()); } });
 
 // ═════════════════ OrbytScript preview interpreter ═════════════════
 function lex(src) {

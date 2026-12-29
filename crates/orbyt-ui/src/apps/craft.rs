@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
-use orbyt_gfx::image::resize_rgba_smart as smart_resize;
+use orbyt_gfx::image::{decode_image, resize_rgba_smart as smart_resize};
 use orbyt_gfx::png::{decode_png, encode_png_rgba, resize_rgba_nearest};
 use orbyt_gfx::shapes::{fill_rounded_rect, stroke_rounded_rect};
 use orbyt_gfx::{Canvas, Color, Rect};
@@ -17,11 +17,14 @@ use orbyt_kernel::fs;
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
 use orbyt_kernel::persist;
 
+use crate::account;
 use crate::apps::dolphin;
 use crate::apps::AppAction;
 use crate::file_picker::{FilePickerModal, PickerResult};
+use crate::notifications::{self, NotifKind};
 use crate::orbytscript::OrbytRuntime;
 use crate::orp::{self, OrpPackage};
+use crate::pocketbase::{self, json_escape, json_obj_raw, pb_filter_escape, COL_APPS, COL_DEVELOPERS};
 use crate::rion;
 use crate::theme::{Theme, ThemeMode};
 
@@ -93,7 +96,9 @@ ui {
             hstack(6) {
                 button("FileKit", "secondary") { FileKit.pick(archivo) }
                 button("PassKit", "secondary") { PassKit.auth(pass_ok, "Verificar identidad") }
-                button("Dolphin .orp", "primary") { archivo = DolphinKit.download("pomodoro") }
+                button("NotifKit", "primary") {
+                    NotificationKit.send("Hola desde Craft", "Notificación nativa enviada", "success")
+                }
             }
             hstack(6) {
                 button("Consola", "secondary") { cmd_out = ConsoleKit.run("uname") }
@@ -222,7 +227,41 @@ const AI_CHIPS: [(&str, &str); 4] = [
     ("Dashboard Kits", "Crea un panel completo con tabs, SaveKit, EditKit y AppInstallKit"),
 ];
 
-const CRAFT_TEMPLATES: [(&str, &str); 6] = [
+const CRAFT_TEMPLATES: [(&str, &str); 7] = [
+    (
+        "Prueba AppVault (sandbox)",
+        r#"// AppVault: cada app está encerrada estrictamente en su bóveda.
+// No existen permisos para salir ni acceder a carpetas de otras apps.
+state res = "Pulsa un botón para probar el encierro"
+state bov = AppVault.container()
+
+ui {
+    vstack {
+        title("Prueba AppVault")
+        muted("Mi bóveda: " + bov)
+        card("Siempre permitido") {
+            button("Escribir en mi bóveda", "primary") {
+                SaveKit.save("hola.txt", "dentro de la bóveda")
+                res = "Bóveda: " + SaveKit.load("hola.txt")
+            }
+        }
+        card("Bloqueado fuera de la bóveda") {
+            button("Leer Documentos / Descargas", "danger") {
+                res = "Documentos: " + str(FileKit.list("/Users/orbyt/Documents"))
+            }
+            button("Abrir carpeta de otra app", "danger") {
+                res = "Otra app: " + str(FileKit.list("/Users/orbyt/.appdata/terminal"))
+            }
+            button("Leer contraseñas / /System", "danger") {
+                res = "/System: '" + FileKit.read("/System/Kernel/boot.log") + "' (vacío = bloqueado)"
+            }
+        }
+        text(res)
+        muted(AppVault.info())
+    }
+}
+"#,
+    ),
     (
         "Suite Kits (Save + Edit + Install)",
         r#"// Suite completa: SaveKit (sin permiso salvo .orp), EditKit (1 permiso) y AppInstallKit
@@ -450,6 +489,7 @@ enum SidebarTab {
     AppMeta,
     Icon,
     Ai,
+    Store,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -459,6 +499,39 @@ enum FocusArea {
     Meta(usize),
     Rename,
     AiPrompt,
+    AiKey,
+    DevField(usize), // 0=dev_name, 1=dev_bio, 2=dev_web, 3=changelog
+}
+
+#[derive(Clone)]
+struct DevProfile {
+    account_id: String,
+    email: String,
+    dev_name: String,
+}
+
+#[derive(Clone)]
+struct DevPublishedApp {
+    record_id: String,
+    app_id: String,
+    name: String,
+    version: String,
+    category: String,
+    downloads: u64,
+}
+
+#[derive(Clone, Copy)]
+enum StoreHit {
+    OpenAccountSettings,
+    DevInput(usize),
+    CreateDevAccount,
+    RefreshDev,
+    SubTab(u8), // 0=Publish, 1=MyApps
+    CycleCategory,
+    PublishNow,
+    EditMyApp(usize),
+    DeleteMyApp(usize),
+    ClearUpdateTarget,
 }
 
 pub struct CraftApp {
@@ -477,6 +550,8 @@ pub struct CraftApp {
     cursor_line: usize,
     cursor_col: usize,
     scroll_line: usize,
+    undo_stack: Vec<(Vec<String>, usize, usize)>,
+    redo_stack: Vec<(Vec<String>, usize, usize)>,
     sidebar_tab: SidebarTab,
     focus: FocusArea,
     icon_pixels: Vec<u8>, // 16x16x4 RGBA
@@ -495,10 +570,31 @@ pub struct CraftApp {
     ai_reply: String,
     ai_generated_code: Option<String>,
     ai_pending: Option<String>,
+    /// IA tab: provider being looked at (see `crate::ai::PROVIDERS`), key being typed, key to check
+    /// and save on the next tick, and the account's models for one provider (model button cycles them).
+    ai_view: &'static str,
+    ai_key_input: String,
+    ai_key_pending: Option<(&'static str, String)>,
+    ai_models: (&'static str, Vec<String>),
+    ai_armed: bool,
     ai_session_id: u64,
     template_idx: usize,
     /// Prompt handed over to RionAI (Craft has no AI of its own: RionAI builds the app).
     rion_request: Option<String>,
+    sign_with_keysign: bool,
+    // Dolphin Store Developer Hub
+    dev_profile: Option<DevProfile>,
+    dev_apps: Vec<DevPublishedApp>,
+    dev_checked_for_id: String,
+    dev_subtab: u8, // 0 = Publicar, 1 = Mis apps
+    dev_name_input: String,
+    dev_bio_input: String,
+    dev_web_input: String,
+    pub_changelog: String,
+    pub_editing_record_id: Option<String>,
+    pub_appcheck_note: String,
+    pub_appcheck_ok: bool,
+    store_hits: Cell<Vec<(Rect, StoreHit)>>,
 }
 
 impl CraftApp {
@@ -517,6 +613,8 @@ impl CraftApp {
             cursor_line: 0,
             cursor_col: 0,
             scroll_line: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             sidebar_tab: SidebarTab::Files,
             focus: FocusArea::Editor,
             icon_pixels: Self::default_icon_rgba(),
@@ -535,16 +633,39 @@ impl CraftApp {
             ai_reply: String::from("Describe tu app y RionAI la creará aquí en Craft."),
             ai_generated_code: None,
             ai_pending: None,
+            ai_view: crate::ai::active(),
+            ai_key_input: String::new(),
+            ai_key_pending: None,
+            ai_models: ("", Vec::new()),
+            ai_armed: false,
             ai_session_id: orbyt_kernel::timer::uptime_ms().max(1),
             template_idx: 0,
             rion_request: None,
+            sign_with_keysign: false,
+            dev_profile: None,
+            dev_apps: Vec::new(),
+            dev_checked_for_id: String::new(),
+            dev_subtab: 0,
+            dev_name_input: String::new(),
+            dev_bio_input: String::new(),
+            dev_web_input: String::new(),
+            pub_changelog: String::from("Mejoras generales y correcciones."),
+            pub_editing_record_id: None,
+            pub_appcheck_note: String::new(),
+            pub_appcheck_ok: true,
+            store_hits: Cell::new(Vec::new()),
         };
         app.init_or_load_project();
+        if option_env!("ORBYT_AI_SELFTEST").is_some() {
+            app.sidebar_tab = SidebarTab::Ai;
+            app.ai_view = crate::ai::active();
+            app.ai_reply = String::from("Autoprueba: clave falsa de Anthropic guardada.");
+        }
         app
     }
 
     pub fn is_busy(&self) -> bool {
-        self.ai_pending.is_some()
+        self.ai_pending.is_some() || self.ai_key_pending.is_some()
     }
 
     pub fn set_window_info(&self, info: crate::orbytscript::AppWindowInfo) {
@@ -552,46 +673,70 @@ impl CraftApp {
     }
 
     pub fn tick(&mut self) -> bool {
+        // The network calls block: let one frame paint the "working…" state first.
+        if (self.ai_pending.is_some() || self.ai_key_pending.is_some()) && !self.ai_armed {
+            self.ai_armed = true;
+            return true;
+        }
+        self.ai_armed = false;
+        if let Some((id, key)) = self.ai_key_pending.take() {
+            let p = crate::ai::provider(id).map(|p| p.name).unwrap_or("");
+            match crate::ai::save_key(id, &key) {
+                Ok(models) => {
+                    self.ai_models = (id, models);
+                    self.ai_reply = format!("Clave de {} guardada. Ya puedes crear apps con {}.", p, crate::ai::label(id));
+                    self.status_msg = format!("IA: ahora usas {} ({})", crate::ai::label(id), crate::ai::model_for(id));
+                }
+                Err(e) => {
+                    self.ai_reply = e;
+                    self.status_msg = String::from("IA: no se pudo guardar la clave");
+                }
+            }
+            return true;
+        }
         if let Some(prompt) = self.ai_pending.take() {
+            let who = crate::ai::label(crate::ai::active());
             let current = self.lines.join("\n");
             let (reply, code_opt) = rion::ask_craft(self.ai_session_id, &prompt, &current);
             self.ai_reply = reply;
             if let Some(code) = code_opt {
                 self.ai_generated_code = Some(code);
-                self.status_msg = String::from("RionAI Craft: código listo (pulsa Aplicar código)");
+                self.status_msg = format!("{}: código listo (pulsa Aplicar código)", who);
             } else {
-                self.status_msg = String::from("RionAI Craft: respuesta recibida");
+                self.status_msg = format!("{}: respuesta recibida", who);
             }
             return true;
         }
         false
     }
 
-    fn toolbar_rects(rect: Rect) -> (Rect, Rect, Rect, Rect, Rect) {
-        let b_inst = Rect::new(rect.right() - 92, rect.y + 6, 82, 26);
-        let b_pack = Rect::new(b_inst.x - 122, rect.y + 6, 114, 26);
-        let b_run = Rect::new(b_pack.x - 86, rect.y + 6, 78, 26);
-        let b_tpl = Rect::new(b_run.x - 96, rect.y + 6, 88, 26);
-        let b_new = Rect::new(b_tpl.x - 98, rect.y + 6, 90, 26);
-        (b_new, b_tpl, b_run, b_pack, b_inst)
+    fn toolbar_rects(rect: Rect) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
+        let b_inst = Rect::new(rect.right() - 78, rect.y + 6, 68, 26);
+        let b_pub = Rect::new(b_inst.x - 80, rect.y + 6, 74, 26);
+        let b_pack = Rect::new(b_pub.x - 102, rect.y + 6, 96, 26);
+        let b_run = Rect::new(b_pack.x - 78, rect.y + 6, 72, 26);
+        let b_tpl = Rect::new(b_run.x - 84, rect.y + 6, 78, 26);
+        let b_new = Rect::new(b_tpl.x - 88, rect.y + 6, 82, 26);
+        (b_new, b_tpl, b_run, b_pack, b_pub, b_inst)
     }
 
-    fn sidebar_tab_rects(rect: Rect) -> [(SidebarTab, &'static str, Rect); 4] {
+    fn sidebar_tab_rects(rect: Rect) -> [(SidebarTab, &'static str, Rect); 5] {
         let body_y = rect.y + TB_H + 1;
         let x0 = rect.x + 6;
         let y0 = body_y + 8;
         [
-            (SidebarTab::Files, "Archivos", Rect::new(x0, y0, 64, 24)),
-            (SidebarTab::AppMeta, "App", Rect::new(x0 + 68, y0, 44, 24)),
-            (SidebarTab::Icon, "Icono", Rect::new(x0 + 116, y0, 52, 24)),
-            (SidebarTab::Ai, "IA", Rect::new(x0 + 172, y0, 48, 24)),
+            (SidebarTab::Files, "Archivos", Rect::new(x0, y0, 56, 24)),
+            (SidebarTab::AppMeta, "App", Rect::new(x0 + 59, y0, 34, 24)),
+            (SidebarTab::Icon, "Icono", Rect::new(x0 + 96, y0, 42, 24)),
+            (SidebarTab::Ai, "IA", Rect::new(x0 + 141, y0, 26, 24)),
+            (SidebarTab::Store, "Store", Rect::new(x0 + 170, y0, 46, 24)),
         ]
     }
 
     fn ai_panel_rects(rect: Rect, body_y: i32, body_h: i32) -> ([Rect; 4], Rect, Rect, Rect, Rect) {
         let sb_content_y = body_y + 40;
         let cw = (SB_W - 22) / 2;
-        let cy0 = sb_content_y + 24;
+        let cy0 = sb_content_y + 102;
         let chips = [
             Rect::new(rect.x + 8, cy0, cw, 22),
             Rect::new(rect.x + 14 + cw, cy0, cw, 22),
@@ -609,12 +754,89 @@ impl CraftApp {
         (chips, prompt_r, gen_r, apply_r, reply_r)
     }
 
-    /// Craft does not generate code itself: the request goes to RionAI, which then
-    /// creates the project here (see `create_project_from_rion`).
+    /// IA tab header: provider buttons (RionAI, OpenAI, Grok, Claude), key field + its button, model button.
+    fn ai_provider_rects(rect: Rect, body_y: i32) -> ([Rect; 4], Rect, Rect, Rect) {
+        let y = body_y + 40 + 22;
+        let pw = (SB_W - 16 - 9) / 4;
+        let tabs = [0, 1, 2, 3].map(|i| Rect::new(rect.x + 8 + i * (pw + 3), y, pw, 22));
+        let key_btn = Rect::new(rect.x + SB_W - 8 - 58, y + 28, 58, 24);
+        let key_r = Rect::new(rect.x + 8, y + 28, key_btn.x - rect.x - 8 - 6, 24);
+        let model_r = Rect::new(rect.x + 8, y + 56, SB_W - 16, 20);
+        (tabs, key_r, key_btn, model_r)
+    }
+
+    /// Click on a provider button: one with a saved key (or RionAI) is put in use straight away.
+    fn ai_select_provider(&mut self, id: &'static str) {
+        self.ai_view = id;
+        self.ai_key_input.clear();
+        if id == "rion" || crate::ai::key_hint(id).is_some() {
+            if crate::ai::set_active(id).is_ok() {
+                self.status_msg = format!("IA: ahora usas {}", crate::ai::label(id));
+            }
+            self.focus = FocusArea::AiPrompt;
+        } else {
+            let p = crate::ai::provider(id).map(|p| p.name).unwrap_or("");
+            self.ai_reply = format!(
+                "Escribe o pega (Ctrl+V) tu clave de API de {} y pulsa Guardar. Se comprueba con {} y solo se envía a {}.",
+                p, p, p
+            );
+            self.focus = FocusArea::AiKey;
+        }
+    }
+
+    fn ai_save_key(&mut self) {
+        let key = self.ai_key_input.trim();
+        if key.is_empty() || self.ai_view == "rion" {
+            return;
+        }
+        self.ai_key_pending = Some((self.ai_view, String::from(key)));
+        self.ai_key_input.clear();
+        self.ai_reply = String::from("Comprobando la clave...");
+        self.focus = FocusArea::AiPrompt;
+    }
+
+    /// Model button: moves to the next model of the account (fetched the first time).
+    fn ai_next_model(&mut self) {
+        let id = self.ai_view;
+        if crate::ai::key_hint(id).is_none() {
+            return;
+        }
+        if self.ai_models.0 != id || self.ai_models.1.is_empty() {
+            match crate::ai::models(id) {
+                Ok(m) => self.ai_models = (id, m),
+                Err(e) => {
+                    self.ai_reply = e;
+                    return;
+                }
+            }
+        }
+        let list = &self.ai_models.1;
+        if list.is_empty() {
+            return;
+        }
+        let cur = crate::ai::model_for(id);
+        let next = list.iter().position(|m| *m == cur).map(|i| (i + 1) % list.len()).unwrap_or(0);
+        let m = list[next].clone();
+        crate::ai::set_model(id, &m);
+        self.status_msg = format!("IA: modelo {}", m);
+    }
+
+    /// RionAI builds the app from its own panel (see `create_project_from_rion`); with your own key
+    /// for OpenAI, Grok or Anthropic, Craft asks that API here and offers "Aplicar código".
     fn start_ai_generate(&mut self) {
         let q = self.ai_input.trim();
         if q.is_empty() {
             self.ai_reply = String::from("Escribe primero qué app quieres crear.");
+            return;
+        }
+        let active = crate::ai::active();
+        if active != "rion" {
+            if self.ai_pending.is_some() {
+                return;
+            }
+            self.ai_pending = Some(String::from(q));
+            self.ai_reply = format!("{} está escribiendo el código ({})...", crate::ai::label(active), crate::ai::model_for(active));
+            self.status_msg = format!("{} está creando la app...", crate::ai::label(active));
             return;
         }
         self.rion_request = Some(format!("Crea una app en Craft llamada {}: {}", self.app_name, q));
@@ -699,6 +921,8 @@ impl CraftApp {
         self.cursor_line = 0;
         self.cursor_col = 0;
         self.scroll_line = 0;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.flush_active_file();
     }
 
@@ -739,7 +963,8 @@ impl CraftApp {
             let _ = fs::write_file(&main_p, STARTER_MAIN.as_bytes());
             let _ = fs::write_file(&format!("{}/helpers.orb", dir), STARTER_HELPERS.as_bytes());
             let _ = fs::write_file(&format!("{}/script.js", dir), STARTER_JS.as_bytes());
-            let icon_png = encode_png_rgba(16, 16, &self.icon_pixels);
+            // Smooth 128 × 128 default icon: it never looks pixelated in the Dock or Launchpad.
+            let icon_png = default_icon_png_hd();
             let _ = fs::write_file(&format!("{}/assets/icon.png", dir), &icon_png);
         }
 
@@ -801,7 +1026,63 @@ impl CraftApp {
             self.cursor_line = 0;
             self.cursor_col = 0;
             self.scroll_line = 0;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
         }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 48 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.lines.clone(), self.cursor_line, self.cursor_col));
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        if self.active_file.to_ascii_lowercase().ends_with(".png") {
+            return;
+        }
+        let Some((lines, cl, cc)) = self.undo_stack.pop() else {
+            self.status_msg = String::from("Nada que deshacer");
+            return;
+        };
+        if self.redo_stack.len() >= 48 {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push((self.lines.clone(), self.cursor_line, self.cursor_col));
+        self.lines = lines;
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = cl.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = cc.min(self.lines[self.cursor_line].chars().count());
+        self.scroll_line = self.scroll_line.min(self.cursor_line);
+        self.status_msg = String::from("Deshacer");
+        self.flush_active_file();
+    }
+
+    fn redo(&mut self) {
+        if self.active_file.to_ascii_lowercase().ends_with(".png") {
+            return;
+        }
+        let Some((lines, cl, cc)) = self.redo_stack.pop() else {
+            self.status_msg = String::from("Nada que rehacer");
+            return;
+        };
+        if self.undo_stack.len() >= 48 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.lines.clone(), self.cursor_line, self.cursor_col));
+        self.lines = lines;
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_line = cl.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = cc.min(self.lines[self.cursor_line].chars().count());
+        self.scroll_line = self.scroll_line.min(self.cursor_line);
+        self.status_msg = String::from("Rehacer");
+        self.flush_active_file();
     }
 
     fn flush_active_file(&mut self) {
@@ -888,34 +1169,52 @@ impl CraftApp {
         self.status_msg = format!("Renombrado a {}", final_rel);
     }
 
+    /// Imports any image OrbytOS can read (PNG, JPG, GIF, BMP, WebP). As the app icon it becomes a square
+    /// PNG (centred, never stretched) of up to 128 × 128, downscaled with area filtering so it stays smooth;
+    /// tiny images (≤ 16 px) are kept as pixel art. Other assets are stored as PNG.
     fn import_fs_png(&mut self, src_path: &str, as_app_icon: bool) {
         let Ok(bytes) = fs::read_file(src_path) else {
             self.status_msg = format!("No se pudo leer {}", src_path);
             return;
         };
-        let Ok(dec) = decode_png(&bytes) else {
-            self.status_msg = format!("PNG invalido: {}", src_path);
+        let Ok(dec) = decode_image(&bytes) else {
+            self.status_msg = format!("Imagen no válida (PNG, JPG, GIF, BMP o WebP): {}", src_path);
             return;
         };
+        let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
         let _ = fs::mkdir(&format!("{}/assets", self.project_dir()));
         if as_app_icon {
-            // The PNG is kept at full resolution; the 16x16 grid is only an editable preview.
-            self.icon_pixels = smart_resize(&dec.rgba, dec.width, dec.height, 16, 16);
-            self.icon_prev48 = if dec.width > 16 || dec.height > 16 {
-                Some(smart_resize(&dec.rgba, dec.width, dec.height, 48, 48))
+            let (png, w, h, rgba) = if dec.width <= 16 && dec.height <= 16 {
+                let png = if is_png { bytes.clone() } else { encode_png_rgba(dec.width, dec.height, &dec.rgba) };
+                (png, dec.width, dec.height, dec.rgba.clone())
+            } else if is_png && dec.width == dec.height && dec.width <= ICON_HD {
+                (bytes.clone(), dec.width, dec.height, dec.rgba.clone())
             } else {
-                None
+                let side = dec.width.max(dec.height).min(ICON_HD);
+                let sq = square_contain(&dec.rgba, dec.width, dec.height, side);
+                (encode_png_rgba(side, side, &sq), side, side, sq)
             };
-            let _ = fs::write_file(&format!("{}/assets/icon.png", self.project_dir()), &bytes);
-            self.files.insert(String::from("assets/icon.png"), bytes);
-            self.status_msg = format!("Icono importado desde {}", src_path);
+            self.icon_pixels = smart_resize(&rgba, w, h, 16, 16);
+            self.icon_prev48 = if w > 16 || h > 16 { Some(smart_resize(&rgba, w, h, 48, 48)) } else { None };
+            let _ = fs::write_file(&format!("{}/assets/icon.png", self.project_dir()), &png);
+            self.files.insert(String::from("assets/icon.png"), png);
+            self.status_msg = if w > 16 {
+                format!("Icono importado en alta resolución ({} × {}) desde {}", w, h, src_path)
+            } else {
+                format!("Icono de pixel art importado desde {}", src_path)
+            };
         } else {
             let leaf = src_path.rsplit('/').next().unwrap_or("imagen.png");
-            let rel = format!("assets/{}", leaf);
-            let _ = fs::write_file(&format!("{}/{}", self.project_dir(), rel), &bytes);
-            self.files.insert(rel.clone(), bytes);
+            let (rel, data) = if is_png {
+                (format!("assets/{}", leaf), bytes)
+            } else {
+                let stem = leaf.rsplit_once('.').map(|(a, _)| a).unwrap_or(leaf);
+                (format!("assets/{}.png", stem), encode_png_rgba(dec.width, dec.height, &dec.rgba))
+            };
+            let _ = fs::write_file(&format!("{}/{}", self.project_dir(), rel), &data);
+            self.files.insert(rel.clone(), data);
             self.active_file = rel.clone();
-            self.status_msg = format!("PNG importado en {}", rel);
+            self.status_msg = format!("Imagen importada en {}", rel);
         }
         self.reload_runtime();
         persist::mark_dirty();
@@ -935,19 +1234,43 @@ impl CraftApp {
 
     fn package_orp(&mut self, also_install: bool) {
         self.flush_active_file();
-        let pkg = self.build_package();
-        let bytes = orp::encode_orp(&pkg);
+        let mut pkg = self.build_package();
         let proj_orp = format!("{}/{}.orp", self.project_dir(), pkg.id);
         let dl_orp = format!("{}/{}.orp", dolphin::DOWNLOADS_DIR, pkg.id);
+        let mut signed_tag = "";
+        if self.sign_with_keysign {
+            match crate::keysign::sign_package(&mut pkg, &dl_orp) {
+                Ok(_) => signed_tag = " (Firmado con KeySign)",
+                Err(e) => {
+                    self.status_msg = format!("KeySign: {}", e);
+                    return;
+                }
+            }
+        }
+        let bytes = orp::encode_orp(&pkg);
         let _ = fs::write_file(&proj_orp, &bytes);
         let _ = fs::mkdir(dolphin::DOWNLOADS_DIR);
         let _ = fs::write_file(&dl_orp, &bytes);
+
+        let report = crate::appcheck::inspect_package(&pkg);
+        let ac_tag = match report.verdict {
+            crate::appcheck::Verdict::Trusted | crate::appcheck::Verdict::UnverifiedClean => {
+                format!(" • AppCheck: Seguro ({}%)", report.malware_score)
+            }
+            crate::appcheck::Verdict::Suspicious | crate::appcheck::Verdict::Malware => {
+                format!(
+                    " • AppCheck: Riesgo {}% ({})",
+                    report.malware_score,
+                    report.threat_family.short_label()
+                )
+            }
+        };
 
         if also_install {
             match orp::install_orp_bytes(&bytes) {
                 Ok((inst, _, _)) => {
                     persist::mark_dirty();
-                    self.status_msg = format!("Instalado {} ({} B) -> Launchpad!", inst, bytes.len());
+                    self.status_msg = format!("Instalado {} ({} B){}{} -> Launchpad!", inst, bytes.len(), signed_tag, ac_tag);
                 }
                 Err(e) => {
                     self.status_msg = format!("Error instalando .orp: {}", e);
@@ -955,7 +1278,33 @@ impl CraftApp {
             }
         } else {
             persist::mark_dirty();
-            self.status_msg = format!("Empaquetado {} ({} B)", dl_orp, bytes.len());
+            self.status_msg = format!("Empaquetado {} ({} B){}{}", dl_orp, bytes.len(), signed_tag, ac_tag);
+        }
+    }
+
+    fn sign_current_project(&mut self) {
+        self.flush_active_file();
+        let mut pkg = self.build_package();
+        let proj_orp = format!("{}/{}.orp", self.project_dir(), pkg.id);
+        let dl_orp = format!("{}/{}.orp", dolphin::DOWNLOADS_DIR, pkg.id);
+        match crate::keysign::sign_package(&mut pkg, &dl_orp) {
+            Ok(rec) => {
+                let bytes = orp::encode_orp(&pkg);
+                let _ = fs::write_file(&proj_orp, &bytes);
+                let _ = fs::mkdir(dolphin::DOWNLOADS_DIR);
+                let _ = fs::write_file(&dl_orp, &bytes);
+                let app_dest = format!("{}/{}.orp", orp::APPS_DIR, pkg.id);
+                if fs::exists(&app_dest) {
+                    let _ = fs::write_file(&app_dest, &bytes);
+                    orp::rescan_applications();
+                }
+                persist::mark_dirty();
+                let h_short = &rec.sha256[..12.min(rec.sha256.len())];
+                self.status_msg = format!("KeySign: '{}' firmado ({} • {}...)", rec.name, rec.cert_id, h_short);
+            }
+            Err(e) => {
+                self.status_msg = format!("KeySign error: {}", e);
+            }
         }
     }
 
@@ -1035,7 +1384,7 @@ impl CraftApp {
                     "math" | "sys" | "fs" | "str" | "list" | "console" | "Math" | "document" | "JSON" | "Array" | "Object"
                     | "FileKit" | "SystemKit" | "ControlKit" | "CameraKit" | "MicroKit" | "DolphinKit"
                     | "PassKit" | "AccountKit" | "ConsoleKit" | "JavaKit" | "EditKit" | "SaveKit" | "AppInstallKit"
-                    | "AudioxKit" | "AppInfoKit"
+                    | "AudioxKit" | "AppInfoKit" | "NotificationKit" | "EmojiKit" | "ZipKit"
                     | "ClipboardKit" | "NetKit" | "RionKit"
                     | "len" | "int" | "push" | "pop" | "remove" | "slice" | "clear" | "map" | "filter" | "reduce" | "forEach" | "join" | "alert"
                     | "contains" | "upper" | "lower" | "trim" | "log" | "toast" => Color::rgb(250, 204, 21),
@@ -1072,28 +1421,31 @@ impl CraftApp {
         canvas.fill_rect(rect.x, rect.y + tb_h, rect.w, 1, theme.divider);
 
         // Top toolbar
-        let (b_new, b_tpl, b_run, b_pack, b_inst) = Self::toolbar_rects(rect);
+        let (b_new, b_tpl, b_run, b_pack, b_pub, b_inst) = Self::toolbar_rects(rect);
         let hdr = format!("Craft Studio  •  {}", self.app_name);
         let hdr_w = (b_new.x - (rect.x + 14) - 8).max(60);
         draw_text_clipped(canvas, rect.x + 14, rect.y + 10, hdr_w, &hdr, FontStyle::Ui14Bold, theme.text_primary);
 
         fill_rounded_rect(canvas, b_new.x, b_new.y, b_new.w, b_new.h, 6, theme.window_bg);
         stroke_rounded_rect(canvas, b_new.x, b_new.y, b_new.w, b_new.h, 6, theme.divider);
-        draw_text(canvas, b_new.x + 9, b_new.y + 6, "+ Proyecto", FontStyle::Ui12, theme.text_primary);
+        draw_text(canvas, b_new.x + 7, b_new.y + 6, "+ Proyecto", FontStyle::Ui12, theme.text_primary);
 
         fill_rounded_rect(canvas, b_tpl.x, b_tpl.y, b_tpl.w, b_tpl.h, 6, theme.window_bg);
         stroke_rounded_rect(canvas, b_tpl.x, b_tpl.y, b_tpl.w, b_tpl.h, 6, theme.divider);
-        draw_text(canvas, b_tpl.x + 11, b_tpl.y + 6, "Plantillas", FontStyle::Ui12, theme.text_primary);
+        draw_text(canvas, b_tpl.x + 8, b_tpl.y + 6, "Plantillas", FontStyle::Ui12, theme.text_primary);
 
         fill_rounded_rect(canvas, b_run.x, b_run.y, b_run.w, b_run.h, 6, Color::rgb(22, 163, 74));
-        draw_text(canvas, b_run.x + 12, b_run.y + 6, "> Probar", FontStyle::Ui12, Color::WHITE);
+        draw_text(canvas, b_run.x + 10, b_run.y + 6, "> Probar", FontStyle::Ui12, Color::WHITE);
 
         fill_rounded_rect(canvas, b_pack.x, b_pack.y, b_pack.w, b_pack.h, 6, theme.window_bg);
         stroke_rounded_rect(canvas, b_pack.x, b_pack.y, b_pack.w, b_pack.h, 6, theme.accent);
-        draw_text(canvas, b_pack.x + 8, b_pack.y + 6, "Empaquetar .orp", FontStyle::Ui12, theme.accent);
+        draw_text(canvas, b_pack.x + 10, b_pack.y + 6, "Empaquetar", FontStyle::Ui12, theme.accent);
+
+        fill_rounded_rect(canvas, b_pub.x, b_pub.y, b_pub.w, b_pub.h, 6, Color::rgb(14, 116, 244));
+        draw_text(canvas, b_pub.x + 12, b_pub.y + 6, "Publicar", FontStyle::Ui12, Color::WHITE);
 
         fill_rounded_rect(canvas, b_inst.x, b_inst.y, b_inst.w, b_inst.h, 6, theme.accent);
-        draw_text(canvas, b_inst.x + 16, b_inst.y + 6, "Instalar", FontStyle::Ui12, Color::WHITE);
+        draw_text(canvas, b_inst.x + 11, b_inst.y + 6, "Instalar", FontStyle::Ui12, Color::WHITE);
 
         // Main regions
         let body_y = rect.y + tb_h + 1;
@@ -1210,7 +1562,7 @@ impl CraftApp {
                     let iy = list_y + i as i32 * 24;
                     let active = *fname == self.active_file;
                     if active {
-                        fill_rounded_rect(canvas, rect.x + 8, iy, sb_w - 16, 22, 5, theme.accent.with_alpha(55));
+                        crate::liquidkit::select(canvas, "craft.files", crate::liquidkit::id_of(fname), orbyt_gfx::Rect::new(rect.x + 8, iy, sb_w - 16, 22), 5, theme.accent.with_alpha(55));
                     }
                     draw_text_clipped(
                         canvas,
@@ -1241,6 +1593,42 @@ impl CraftApp {
                     stroke_rounded_rect(canvas, box_r.x, box_r.y, box_r.w, box_r.h, 5, if foc { theme.accent } else { theme.divider });
                     draw_text_clipped(canvas, box_r.x + 8, box_r.y + 4, box_r.w - 16, val, FontStyle::Ui12, theme.text_primary);
                 }
+                let ky = sb_content_y + 6 * 44 + 8;
+                draw_text(canvas, rect.x + 10, ky, "KeySign (OrbytAccount):", FontStyle::Ui12, theme.text_secondary);
+                let chk_r = Rect::new(rect.x + 10, ky + 16, sb_w - 20, 24);
+                fill_rounded_rect(canvas, chk_r.x, chk_r.y, chk_r.w, chk_r.h, 5, theme.surface_elevated);
+                stroke_rounded_rect(
+                    canvas,
+                    chk_r.x,
+                    chk_r.y,
+                    chk_r.w,
+                    chk_r.h,
+                    5,
+                    if self.sign_with_keysign { Color::rgb(34, 197, 94) } else { theme.divider },
+                );
+                let dot_col = if self.sign_with_keysign { Color::rgb(74, 222, 128) } else { theme.text_muted };
+                fill_rounded_rect(canvas, chk_r.x + 8, chk_r.y + 7, 10, 10, 3, dot_col);
+                draw_text_clipped(
+                    canvas,
+                    chk_r.x + 24,
+                    chk_r.y + 5,
+                    chk_r.w - 30,
+                    "Firmar al empaquetar",
+                    FontStyle::Ui12,
+                    theme.text_primary,
+                );
+                let sign_r = Rect::new(rect.x + 10, ky + 46, sb_w - 20, 26);
+                fill_rounded_rect(canvas, sign_r.x, sign_r.y, sign_r.w, sign_r.h, 6, theme.accent.with_alpha(32));
+                stroke_rounded_rect(canvas, sign_r.x, sign_r.y, sign_r.w, sign_r.h, 6, theme.accent);
+                let slw = measure_text("Firmar .orp ahora", FontStyle::Ui12).0;
+                draw_text(
+                    canvas,
+                    sign_r.x + ((sign_r.w - slw) / 2).max(4),
+                    sign_r.y + 6,
+                    "Firmar .orp ahora",
+                    FontStyle::Ui12,
+                    theme.accent,
+                );
             }
             SidebarTab::Icon => {
                 draw_text(canvas, rect.x + 10, sb_content_y, "Dibuja icono (16x16):", FontStyle::Ui12, theme.text_secondary);
@@ -1288,16 +1676,74 @@ impl CraftApp {
                 let imp_btn = Rect::new(rect.x + 72, imp_y + 12, sb_w - 84, 24);
                 fill_rounded_rect(canvas, imp_btn.x, imp_btn.y, imp_btn.w, imp_btn.h, 5, theme.surface_elevated);
                 stroke_rounded_rect(canvas, imp_btn.x, imp_btn.y, imp_btn.w, imp_btn.h, 5, theme.accent);
-                draw_text(canvas, imp_btn.x + 14, imp_btn.y + 5, "Subir .png", FontStyle::Ui12, theme.accent);
+                draw_text(canvas, imp_btn.x + 14, imp_btn.y + 5, "Elegir imagen", FontStyle::Ui12, theme.accent);
             }
             SidebarTab::Ai => {
-                draw_text(canvas, rect.x + 10, sb_content_y, "RionAI Craft", FontStyle::Ui14Bold, theme.text_primary);
-                let online = rion::is_linked();
-                let (st_lbl, st_col) = if online {
+                let active = crate::ai::active();
+                draw_text(canvas, rect.x + 10, sb_content_y, "IA de Craft", FontStyle::Ui14Bold, theme.text_primary);
+                let online = if active == "rion" { rion::is_linked() } else { true };
+                let (st_lbl, st_col) = if self.is_busy() {
+                    ("Trabajando...", theme.accent)
+                } else if online {
                     ("En línea", Color::rgb(34, 197, 94))
                 } else {
                     ("Local", Color::rgb(245, 158, 11))
                 };
+
+                // Provider buttons, then the key / status row and the model button.
+                let (ptabs, key_r, key_btn, model_r) = Self::ai_provider_rects(rect, body_y);
+                fill_rounded_rect(canvas, rect.x + 6, ptabs[0].y - 2, SB_W - 12, 26, 7, theme.surface_elevated.with_alpha(160));
+                for (i, id) in crate::ai::PROVIDERS.iter().enumerate() {
+                    let tr = ptabs[i];
+                    let on = *id == self.ai_view;
+                    if on {
+                        fill_rounded_rect(canvas, tr.x, tr.y, tr.w, tr.h, 6, theme.window_bg);
+                        stroke_rounded_rect(canvas, tr.x, tr.y, tr.w, tr.h, 6, theme.divider);
+                    }
+                    let lbl = crate::ai::label(id);
+                    let lw = measure_text(lbl, FontStyle::Ui12).0;
+                    let col = if on { theme.text_primary } else { theme.text_secondary };
+                    draw_text_clipped(canvas, tr.x + ((tr.w - lw) / 2).max(2), tr.y + 4, tr.w - 4, lbl, FontStyle::Ui12, col);
+                    if *id == active {
+                        orbyt_gfx::shapes::fill_circle_aa(canvas, tr.right() - 5, tr.y + 5, 3, Color::rgb(34, 197, 94));
+                    }
+                }
+                if self.ai_view == "rion" {
+                    let msg = if rion::is_linked() { "RionAI vinculada: crea la app desde su panel." } else { "Vincula RionAI en su panel (arriba a la derecha)." };
+                    draw_text_clipped(canvas, key_r.x + 2, key_r.y + 5, SB_W - 20, msg, FontStyle::Ui12, theme.text_secondary);
+                    draw_text_clipped(canvas, model_r.x + 2, model_r.y + 3, SB_W - 20, "O usa tu clave de OpenAI, Grok o Claude.", FontStyle::Ui12, theme.text_muted);
+                } else if let Some(hint) = crate::ai::key_hint(self.ai_view) {
+                    let p = crate::ai::provider(self.ai_view).map(|p| p.name).unwrap_or("");
+                    draw_text_clipped(canvas, key_r.x + 2, key_r.y + 5, key_r.w - 2, &format!("Clave de {} ...{}", p, hint), FontStyle::Ui12, theme.text_secondary);
+                    fill_rounded_rect(canvas, key_btn.x, key_btn.y, key_btn.w, key_btn.h, 6, theme.surface_elevated);
+                    stroke_rounded_rect(canvas, key_btn.x, key_btn.y, key_btn.w, key_btn.h, 6, theme.divider);
+                    draw_text(canvas, key_btn.x + 10, key_btn.y + 5, "Quitar", FontStyle::Ui12, Color::rgb(220, 38, 38));
+                    fill_rounded_rect(canvas, model_r.x, model_r.y, model_r.w, model_r.h, 5, theme.surface_elevated);
+                    stroke_rounded_rect(canvas, model_r.x, model_r.y, model_r.w, model_r.h, 5, theme.divider);
+                    let ml = format!("Modelo: {}  >", crate::ai::model_for(self.ai_view));
+                    draw_text_clipped(canvas, model_r.x + 7, model_r.y + 3, model_r.w - 12, &ml, FontStyle::Ui12, theme.text_primary);
+                } else {
+                    let kf = self.focus == FocusArea::AiKey;
+                    fill_rounded_rect(canvas, key_r.x, key_r.y, key_r.w, key_r.h, 6, theme.surface_elevated);
+                    stroke_rounded_rect(canvas, key_r.x, key_r.y, key_r.w, key_r.h, 6, if kf { theme.accent } else { theme.divider });
+                    if self.ai_key_input.is_empty() && !kf {
+                        draw_text_clipped(canvas, key_r.x + 7, key_r.y + 5, key_r.w - 12, "Clave de API", FontStyle::Ui12, theme.text_muted);
+                    } else {
+                        // Never drawn in clear: one dot per character (the last 12 at most).
+                        let n = self.ai_key_input.chars().count().min(14);
+                        let dots: String = core::iter::repeat('•').take(n).collect();
+                        draw_text_clipped(canvas, key_r.x + 7, key_r.y + 5, key_r.w - 12, &dots, FontStyle::Ui12, theme.text_primary);
+                        if kf && blink_on {
+                            let cw = measure_text(&dots, FontStyle::Ui12).0.min(key_r.w - 14);
+                            canvas.fill_rect(key_r.x + 8 + cw, key_r.y + 5, 2, 14, theme.accent);
+                        }
+                    }
+                    fill_rounded_rect(canvas, key_btn.x, key_btn.y, key_btn.w, key_btn.h, 6, theme.accent);
+                    let gl = if self.ai_key_pending.is_some() { "..." } else { "Guardar" };
+                    let gw = measure_text(gl, FontStyle::Ui12).0;
+                    draw_text(canvas, key_btn.x + (key_btn.w - gw) / 2, key_btn.y + 5, gl, FontStyle::Ui12, Color::WHITE);
+                    draw_text_clipped(canvas, model_r.x + 2, model_r.y + 3, SB_W - 20, "Se guarda en este equipo (CoreVault la cifra).", FontStyle::Ui12, theme.text_muted);
+                }
                 let bw = measure_text(st_lbl, FontStyle::Ui12).0 + 12;
                 let bx = rect.x + sb_w - bw - 8;
                 fill_rounded_rect(canvas, bx, sb_content_y - 1, bw, 18, 9, st_col.with_alpha(45));
@@ -1355,7 +1801,8 @@ impl CraftApp {
                 }
 
                 fill_rounded_rect(canvas, gen_r.x, gen_r.y, gen_r.w, gen_r.h, 6, theme.accent);
-                let gen_lbl = if self.rion_request.is_some() { "Enviando..." } else { "Con RionAI" };
+                let gen_lbl = if self.rion_request.is_some() || self.ai_pending.is_some() { String::from("Enviando...") } else { format!("Con {}", crate::ai::label(active)) };
+                let gen_lbl = gen_lbl.as_str();
                 let gw = measure_text(gen_lbl, FontStyle::Ui12).0;
                 draw_text(canvas, gen_r.x + (gen_r.w - gw) / 2, gen_r.y + 6, gen_lbl, FontStyle::Ui12, Color::WHITE);
 
@@ -1405,6 +1852,9 @@ impl CraftApp {
                 if !cur_r.is_empty() && row_i < max_rlines {
                     draw_text_clipped(canvas, reply_r.x + 7, reply_r.y + 6 + row_i as i32 * 16, rw, &cur_r, FontStyle::Ui12, theme.text_secondary);
                 }
+            }
+            SidebarTab::Store => {
+                self.render_store_sidebar(canvas, rect, sb_content_y, body_y + body_h, theme);
             }
         }
 
@@ -1538,7 +1988,7 @@ impl CraftApp {
         let pv_w = PV_W;
         let foot_h = FOOT_H;
 
-        let (b_new, b_tpl, b_run, b_pack, b_inst) = Self::toolbar_rects(rect);
+        let (b_new, b_tpl, b_run, b_pack, b_pub, b_inst) = Self::toolbar_rects(rect);
 
         if b_new.contains(mx, my) {
             self.counter += 1;
@@ -1562,6 +2012,14 @@ impl CraftApp {
             self.package_orp(false);
             return AppAction::None;
         }
+        if b_pub.contains(mx, my) {
+            self.sidebar_tab = SidebarTab::Store;
+            self.sync_dev_account();
+            if self.dev_profile.is_some() {
+                self.dev_subtab = 0;
+            }
+            return AppAction::None;
+        }
         if b_inst.contains(mx, my) {
             self.package_orp(true);
             return AppAction::None;
@@ -1582,6 +2040,8 @@ impl CraftApp {
                     self.png_picker = None;
                     if t == SidebarTab::Ai {
                         self.focus = FocusArea::AiPrompt;
+                    } else if t == SidebarTab::Store {
+                        self.sync_dev_account();
                     }
                     return AppAction::None;
                 }
@@ -1656,7 +2116,7 @@ impl CraftApp {
                         self.renaming = false;
                         self.png_picker = Some((
                             false,
-                            FilePickerModal::new("Importar PNG al proyecto", "/Users/orbyt", ".png"),
+                            FilePickerModal::new("Importar imagen al proyecto", "/Users/orbyt", IMAGE_FILTER),
                         ));
                         return AppAction::None;
                     }
@@ -1705,6 +2165,20 @@ impl CraftApp {
                             return AppAction::None;
                         }
                     }
+                    let ky = sb_content_y + 6 * 44 + 8;
+                    if Rect::new(rect.x + 10, ky + 16, sb_w - 20, 24).contains(mx, my) {
+                        self.sign_with_keysign = !self.sign_with_keysign;
+                        self.status_msg = if self.sign_with_keysign {
+                            String::from("KeySign activado: se firmarán los paquetes .orp con OrbytOS")
+                        } else {
+                            String::from("KeySign desactivado al empaquetar")
+                        };
+                        return AppAction::None;
+                    }
+                    if Rect::new(rect.x + 10, ky + 46, sb_w - 20, 26).contains(mx, my) {
+                        self.sign_current_project();
+                        return AppAction::None;
+                    }
                 }
                 SidebarTab::Icon => {
                     let gx = rect.x + (sb_w - 144) / 2;
@@ -1732,12 +2206,41 @@ impl CraftApp {
                     if Rect::new(rect.x + 72, imp_y + 12, sb_w - 84, 24).contains(mx, my) {
                         self.png_picker = Some((
                             true,
-                            FilePickerModal::new("Elegir icono PNG", "/Users/orbyt", ".png"),
+                            FilePickerModal::new("Elegir icono (PNG, JPG, WebP…)", "/Users/orbyt", IMAGE_FILTER),
                         ));
                         return AppAction::None;
                     }
                 }
                 SidebarTab::Ai => {
+                    let (ptabs, key_r, key_btn, model_r) = Self::ai_provider_rects(rect, body_y);
+                    for (i, id) in crate::ai::PROVIDERS.iter().enumerate() {
+                        if ptabs[i].contains(mx, my) {
+                            self.ai_select_provider(id);
+                            return AppAction::None;
+                        }
+                    }
+                    if self.ai_view != "rion" && !self.is_busy() {
+                        let has_key = crate::ai::key_hint(self.ai_view).is_some();
+                        if key_btn.contains(mx, my) {
+                            if has_key {
+                                crate::ai::remove_key(self.ai_view);
+                                self.ai_models = ("", Vec::new());
+                                self.ai_reply = String::from("Clave quitada de este equipo. Craft vuelve a usar RionAI.");
+                                self.focus = FocusArea::AiKey;
+                            } else {
+                                self.ai_save_key();
+                            }
+                            return AppAction::None;
+                        }
+                        if !has_key && key_r.contains(mx, my) {
+                            self.focus = FocusArea::AiKey;
+                            return AppAction::None;
+                        }
+                        if has_key && model_r.contains(mx, my) {
+                            self.ai_next_model();
+                            return AppAction::None;
+                        }
+                    }
                     let (chips, prompt_r, gen_r, apply_r, _) = Self::ai_panel_rects(rect, body_y, body_h);
                     for (i, (_, full_prompt)) in AI_CHIPS.iter().enumerate() {
                         if chips[i].contains(mx, my) {
@@ -1759,6 +2262,9 @@ impl CraftApp {
                         self.apply_ai_code();
                         return AppAction::None;
                     }
+                }
+                SidebarTab::Store => {
+                    return self.on_store_mouse_down(mx, my);
                 }
             }
             return AppAction::None;
@@ -1805,7 +2311,7 @@ impl CraftApp {
     }
 
     pub fn copy_to_clipboard(&self) {
-        if !self.sel_all {
+        if !self.sel_all || self.focus == FocusArea::AiKey {
             return;
         }
         if self.focus == FocusArea::AiPrompt {
@@ -1828,7 +2334,7 @@ impl CraftApp {
     }
 
     pub fn cut_to_clipboard(&mut self) {
-        if !core::mem::replace(&mut self.sel_all, false) {
+        if !core::mem::replace(&mut self.sel_all, false) || self.focus == FocusArea::AiKey {
             return;
         }
         if self.focus == FocusArea::AiPrompt {
@@ -1840,6 +2346,7 @@ impl CraftApp {
             return;
         }
         crate::clipboard::set_text(&self.lines.join("\n"));
+        self.push_undo();
         self.lines.clear();
         self.lines.push(String::new());
         self.cursor_line = 0;
@@ -1853,21 +2360,15 @@ impl CraftApp {
         if clip.is_empty() {
             return;
         }
-        if core::mem::replace(&mut self.sel_all, false) {
-            // pasting over a selection replaces it
-            match self.focus {
-                FocusArea::AiPrompt => self.ai_input.clear(),
-                FocusArea::Meta(_) => {}
-                _ => {
-                    self.lines.clear();
-                    self.lines.push(String::new());
-                    self.cursor_line = 0;
-                    self.cursor_col = 0;
-                    self.scroll_line = 0;
-                }
-            }
+        let sel_was_all = core::mem::replace(&mut self.sel_all, false);
+        if self.focus == FocusArea::AiKey {
+            self.ai_key_input = clip.trim().chars().filter(|c| c.is_ascii_graphic()).take(400).collect();
+            return;
         }
         if self.focus == FocusArea::AiPrompt {
+            if sel_was_all {
+                self.ai_input.clear();
+            }
             for ch in clip.chars().filter(|c| !c.is_control()) {
                 if self.ai_input.len() >= 220 {
                     break;
@@ -1893,6 +2394,14 @@ impl CraftApp {
                 target.push(ch);
             }
             return;
+        }
+        self.push_undo();
+        if sel_was_all {
+            self.lines.clear();
+            self.lines.push(String::new());
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+            self.scroll_line = 0;
         }
         if self.lines.is_empty() {
             self.lines.push(String::new());
@@ -1949,6 +2458,29 @@ impl CraftApp {
             let mut rt = self.runtime.borrow_mut();
             rt.on_key(key);
             return rt.take_action();
+        }
+        if self.focus == FocusArea::AiKey {
+            // API key field: typing and pasting only (never copied back out).
+            if key.ctrl && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+                let clip = crate::clipboard::get_text();
+                self.ai_key_input = clip.trim().chars().filter(|c| c.is_ascii_graphic()).take(400).collect();
+                return AppAction::None;
+            }
+            match key.code {
+                KeyCode::Enter => self.ai_save_key(),
+                KeyCode::Escape => {
+                    self.ai_key_input.clear();
+                    self.focus = FocusArea::AiPrompt;
+                }
+                KeyCode::Backspace => {
+                    self.ai_key_input.pop();
+                }
+                KeyCode::Char(c) if !key.ctrl && !key.alt && c.is_ascii_graphic() && self.ai_key_input.len() < 400 => {
+                    self.ai_key_input.push(c);
+                }
+                _ => {}
+            }
+            return AppAction::None;
         }
         if self.focus == FocusArea::AiPrompt {
             if key.ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
@@ -2034,11 +2566,41 @@ impl CraftApp {
             }
             return AppAction::None;
         }
+        if let FocusArea::DevField(idx) = self.focus {
+            let max_l = if idx == 1 || idx == 3 { 140 } else { 48 };
+            let target = match idx {
+                0 => &mut self.dev_name_input,
+                1 => &mut self.dev_bio_input,
+                2 => &mut self.dev_web_input,
+                _ => &mut self.pub_changelog,
+            };
+            match key.code {
+                KeyCode::Backspace => {
+                    target.pop();
+                }
+                KeyCode::Char(c) if !key.ctrl && !key.alt && !c.is_control() && target.len() < max_l => {
+                    target.push(c);
+                }
+                _ => {}
+            }
+            return AppAction::None;
+        }
 
         let mut edited = false;
         let line_len = |s: &str| s.chars().count();
         let byte_idx = |s: &str, ch: usize| s.char_indices().nth(ch).map(|(i, _)| i).unwrap_or(s.len());
 
+        if key.ctrl && !key.shift && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z')) {
+            self.undo();
+            return AppAction::None;
+        }
+        if key.ctrl
+            && (matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'))
+                || (key.shift && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z'))))
+        {
+            self.redo();
+            return AppAction::None;
+        }
         if key.ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
             self.copy_to_clipboard();
             return AppAction::None;
@@ -2085,12 +2647,14 @@ impl CraftApp {
             KeyCode::Home => self.cursor_col = 0,
             KeyCode::End => self.cursor_col = line_len(&self.lines[self.cursor_line]),
             KeyCode::Tab => {
+                self.push_undo();
                 let b = byte_idx(&self.lines[self.cursor_line], self.cursor_col);
                 self.lines[self.cursor_line].insert_str(b, "    ");
                 self.cursor_col += 4;
                 edited = true;
             }
             KeyCode::Enter => {
+                self.push_undo();
                 let b = byte_idx(&self.lines[self.cursor_line], self.cursor_col);
                 let tail = self.lines[self.cursor_line][b..].to_string();
                 self.lines[self.cursor_line].truncate(b);
@@ -2101,11 +2665,13 @@ impl CraftApp {
             }
             KeyCode::Backspace => {
                 if self.cursor_col > 0 {
+                    self.push_undo();
                     let b_prev = byte_idx(&self.lines[self.cursor_line], self.cursor_col - 1);
                     self.lines[self.cursor_line].remove(b_prev);
                     self.cursor_col -= 1;
                     edited = true;
                 } else if self.cursor_line > 0 {
+                    self.push_undo();
                     let cur = self.lines.remove(self.cursor_line);
                     self.cursor_line -= 1;
                     self.cursor_col = line_len(&self.lines[self.cursor_line]);
@@ -2114,6 +2680,7 @@ impl CraftApp {
                 }
             }
             KeyCode::Char(c) if !key.ctrl && !key.alt && !c.is_control() => {
+                self.push_undo();
                 let b = byte_idx(&self.lines[self.cursor_line], self.cursor_col);
                 self.lines[self.cursor_line].insert(b, c);
                 self.cursor_col += 1;
@@ -2147,4 +2714,583 @@ impl CraftApp {
             self.scroll_line = self.scroll_line.saturating_sub((-delta) as usize * 3);
         }
     }
+
+    // ───────────────────────── Dolphin Store Developer Hub ─────────────────────────
+
+    fn sync_dev_account(&mut self) {
+        if !account::signed_in() {
+            self.dev_profile = None;
+            self.dev_apps.clear();
+            return;
+        }
+        let Some(prof) = account::profile() else { return };
+        if self.dev_name_input.is_empty() {
+            self.dev_name_input = if prof.name.trim().is_empty() {
+                prof.first_name()
+            } else {
+                prof.name.clone()
+            };
+        }
+        let filter = format!("account_id='{}'", pb_filter_escape(&prof.id));
+        match pocketbase::list_records(COL_DEVELOPERS, Some(&filter), None, 1) {
+            Ok(items) => {
+                if let Some(first) = items.first() {
+                    self.dev_profile = Some(DevProfile {
+                        account_id: first.text_of("account_id"),
+                        email: first.text_of("email"),
+                        dev_name: first.text_of("dev_name"),
+                    });
+                    self.dev_checked_for_id = prof.id.clone();
+                    self.load_dev_apps(&prof.id);
+                    self.status_msg = String::from("Cuenta desarrollador conectada con Dolphin Store.");
+                } else {
+                    self.dev_profile = None;
+                    self.dev_apps.clear();
+                    self.dev_checked_for_id = prof.id;
+                    self.status_msg = String::from("Crea tu cuenta de desarrollador para publicar en Dolphin Store.");
+                }
+            }
+            Err(e) => {
+                self.status_msg = format!("Dolphin Store: {}", e);
+            }
+        }
+    }
+
+    fn load_dev_apps(&mut self, account_id: &str) {
+        let filter = format!("developer_account_id='{}'", pb_filter_escape(account_id));
+        if let Ok(items) = pocketbase::list_records(COL_APPS, Some(&filter), Some("-updated"), 50) {
+            self.dev_apps = items
+                .iter()
+                .map(|j| DevPublishedApp {
+                    record_id: j.text_of("id"),
+                    app_id: j.text_of("app_id"),
+                    name: j.text_of("name"),
+                    version: j.text_of("version"),
+                    category: j.text_of("category"),
+                    downloads: j.text_of("downloads").parse::<u64>().unwrap_or(0),
+                })
+                .collect();
+        }
+    }
+
+    fn create_developer_account(&mut self) {
+        if !account::signed_in() {
+            self.status_msg = String::from("Inicia sesión en OrbytAccount primero.");
+            return;
+        }
+        let Some(prof) = account::profile() else { return };
+        let dev_name = self.dev_name_input.trim().to_string();
+        if dev_name.is_empty() {
+            self.status_msg = String::from("Escribe un nombre de desarrollador.");
+            return;
+        }
+        let body = json_obj_raw(&[
+            ("account_id", json_escape(&prof.id)),
+            ("email", json_escape(&prof.email)),
+            ("dev_name", json_escape(&dev_name)),
+            ("bio", json_escape(self.dev_bio_input.trim())),
+            ("website", json_escape(self.dev_web_input.trim())),
+            ("verified", String::from("true")),
+        ]);
+        match pocketbase::create_record(COL_DEVELOPERS, &body) {
+            Ok(_) => {
+                self.dev_profile = Some(DevProfile {
+                    account_id: prof.id.clone(),
+                    email: prof.email.clone(),
+                    dev_name: dev_name.clone(),
+                });
+                self.app_author = dev_name.clone();
+                self.load_dev_apps(&prof.id);
+                self.status_msg = format!("Cuenta desarrollador '{}' creada.", dev_name);
+                notifications::push(
+                    "craft_dev",
+                    "Craft Studio",
+                    "Cuenta desarrollador activa",
+                    &format!("Ya puedes publicar en Dolphin Store como {}", dev_name),
+                    NotifKind::Success,
+                );
+            }
+            Err(e) => {
+                self.status_msg = format!("Error creando cuenta dev: {}", e);
+            }
+        }
+    }
+
+    fn publish_to_dolphin_store(&mut self) {
+        let Some(dev) = self.dev_profile.clone() else {
+            self.status_msg = String::from("Primero crea tu cuenta de desarrollador.");
+            return;
+        };
+        self.flush_active_file();
+        let mut pkg = self.build_package();
+        pkg.author = dev.dev_name.clone();
+        pkg.store_only = true;
+        pkg.store_app_id = Some(pkg.id.clone());
+
+        if self.sign_with_keysign {
+            let dl_orp = format!("{}/{}.orp", dolphin::DOWNLOADS_DIR, pkg.id);
+            if let Err(e) = crate::keysign::sign_package(&mut pkg, &dl_orp) {
+                self.status_msg = format!("KeySign: {}", e);
+                return;
+            }
+        }
+
+        // Chequeo obligatorio de seguridad antes de subir la app a PocketBase.
+        let report = crate::appcheck::inspect_package(&pkg);
+        match report.verdict {
+            crate::appcheck::Verdict::Malware | crate::appcheck::Verdict::Suspicious => {
+                self.pub_appcheck_ok = false;
+                let reason = report
+                    .findings
+                    .first()
+                    .map(|f| f.title.as_str())
+                    .unwrap_or(report.threat_family.short_label());
+                self.pub_appcheck_note = format!(
+                    "Bloqueada por AppCheck ({}%): {}",
+                    report.malware_score, reason
+                );
+                self.status_msg = self.pub_appcheck_note.clone();
+                return;
+            }
+            _ => {
+                self.pub_appcheck_ok = true;
+                self.pub_appcheck_note = format!(
+                    "AppCheck OK · Riesgo {}% ({})",
+                    report.malware_score,
+                    report.verdict.short_label()
+                );
+            }
+        }
+
+        let bytes = orp::encode_orp(&pkg);
+        let orp_b64 = pocketbase::base64_encode(&bytes);
+        let icon_b64 = pkg
+            .files
+            .get(&pkg.icon_png)
+            .map(|b| pocketbase::base64_encode(b))
+            .unwrap_or_default();
+
+        let existing_rid = self
+            .pub_editing_record_id
+            .clone()
+            .or_else(|| {
+                self.dev_apps
+                    .iter()
+                    .find(|a| a.app_id == pkg.id)
+                    .map(|a| a.record_id.clone())
+            });
+
+        let changelog = if self.pub_changelog.trim().is_empty() {
+            "Versión publicada desde Craft Studio."
+        } else {
+            self.pub_changelog.trim()
+        };
+
+        let category = if pkg.category.trim().is_empty() {
+            "Utilidades"
+        } else {
+            pkg.category.trim()
+        };
+        let version = if pkg.version.trim().is_empty() {
+            "1.0.0"
+        } else {
+            pkg.version.trim()
+        };
+
+        let payload = json_obj_raw(&[
+            ("app_id", json_escape(&pkg.id)),
+            ("name", json_escape(&pkg.name)),
+            ("version", json_escape(version)),
+            ("category", json_escape(category)),
+            ("description", json_escape(&pkg.description)),
+            ("changelog", json_escape(changelog)),
+            ("developer_account_id", json_escape(&dev.account_id)),
+            ("developer_name", json_escape(&dev.dev_name)),
+            ("developer_email", json_escape(&dev.email)),
+            ("icon_b64", json_escape(&icon_b64)),
+            ("orp_b64", json_escape(&orp_b64)),
+            ("size_bytes", format!("{}", bytes.len())),
+            ("appcheck_score", format!("{}", report.malware_score)),
+        ]);
+
+        let res = if let Some(rid) = existing_rid {
+            pocketbase::update_record(COL_APPS, &rid, &payload)
+        } else {
+            let create_payload = json_obj_raw(&[
+                ("app_id", json_escape(&pkg.id)),
+                ("name", json_escape(&pkg.name)),
+                ("version", json_escape(version)),
+                ("category", json_escape(category)),
+                ("description", json_escape(&pkg.description)),
+                ("changelog", json_escape(changelog)),
+                ("developer_account_id", json_escape(&dev.account_id)),
+                ("developer_name", json_escape(&dev.dev_name)),
+                ("developer_email", json_escape(&dev.email)),
+                ("icon_b64", json_escape(&icon_b64)),
+                ("orp_b64", json_escape(&orp_b64)),
+                ("size_bytes", format!("{}", bytes.len())),
+                ("downloads", String::from("0")),
+                ("appcheck_score", format!("{}", report.malware_score)),
+            ]);
+            pocketbase::create_record(COL_APPS, &create_payload)
+        };
+
+        match res {
+            Ok(_) => {
+                self.pub_editing_record_id = None;
+                self.load_dev_apps(&dev.account_id);
+                self.status_msg = format!(
+                    "{} v{} publicada en Dolphin Store ({} B).",
+                    pkg.name,
+                    pkg.version,
+                    bytes.len()
+                );
+                notifications::push_with_action(
+                    "dolphin_store",
+                    "Dolphin Store",
+                    "App publicada",
+                    &format!("{} v{} ya disponible en Dolphin Store", pkg.name, pkg.version),
+                    NotifKind::Success,
+                    Some(crate::apps::AppId::DolphinStore),
+                    None,
+                );
+            }
+            Err(e) => {
+                self.status_msg = format!("Error publicando en Dolphin Store: {}", e);
+            }
+        }
+    }
+
+    fn render_store_sidebar(&self, canvas: &mut Canvas, rect: Rect, start_y: i32, max_y: i32, theme: &Theme) {
+        let mut hits: Vec<(Rect, StoreHit)> = Vec::new();
+        let x0 = rect.x + 10;
+        let w = SB_W - 20;
+        let mut y = start_y;
+
+        if !account::signed_in() {
+            draw_text(canvas, x0, y, "Dolphin Store Dev", FontStyle::Ui14, theme.text_primary);
+            y += 22;
+            draw_text_clipped(canvas, x0, y, w, "Vincula OrbytAccount en", FontStyle::Ui12, theme.text_secondary);
+            y += 16;
+            draw_text_clipped(canvas, x0, y, w, "Ajustes para hacerte", FontStyle::Ui12, theme.text_secondary);
+            y += 16;
+            draw_text_clipped(canvas, x0, y, w, "desarrollador y publicar.", FontStyle::Ui12, theme.text_secondary);
+            y += 26;
+            let btn = Rect::new(x0, y, w, 28);
+            fill_rounded_rect(canvas, btn.x, btn.y, btn.w, btn.h, 6, theme.accent);
+            draw_text(canvas, btn.x + 34, btn.y + 7, "Abrir Ajustes", FontStyle::Ui12, Color::WHITE);
+            hits.push((btn, StoreHit::OpenAccountSettings));
+            self.store_hits.set(hits);
+            return;
+        }
+
+        if self.dev_profile.is_none() {
+            draw_text(canvas, x0, y, "Cuenta Desarrollador", FontStyle::Ui14, theme.text_primary);
+            y += 20;
+            draw_text_clipped(canvas, x0, y, w, "Activa tu perfil de", FontStyle::Ui12, theme.text_secondary);
+            y += 14;
+            draw_text_clipped(canvas, x0, y, w, "desarrollador en Store:", FontStyle::Ui12, theme.text_secondary);
+            y += 20;
+
+            let fields: [(usize, &str, &str); 3] = [
+                (0, "Nombre público:", &self.dev_name_input),
+                (1, "Descripción:", &self.dev_bio_input),
+                (2, "Web (opcional):", &self.dev_web_input),
+            ];
+            for (idx, lbl, val) in fields {
+                draw_text(canvas, x0, y, lbl, FontStyle::Ui12, theme.text_secondary);
+                y += 15;
+                let r = Rect::new(x0, y, w, 22);
+                let foc = self.focus == FocusArea::DevField(idx);
+                fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 5, theme.surface_elevated);
+                stroke_rounded_rect(canvas, r.x, r.y, r.w, r.h, 5, if foc { theme.accent } else { theme.divider });
+                draw_text_clipped(canvas, r.x + 6, r.y + 4, r.w - 12, val, FontStyle::Ui12, theme.text_primary);
+                hits.push((r, StoreHit::DevInput(idx)));
+                y += 28;
+            }
+
+            let create_r = Rect::new(x0, y + 4, w, 28);
+            fill_rounded_rect(canvas, create_r.x, create_r.y, create_r.w, create_r.h, 6, theme.accent);
+            draw_text(canvas, create_r.x + 18, create_r.y + 7, "Crear cuenta Dev", FontStyle::Ui12, Color::WHITE);
+            hits.push((create_r, StoreHit::CreateDevAccount));
+
+            let ref_r = Rect::new(x0, y + 38, w, 24);
+            fill_rounded_rect(canvas, ref_r.x, ref_r.y, ref_r.w, ref_r.h, 6, theme.surface_elevated);
+            stroke_rounded_rect(canvas, ref_r.x, ref_r.y, ref_r.w, ref_r.h, 6, theme.divider);
+            draw_text(canvas, ref_r.x + 34, ref_r.y + 5, "Comprobar cuenta", FontStyle::Ui12, theme.text_primary);
+            hits.push((ref_r, StoreHit::RefreshDev));
+
+            self.store_hits.set(hits);
+            return;
+        }
+
+        let dev = self.dev_profile.as_ref().unwrap();
+        let hdr_lbl = format!("Dev: {}", dev.dev_name);
+        draw_text_clipped(canvas, x0, y, w - 58, &hdr_lbl, FontStyle::Ui12, Color::rgb(74, 222, 128));
+        let ref_r = Rect::new(x0 + w - 54, y - 2, 54, 20);
+        fill_rounded_rect(canvas, ref_r.x, ref_r.y, ref_r.w, ref_r.h, 5, theme.surface_elevated);
+        draw_text(canvas, ref_r.x + 6, ref_r.y + 3, "Sync", FontStyle::Ui12, theme.text_primary);
+        hits.push((ref_r, StoreHit::RefreshDev));
+        y += 24;
+
+        // Sub-tabs: Publicar | Mis apps
+        let half = (w - 6) / 2;
+        let t0 = Rect::new(x0, y, half, 24);
+        let t1 = Rect::new(x0 + half + 6, y, half, 24);
+        for (idx, tr, lbl) in [
+            (0u8, t0, String::from("Publicar")),
+            (1u8, t1, format!("Apps ({})", self.dev_apps.len())),
+        ] {
+            let act = self.dev_subtab == idx;
+            fill_rounded_rect(canvas, tr.x, tr.y, tr.w, tr.h, 5, if act { theme.accent } else { theme.surface_elevated });
+            let lw = measure_text(&lbl, FontStyle::Ui12).0;
+            draw_text(canvas, tr.x + (tr.w - lw) / 2, tr.y + 5, &lbl, FontStyle::Ui12, if act { Color::WHITE } else { theme.text_primary });
+            hits.push((tr, StoreHit::SubTab(idx)));
+        }
+        y += 32;
+
+        if self.dev_subtab == 0 {
+            let mode_lbl = if self.pub_editing_record_id.is_some()
+                || self.dev_apps.iter().any(|a| a.app_id == orp::sanitize_id(&self.app_id))
+            {
+                "Modo: Actualizar app"
+            } else {
+                "Modo: Nueva app"
+            };
+            draw_text_clipped(canvas, x0, y, w - 58, mode_lbl, FontStyle::Ui12, theme.accent);
+            if self.pub_editing_record_id.is_some() {
+                let clr = Rect::new(x0 + w - 52, y - 2, 52, 18);
+                fill_rounded_rect(canvas, clr.x, clr.y, clr.w, clr.h, 4, theme.surface_elevated);
+                draw_text(canvas, clr.x + 6, clr.y + 2, "Nueva", FontStyle::Ui12, theme.text_secondary);
+                hits.push((clr, StoreHit::ClearUpdateTarget));
+            }
+            y += 18;
+            draw_text_clipped(canvas, x0, y, w, &format!("App: {} (v{})", self.app_name, self.app_version), FontStyle::Ui12, theme.text_primary);
+            y += 18;
+            draw_text_clipped(canvas, x0, y, w, &format!("ID: {}", orp::sanitize_id(&self.app_id)), FontStyle::Ui12, theme.text_muted);
+            y += 18;
+
+            let cat_r = Rect::new(x0, y, w, 24);
+            fill_rounded_rect(canvas, cat_r.x, cat_r.y, cat_r.w, cat_r.h, 5, theme.surface_elevated);
+            stroke_rounded_rect(canvas, cat_r.x, cat_r.y, cat_r.w, cat_r.h, 5, theme.divider);
+            draw_text_clipped(canvas, cat_r.x + 8, cat_r.y + 5, cat_r.w - 16, &format!("Categoría: {}", self.app_category), FontStyle::Ui12, theme.text_primary);
+            hits.push((cat_r, StoreHit::CycleCategory));
+            y += 30;
+
+            draw_text(canvas, x0, y, "Novedades / Changelog:", FontStyle::Ui12, theme.text_secondary);
+            y += 15;
+            let ch_r = Rect::new(x0, y, w, 40);
+            let foc = self.focus == FocusArea::DevField(3);
+            fill_rounded_rect(canvas, ch_r.x, ch_r.y, ch_r.w, ch_r.h, 5, theme.surface_elevated);
+            stroke_rounded_rect(canvas, ch_r.x, ch_r.y, ch_r.w, ch_r.h, 5, if foc { theme.accent } else { theme.divider });
+            draw_text_clipped(canvas, ch_r.x + 6, ch_r.y + 6, ch_r.w - 12, &self.pub_changelog, FontStyle::Ui12, theme.text_primary);
+            hits.push((ch_r, StoreHit::DevInput(3)));
+            y += 48;
+
+            draw_text_clipped(canvas, x0, y, w, "Exclusiva de Dolphin Store", FontStyle::Ui12, theme.text_muted);
+            y += 18;
+
+            let pub_btn = Rect::new(x0, y, w, 28);
+            fill_rounded_rect(canvas, pub_btn.x, pub_btn.y, pub_btn.w, pub_btn.h, 6, Color::rgb(14, 116, 244));
+            let p_lbl = if self.pub_editing_record_id.is_some()
+                || self.dev_apps.iter().any(|a| a.app_id == orp::sanitize_id(&self.app_id))
+            {
+                "Chequear y Actualizar"
+            } else {
+                "Chequear y Publicar"
+            };
+            let plw = measure_text(p_lbl, FontStyle::Ui12).0;
+            draw_text(canvas, pub_btn.x + (pub_btn.w - plw) / 2, pub_btn.y + 7, p_lbl, FontStyle::Ui12, Color::WHITE);
+            hits.push((pub_btn, StoreHit::PublishNow));
+            y += 36;
+
+            if !self.pub_appcheck_note.is_empty() && y + 18 < max_y {
+                let col = if self.pub_appcheck_ok { Color::rgb(74, 222, 128) } else { Color::rgb(248, 113, 113) };
+                draw_text_clipped(canvas, x0, y, w, &self.pub_appcheck_note, FontStyle::Ui12, col);
+            }
+        } else {
+            if self.dev_apps.is_empty() {
+                draw_text_clipped(canvas, x0, y, w, "Aún no has publicado apps.", FontStyle::Ui12, theme.text_muted);
+            }
+            for (i, a) in self.dev_apps.iter().enumerate() {
+                if y + 58 > max_y {
+                    break;
+                }
+                let card = Rect::new(x0, y, w, 54);
+                fill_rounded_rect(canvas, card.x, card.y, card.w, card.h, 6, theme.surface_elevated);
+                stroke_rounded_rect(canvas, card.x, card.y, card.w, card.h, 6, theme.divider);
+                draw_text_clipped(
+                    canvas,
+                    card.x + 8,
+                    card.y + 6,
+                    card.w - 16,
+                    &format!("{} v{} · {} dl", a.name, a.version, a.downloads),
+                    FontStyle::Ui12,
+                    theme.text_primary,
+                );
+                let upd_r = Rect::new(card.x + 8, card.y + 27, 94, 20);
+                fill_rounded_rect(canvas, upd_r.x, upd_r.y, upd_r.w, upd_r.h, 4, theme.accent);
+                draw_text(canvas, upd_r.x + 12, upd_r.y + 3, "Actualizar", FontStyle::Ui12, Color::WHITE);
+                hits.push((upd_r, StoreHit::EditMyApp(i)));
+
+                let del_r = Rect::new(upd_r.right() + 6, card.y + 27, 74, 20);
+                fill_rounded_rect(canvas, del_r.x, del_r.y, del_r.w, del_r.h, 4, Color::rgba(239, 68, 68, 40));
+                draw_text(canvas, del_r.x + 14, del_r.y + 3, "Borrar", FontStyle::Ui12, Color::rgb(248, 113, 113));
+                hits.push((del_r, StoreHit::DeleteMyApp(i)));
+                y += 60;
+            }
+        }
+
+        self.store_hits.set(hits);
+    }
+
+    fn on_store_mouse_down(&mut self, mx: i32, my: i32) -> AppAction {
+        let hits = self.store_hits.take();
+        let mut found = None;
+        for (r, h) in &hits {
+            if r.contains(mx, my) {
+                found = Some(*h);
+                break;
+            }
+        }
+        self.store_hits.set(hits);
+
+        let Some(hit) = found else {
+            return AppAction::None;
+        };
+        match hit {
+            StoreHit::OpenAccountSettings => {
+                return AppAction::OpenSettingsTab(crate::apps::settings::SettingsTab::Account);
+            }
+            StoreHit::DevInput(idx) => {
+                self.focus = FocusArea::DevField(idx);
+            }
+            StoreHit::CreateDevAccount => self.create_developer_account(),
+            StoreHit::RefreshDev => self.sync_dev_account(),
+            StoreHit::SubTab(t) => self.dev_subtab = t,
+            StoreHit::CycleCategory => {
+                let cats = &crate::apps::dolphin_store::CATEGORIES[1..];
+                let pos = cats.iter().position(|c| c.eq_ignore_ascii_case(&self.app_category)).unwrap_or(0);
+                self.app_category = String::from(cats[(pos + 1) % cats.len()]);
+            }
+            StoreHit::PublishNow => self.publish_to_dolphin_store(),
+            StoreHit::EditMyApp(i) => {
+                if let Some(a) = self.dev_apps.get(i).cloned() {
+                    self.app_id = a.app_id;
+                    self.app_name = a.name;
+                    self.app_category = a.category;
+                    self.app_version = bump_patch_version(&a.version);
+                    self.pub_editing_record_id = Some(a.record_id);
+                    self.dev_subtab = 0;
+                    self.status_msg = format!("Preparado para actualizar '{}' a v{}.", self.app_name, self.app_version);
+                }
+            }
+            StoreHit::DeleteMyApp(i) => {
+                if let Some(a) = self.dev_apps.get(i).cloned() {
+                    match pocketbase::delete_record(COL_APPS, &a.record_id) {
+                        Ok(_) => {
+                            if let Some(ref dev) = self.dev_profile {
+                                let aid = dev.account_id.clone();
+                                self.load_dev_apps(&aid);
+                            }
+                            self.status_msg = format!("'{}' eliminada de Dolphin Store.", a.name);
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Error eliminando: {}", e);
+                        }
+                    }
+                }
+            }
+            StoreHit::ClearUpdateTarget => {
+                self.pub_editing_record_id = None;
+            }
+        }
+        AppAction::None
+    }
+}
+
+fn bump_patch_version(v: &str) -> String {
+    let mut parts: Vec<u32> = v
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|s| s.parse::<u32>().unwrap_or(0))
+        .collect();
+    while parts.len() < 3 {
+        parts.push(0);
+    }
+    parts[2] = parts[2].saturating_add(1);
+    format!("{}.{}.{}", parts[0], parts[1], parts[2])
+}
+
+/// Largest side of an imported app icon. OrbytOS draws icons at 24/48/64 px, so 128 px keeps them sharp
+/// (area-filtered downscale) while the stored PNG stays small.
+const ICON_HD: u32 = 128;
+const IMAGE_FILTER: &str = ".png,.jpg,.jpeg,.jfif,.gif,.bmp,.webp";
+
+/// Fits an image inside a transparent `side × side` square without stretching it.
+fn square_contain(rgba: &[u8], w: u32, h: u32, side: u32) -> Vec<u8> {
+    let (tw, th) = if w >= h {
+        (side, ((h as u64 * side as u64) / w.max(1) as u64).max(1) as u32)
+    } else {
+        (((w as u64 * side as u64) / h.max(1) as u64).max(1) as u32, side)
+    };
+    let fit = smart_resize(rgba, w, h, tw, th);
+    let mut out = vec![0u8; (side * side * 4) as usize];
+    let (ox, oy) = ((side - tw) / 2, (side - th) / 2);
+    for y in 0..th {
+        let src = (y * tw * 4) as usize;
+        let dst = (((y + oy) * side + ox) * 4) as usize;
+        out[dst..dst + (tw * 4) as usize].copy_from_slice(&fit[src..src + (tw * 4) as usize]);
+    }
+    out
+}
+
+/// Craft's default app icon at 128 × 128 with anti-aliased edges (4 × 4 supersampling): a blue gradient
+/// rounded square with a white four-point star.
+fn default_icon_png_hd() -> Vec<u8> {
+    const S: usize = 128;
+    const SS: usize = 4;
+    let s = S as f32;
+    let (m, rad) = (s * 0.03, s * 0.22);
+    let (lo, hi) = (m + rad, s - m - rad);
+    let (a, b) = (s * 0.33, s * 0.085);
+    let abs = |v: f32| if v < 0.0 { -v } else { v };
+    let mut rgba = vec![0u8; S * S * 4];
+    for y in 0..S {
+        for x in 0..S {
+            let (mut bg, mut star) = (0u32, 0u32);
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let fx = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let fy = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    if fx < m || fx > s - m || fy < m || fy > s - m {
+                        continue;
+                    }
+                    let (dx, dy) = (fx - fx.clamp(lo, (hi).max(lo)), fy - fy.clamp(lo, (hi).max(lo)));
+                    if dx * dx + dy * dy > rad * rad {
+                        continue;
+                    }
+                    bg += 1;
+                    let (ux, uy) = (abs(fx - s / 2.0), abs(fy - s / 2.0));
+                    if ux / a + uy / b <= 1.0 || ux / b + uy / a <= 1.0 {
+                        star += 1;
+                    }
+                }
+            }
+            if bg == 0 {
+                continue;
+            }
+            let t = y as u32;
+            let n = (S - 1) as u32;
+            let base = [(37 * (n - t) + 14 * t) / n, (99 * (n - t) + 165 * t) / n, (235 * (n - t) + 233 * t) / n];
+            let k = star * 255 / bg;
+            let o = (y * S + x) * 4;
+            for c in 0..3 {
+                rgba[o + c] = ((base[c] * (255 - k) + 255 * k) / 255) as u8;
+            }
+            rgba[o + 3] = (bg * 255 / (SS * SS) as u32) as u8;
+        }
+    }
+    encode_png_rgba(S as u32, S as u32, &rgba)
 }

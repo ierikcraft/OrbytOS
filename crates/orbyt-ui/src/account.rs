@@ -35,6 +35,7 @@ use crate::prefs;
 
 pub const HOST: &str = "https://account.erikhub.com";
 pub const WEB_URL: &str = "https://account.erikhub.com/index.html";
+pub const DEVELOPER_URL: &str = "https://account.erikhub.com/developerprogram.html";
 pub const PRIVACY_URL: &str = "https://account.erikhub.com/privacypolicy.html";
 const SESSION_COOKIE: &str = "erikaccount_session";
 const PRE2FA_COOKIE: &str = "erikaccount_pre2fa";
@@ -58,6 +59,8 @@ pub struct Profile {
     pub encrypted: bool,
     pub social: bool,
     pub dev: bool,
+    pub craft_dev: String,
+    pub keysign_blocked: bool,
     /// Fecha de la última sincronización con el servidor.
     pub synced: String,
 }
@@ -76,6 +79,8 @@ impl Profile {
             encrypted: u.truthy("dataEncrypted") || u.truthy("ee2ee"),
             social: u.truthy("isSocialAccount"),
             dev: u.truthy("isDev"),
+            craft_dev: one_line(&u.text_of("craftDev")),
+            keysign_blocked: u.truthy("keysignBlocked"),
             synced: now_string(),
         }
     }
@@ -83,7 +88,7 @@ impl Profile {
     fn encode(&self) -> String {
         let b = |v: bool| if v { "1" } else { "0" };
         format!(
-            "id={}\nname={}\nemail={}\nverified={}\nemail2fa={}\npin={}\ntotp={}\nfire={}\nenc={}\nsocial={}\ndev={}\nsynced={}\n",
+            "id={}\nname={}\nemail={}\nverified={}\nemail2fa={}\npin={}\ntotp={}\nfire={}\nenc={}\nsocial={}\ndev={}\ncraft_dev={}\nks_blocked={}\nsynced={}\n",
             one_line(&self.id),
             one_line(&self.name),
             one_line(&self.email),
@@ -95,6 +100,8 @@ impl Profile {
             b(self.encrypted),
             b(self.social),
             b(self.dev),
+            one_line(&self.craft_dev),
+            b(self.keysign_blocked),
             one_line(&self.synced),
         )
     }
@@ -116,6 +123,8 @@ impl Profile {
                 "enc" => p.encrypted = on,
                 "social" => p.social = on,
                 "dev" => p.dev = on,
+                "craft_dev" => p.craft_dev = String::from(v),
+                "ks_blocked" => p.keysign_blocked = on,
                 "synced" => p.synced = String::from(v),
                 _ => {}
             }
@@ -431,6 +440,12 @@ pub fn refresh() -> Result<Profile, String> {
             sync_photo(&fresh.id, user);
             return Ok(fresh);
         }
+    }
+    if reply.status == 403 && reply.json.truthy("keysignBlocked") {
+        prefs::set_account_data(Some(""), None, None);
+        return Err(String::from(
+            "Tu OrbytAccount ha sido bloqueada por detección de malware con KeySign.",
+        ));
     }
     if reply.status == 200 || reply.status == 401 {
         // Sesión caducada o contraseña cambiada en otro sitio.
@@ -941,4 +956,342 @@ pub fn status_lines() -> Vec<String> {
         }
     }
     out
+}
+
+// ------------------------------------------------------------------------------- CoreVault E2EE Backup & Recovery
+
+pub struct CloudVaultEntry {
+    pub vault_id: String,
+    pub computer_name: String,
+    pub salt: String,
+    pub iv: String,
+    pub iterations: u32,
+    pub ciphertext: String,
+    pub fingerprint: String,
+}
+
+pub enum OnlineRecoveryOutcome {
+    RecoveredKey(String),
+    Needs2fa(Pending2fa),
+}
+
+fn push_json_str_pair(out: &mut String, first: bool, k: &str, v: &str) {
+    if !first {
+        out.push(',');
+    }
+    json::push_str(out, k);
+    out.push(':');
+    json::push_str(out, v);
+}
+
+fn build_corevault_save_body(
+    vault_id: &str,
+    computer_name: &str,
+    enc: &orbyt_kernel::corevault::EncryptedAccountKey,
+    account_password: &str,
+) -> String {
+    let mut out = String::from("{");
+    push_json_str_pair(&mut out, true, "action", "corevault-save");
+    push_json_str_pair(&mut out, false, "vaultId", vault_id);
+    push_json_str_pair(&mut out, false, "computerName", computer_name);
+    push_json_str_pair(&mut out, false, "salt", &enc.salt_hex);
+    push_json_str_pair(&mut out, false, "iv", &enc.iv_hex);
+    out.push(',');
+    json::push_str(&mut out, "iterations");
+    out.push_str(&format!(":{}", enc.iterations));
+    push_json_str_pair(&mut out, false, "ciphertext", &enc.ciphertext_hex);
+    out.push(',');
+    json::push_str(&mut out, "version");
+    out.push_str(&format!(":{}", enc.version));
+    push_json_str_pair(&mut out, false, "keyFingerprint", &enc.fingerprint);
+    if !account_password.is_empty() {
+        push_json_str_pair(&mut out, false, "currentPassword", account_password);
+    }
+    out.push('}');
+    out
+}
+
+/// Cifra localmente la clave CoreVault con la contraseña de OrbytAccount y la guarda en el servidor.
+pub fn backup_corevault_key(recovery_key: &str, account_password: &str) -> Result<String, String> {
+    if account_password.is_empty() {
+        return Err(String::from("Escribe la contraseña de tu OrbytAccount para cifrar la clave."));
+    }
+    let (token, _, _) = prefs::account_data();
+    if token.is_empty() {
+        return Err(String::from("Inicia sesión en OrbytAccount para guardar la clave."));
+    }
+    let Some(prof) = profile() else {
+        return Err(String::from("No hay un perfil de OrbytAccount cargado."));
+    };
+    let Some(vault_id) = orbyt_kernel::corevault::vault_id_hex() else {
+        return Err(String::from("CoreVault no está activado."));
+    };
+    let computer = prefs::snapshot().computer_name;
+    let enc = orbyt_kernel::corevault::encrypt_key_for_account(
+        recovery_key,
+        account_password,
+        &prof.id,
+        &vault_id,
+    );
+    let fp = enc.fingerprint.clone();
+    let body = build_corevault_save_body(&vault_id, &computer, &enc, account_password);
+    let reply = api("POST", "/api/profile", Some(&body), Some((SESSION_COOKIE, &token)))?;
+    if reply.status != 200 {
+        return Err(reply.error_text());
+    }
+    orbyt_kernel::corevault::set_account_backup(true);
+    prefs::set_corevault_state(recovery_key, true);
+    Ok(fp)
+}
+
+fn fetch_and_decrypt_cloud_key(
+    token: &str,
+    user_id: &str,
+    account_password: &str,
+    vault_id_hex: &str,
+) -> Result<String, String> {
+    let reply = api("GET", "/api/profile?include=corevault", None, Some((SESSION_COOKIE, token)))?;
+    if reply.status != 200 {
+        return Err(reply.error_text());
+    }
+    let arr = reply
+        .json
+        .get("corevaultKeys")
+        .map(|v| v.as_array())
+        .unwrap_or(&[]);
+    if arr.is_empty() {
+        return Err(String::from("Esta cuenta no tiene ninguna clave CoreVault guardada."));
+    }
+    let entries: Vec<CloudVaultEntry> = arr
+        .iter()
+        .map(|item| CloudVaultEntry {
+            vault_id: item.text_of("vaultId"),
+            computer_name: item.text_of("computerName"),
+            salt: item.text_of("salt"),
+            iv: item.text_of("iv"),
+            iterations: item.text_of("iterations").parse::<u32>().unwrap_or(100_000),
+            ciphertext: item.text_of("ciphertext"),
+            fingerprint: item.text_of("keyFingerprint"),
+        })
+        .collect();
+
+    let target = vault_id_hex.trim().to_ascii_lowercase();
+    let mut matched_vault = false;
+    for e in entries.iter().filter(|e| e.vault_id.eq_ignore_ascii_case(&target)) {
+        matched_vault = true;
+        if let Some(key) = orbyt_kernel::corevault::decrypt_key_from_account(
+            account_password,
+            user_id,
+            &e.vault_id,
+            &e.salt,
+            &e.iv,
+            e.iterations,
+            &e.ciphertext,
+        ) {
+            return Ok(key);
+        }
+    }
+    if matched_vault {
+        return Err(String::from("No se pudo desencriptar la clave CoreVault con esa contraseña."));
+    }
+    for e in &entries {
+        if let Some(key) = orbyt_kernel::corevault::decrypt_key_from_account(
+            account_password,
+            user_id,
+            &e.vault_id,
+            &e.salt,
+            &e.iv,
+            e.iterations,
+            &e.ciphertext,
+        ) {
+            return Ok(key);
+        }
+    }
+    Err(String::from("No hay clave guardada para este equipo CoreVault o la contraseña no coincide."))
+}
+
+/// Recuperación pre-arranque sin tocar las preferencias locales (el disco sigue bloqueado).
+pub fn recover_corevault_start(
+    email: &str,
+    account_password: &str,
+    vault_id_hex: &str,
+) -> Result<OnlineRecoveryOutcome, String> {
+    let email = email.trim();
+    if email.is_empty() || !email.contains('@') {
+        return Err(String::from("Escribe el correo de tu OrbytAccount."));
+    }
+    if account_password.is_empty() {
+        return Err(String::from("Escribe la contraseña de tu OrbytAccount."));
+    }
+    let body = json::object(&[("email", email), ("password", account_password)]);
+    let reply = api("POST", "/api/login", Some(&body), None)?;
+    if reply.status != 200 && reply.status != 201 {
+        return Err(reply.error_text());
+    }
+    if reply.json.truthy("requires2FA") {
+        let methods: Vec<String> = reply
+            .json
+            .get("methods")
+            .map(|m| m.as_array().iter().filter_map(|x| if let Json::Str(s) = x { Some(s.clone()) } else { None }).collect())
+            .unwrap_or_default();
+        let pre = reply.cookie(PRE2FA_COOKIE).unwrap_or("");
+        if pre.is_empty() || methods.is_empty() {
+            return Err(String::from("No se pudo iniciar la verificación en dos pasos."));
+        }
+        let user = reply.json.get("user");
+        return Ok(OnlineRecoveryOutcome::Needs2fa(Pending2fa {
+            pre2fa: String::from(pre),
+            methods,
+            name: user.map(|u| one_line(&u.text_of("Nombre"))).unwrap_or_default(),
+            email: user.map(|u| one_line(&u.text_of("Mail"))).unwrap_or_else(|| String::from(email)),
+            email_sent: false,
+        }));
+    }
+    let token = reply.cookie(SESSION_COOKIE).filter(|t| !t.is_empty()).ok_or_else(|| {
+        String::from("El servidor no devolvió una sesión válida.")
+    })?;
+    let user_id = reply
+        .json
+        .get("user")
+        .map(|u| u.text_of("ID"))
+        .unwrap_or_default();
+    if user_id.is_empty() {
+        return Err(String::from("No se recibió el identificador de la cuenta."));
+    }
+    let key = fetch_and_decrypt_cloud_key(token, &user_id, account_password, vault_id_hex)?;
+    Ok(OnlineRecoveryOutcome::RecoveredKey(key))
+}
+
+pub fn recover_corevault_send_email_code(p: &mut Pending2fa) -> Result<(), String> {
+    let reply = api("POST", "/api/verify-2fa", Some(r#"{"action":"send-email-2fa"}"#), Some((PRE2FA_COOKIE, &p.pre2fa)))?;
+    if reply.status != 200 {
+        return Err(reply.error_text());
+    }
+    p.email_sent = true;
+    Ok(())
+}
+
+pub fn recover_corevault_verify_2fa(
+    p: &Pending2fa,
+    method: &str,
+    code: &str,
+    account_password: &str,
+    vault_id_hex: &str,
+) -> Result<String, String> {
+    let clean_code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean_code.len() != 6 {
+        return Err(String::from("El código tiene 6 dígitos."));
+    }
+    let body = json::object(&[("action", "verify-2fa"), ("method", method), ("code", &clean_code)]);
+    let reply = api("POST", "/api/verify-2fa", Some(&body), Some((PRE2FA_COOKIE, &p.pre2fa)))?;
+    if reply.status != 200 {
+        return Err(reply.error_text());
+    }
+    let token = reply.cookie(SESSION_COOKIE).filter(|t| !t.is_empty()).ok_or_else(|| {
+        String::from("El servidor no devolvió una sesión válida.")
+    })?;
+    let user_id = reply
+        .json
+        .get("user")
+        .map(|u| u.text_of("ID"))
+        .unwrap_or_default();
+    if user_id.is_empty() {
+        return Err(String::from("No se recibió el identificador de la cuenta."));
+    }
+    fetch_and_decrypt_cloud_key(token, &user_id, account_password, vault_id_hex)
+}
+
+// ------------------------------------------------------------------------------- KeySign / Craft Developer
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteCertStatus {
+    pub found: bool,
+    pub cert_id: String,
+    pub user_id: String,
+    pub issuer: String,
+    pub fingerprint: String,
+    pub craft_developer: bool,
+    pub status: String,
+    pub blocked: bool,
+    pub blocked_reason: String,
+}
+
+fn url_encode_param(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn parse_remote_cert(j: &Json) -> RemoteCertStatus {
+    RemoteCertStatus {
+        found: j.truthy("found"),
+        cert_id: one_line(&j.text_of("certId")),
+        user_id: one_line(&j.text_of("userId")),
+        issuer: one_line(&j.text_of("issuer")),
+        fingerprint: one_line(&j.text_of("fingerprint")),
+        craft_developer: j.truthy("craftDeveloper"),
+        status: one_line(&j.text_of("status")),
+        blocked: j.truthy("blocked") || j.truthy("keysignBlocked"),
+        blocked_reason: one_line(&j.text_of("blockedReason")),
+    }
+}
+
+pub fn keysign_register_cert(cert_id: &str, fingerprint: &str, issuer: &str) -> Result<RemoteCertStatus, String> {
+    let (token, _, _) = prefs::account_data();
+    if token.is_empty() {
+        return Err(String::from("Inicia sesión en tu OrbytAccount primero."));
+    }
+    let body = json::object(&[
+        ("certId", cert_id),
+        ("fingerprint", fingerprint),
+        ("issuer", issuer),
+    ]);
+    let reply = api("POST", "/api/apps?action=keysign-register", Some(&body), Some((SESSION_COOKIE, &token)))?;
+    if reply.status == 403 && (reply.json.truthy("blocked") || reply.json.truthy("keysignBlocked")) {
+        return Err(reply.error_text());
+    }
+    if reply.status != 200 {
+        return Err(reply.error_text());
+    }
+    Ok(parse_remote_cert(&reply.json))
+}
+
+pub fn keysign_verify_cert(cert_id: &str, user_id: &str) -> Result<RemoteCertStatus, String> {
+    let path = format!(
+        "/api/apps?action=keysign-verify&certId={}&userId={}",
+        url_encode_param(cert_id),
+        url_encode_param(user_id),
+    );
+    let reply = api("GET", &path, None, None)?;
+    if reply.status != 200 {
+        return Err(reply.error_text());
+    }
+    Ok(parse_remote_cert(&reply.json))
+}
+
+pub fn keysign_report_malware(cert_id: &str, app_id: &str, app_hash: &str, reason: &str) -> Result<bool, String> {
+    let (token, _, _) = prefs::account_data();
+    if token.is_empty() {
+        return Err(String::from("Sin sesión de OrbytAccount activa."));
+    }
+    let body = json::object(&[
+        ("certId", cert_id),
+        ("appId", app_id),
+        ("appHash", app_hash),
+        ("reason", reason),
+    ]);
+    let reply = api("POST", "/api/apps?action=keysign-malware", Some(&body), Some((SESSION_COOKIE, &token)))?;
+    if reply.status != 200 {
+        return Err(reply.error_text());
+    }
+    Ok(reply.json.truthy("blocked"))
 }

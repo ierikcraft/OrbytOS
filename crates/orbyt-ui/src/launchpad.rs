@@ -1,5 +1,6 @@
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
@@ -12,6 +13,7 @@ use orbyt_kernel::timer;
 use crate::apps::{AppAction, AppId};
 use crate::i18n;
 use crate::prefs;
+use crate::winapps::{self, WinApp};
 
 /// Max grid per page (the full-size 1280×800 desktop). Smaller screens — e.g. an Oreo VM —
 /// get fewer columns/rows per page and therefore more pages.
@@ -30,6 +32,14 @@ enum LaunchpadAnim {
     Closing { start_ms: u64 },
 }
 
+/// What a square of the Launchpad opens.
+#[derive(Clone, Copy)]
+enum Item {
+    App(AppId),
+    /// A program of Windows, by its place in `windows`.
+    Windows(usize),
+}
+
 pub struct Launchpad {
     pub open: bool,
     anim: LaunchpadAnim,
@@ -40,7 +50,8 @@ pub struct Launchpad {
     swipe_last_ms: u64,
     swipe_lock_until: u64,
     kbd_nav: bool,
-    filtered: Vec<AppId>,
+    filtered: Vec<Item>,
+    windows: Arc<Vec<WinApp>>,
     backdrop_rgb: Vec<(u8, u8, u8)>,
     backdrop_w: usize,
     backdrop_h: usize,
@@ -61,6 +72,7 @@ impl Launchpad {
             swipe_lock_until: 0,
             kbd_nav: false,
             filtered: Vec::new(),
+            windows: Arc::default(),
             backdrop_rgb: Vec::new(),
             backdrop_w: 0,
             backdrop_h: 0,
@@ -122,7 +134,7 @@ impl Launchpad {
         if self.backdrop_rgb.is_empty() {
             self.close_immediate();
         } else {
-            self.anim = LaunchpadAnim::Closing { start_ms: timer::uptime_ms() };
+            self.anim = LaunchpadAnim::Closing { start_ms: crate::theme::anim_start_ms() };
         }
     }
 
@@ -221,7 +233,7 @@ impl Launchpad {
         self.backdrop_w = bw;
         self.backdrop_h = bh;
         self.open = true;
-        self.anim = LaunchpadAnim::Opening { start_ms: timer::uptime_ms() };
+        self.anim = LaunchpadAnim::Opening { start_ms: crate::theme::anim_start_ms() };
     }
 
     fn rebuild_filter(&mut self) {
@@ -237,7 +249,7 @@ impl Launchpad {
                 || app.title().to_lowercase().contains(&ql)
                 || app.category_for(lang).to_lowercase().contains(&ql)
             {
-                self.filtered.push(app);
+                self.filtered.push(Item::App(app));
             }
         }
         for inst in crate::orp::installed_apps() {
@@ -246,7 +258,13 @@ impl Launchpad {
                 || inst.id.to_lowercase().contains(&ql)
                 || inst.category.to_lowercase().contains(&ql)
             {
-                self.filtered.push(AppId::Orp(inst.slot));
+                self.filtered.push(Item::App(AppId::Orp(inst.slot)));
+            }
+        }
+        self.windows = winapps::list();
+        for (i, w) in self.windows.iter().enumerate() {
+            if ql.is_empty() || w.name.to_lowercase().contains(&ql) || "windows".contains(&ql) {
+                self.filtered.push(Item::Windows(i));
             }
         }
         if self.selected >= self.filtered.len() {
@@ -436,7 +454,7 @@ impl Launchpad {
         let (start, end) = self.page_range();
 
         for i in start..end {
-            let app = self.filtered[i];
+            let item = self.filtered[i];
             let cr_raw = self.cell_rect(canvas.width, i - start);
             let (cx0, cy0) = map_pt(cr_raw.x, cr_raw.y);
             let cr = Rect::new(cx0, cy0, cr_raw.w, cr_raw.h);
@@ -451,20 +469,27 @@ impl Launchpad {
 
             let ix = cr.x + (cr.w - 64) / 2;
             let iy = cr.y + 18 - lift;
-            if let AppId::Orp(slot) = app {
-                crate::orp::draw_installed_icon(canvas, slot, ix, iy, 64);
-            } else {
-                draw_app_icon_64(canvas, ix, iy, app.icon());
-            }
-
-            let title = app.title_string(lang);
+            let (title, cat) = match item {
+                Item::App(app) => {
+                    if let AppId::Orp(slot) = app {
+                        crate::orp::draw_installed_icon(canvas, slot, ix, iy, 64);
+                    } else {
+                        draw_app_icon_64(canvas, ix, iy, app.icon());
+                    }
+                    (app.title_string(lang), app.category_string(lang))
+                }
+                Item::Windows(n) => {
+                    let w = &self.windows[n];
+                    winapps::draw_icon(canvas, w, ix, iy, 64);
+                    (w.name.clone(), String::from("Windows"))
+                }
+            };
             let (tw, _) = measure_text(&title, FontStyle::Ui14Bold);
             let tx = cr.x + (cr.w - tw) / 2;
             let ty = cr.y + 92 - lift / 2;
             draw_text_clipped(canvas, tx.max(cr.x + 6), ty + 1, cr.w - 12, &title, FontStyle::Ui14Bold, Color::rgba(0, 0, 0, ((145u16 * alpha as u16) / 255) as u8));
             draw_text_clipped(canvas, tx.max(cr.x + 6), ty, cr.w - 12, &title, FontStyle::Ui14Bold, Color::WHITE.with_alpha(alpha));
 
-            let cat = app.category_string(lang);
             let (cw, _) = measure_text(&cat, FontStyle::Ui12);
             let cx = cr.x + (cr.w - cw) / 2;
             draw_text_clipped(canvas, cx.max(cr.x + 6), ty + 20, cr.w - 12, &cat, FontStyle::Ui12, Color::rgba(216, 224, 240, ((175u16 * alpha as u16) / 255) as u8));
@@ -502,7 +527,17 @@ impl Launchpad {
         if !self.open {
             return None;
         }
-        self.hovered_index(screen_w, mx, my).and_then(|i| self.filtered.get(i).copied())
+        match self.filtered.get(self.hovered_index(screen_w, mx, my)?) {
+            Some(Item::App(app)) => Some(*app),
+            _ => None,
+        }
+    }
+
+    fn open_item(&self, item: Item) -> AppAction {
+        match item {
+            Item::App(app) => AppAction::OpenApp(app),
+            Item::Windows(n) => AppAction::OpenExeFile(self.windows[n].path.clone()),
+        }
     }
 
     pub fn on_mouse_down(&mut self, screen_w: usize, mx: i32, my: i32) -> (bool, AppAction) {
@@ -523,9 +558,9 @@ impl Launchpad {
             }
         }
         if let Some(idx) = self.hovered_index(screen_w, mx, my) {
-            let app = self.filtered[idx];
+            let action = self.open_item(self.filtered[idx]);
             self.close();
-            return (true, AppAction::OpenApp(app));
+            return (true, action);
         }
         self.close();
         (true, AppAction::None)
@@ -540,9 +575,9 @@ impl Launchpad {
                 self.close();
             }
             KeyCode::Enter => {
-                if let Some(&app) = self.filtered.get(self.selected) {
+                if let Some(&item) = self.filtered.get(self.selected) {
                     self.close();
-                    return AppAction::OpenApp(app);
+                    return self.open_item(item);
                 }
             }
             KeyCode::Right => {

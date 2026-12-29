@@ -1,15 +1,37 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::heap::Heap;
 use crate::io::{cli, read_rflags, sti};
 
 /// Interrupt-safe spinlock that disables interrupts while held and restores IF on drop.
 pub struct SpinLock<T> {
     locked: AtomicBool,
+    /// `&'static Location` of the code that took the lock last (for the deadlock report).
+    holder: AtomicUsize,
     data: UnsafeCell<T>,
+}
+
+/// Spins after which a waiter reports a probable deadlock (a few seconds).
+const SPIN_REPORT: u64 = 1 << 27;
+
+fn report_spin(waiter: &core::panic::Location<'static>, holder: usize) {
+    use core::fmt::Write;
+    struct Raw;
+    impl core::fmt::Write for Raw {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            crate::serial::emergency_str(s);
+            Ok(())
+        }
+    }
+    let _ = write!(Raw, "\n[SPIN] esperando cerrojo en {}:{}", waiter.file(), waiter.line());
+    if holder != 0 {
+        let h = unsafe { &*(holder as *const core::panic::Location<'static>) };
+        let _ = write!(Raw, " (lo tiene {}:{})", h.file(), h.line());
+    }
+    let _ = write!(Raw, "\n");
 }
 
 unsafe impl<T: Send> Sync for SpinLock<T> {}
@@ -19,20 +41,29 @@ impl<T> SpinLock<T> {
     pub const fn new(data: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            holder: AtomicUsize::new(0),
             data: UnsafeCell::new(data),
         }
     }
 
+    #[track_caller]
     pub fn lock(&self) -> SpinGuard<'_, T> {
         let saved_rflags = read_rflags();
         unsafe { cli() };
+        let here = core::panic::Location::caller();
+        let mut spins = 0u64;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            spins += 1;
+            if spins == SPIN_REPORT {
+                report_spin(here, self.holder.load(Ordering::Relaxed));
+            }
             core::hint::spin_loop();
         }
+        self.holder.store(here as *const _ as usize, Ordering::Relaxed);
         SpinGuard {
             lock: self,
             saved_rflags,
@@ -67,6 +98,81 @@ impl<T> Drop for SpinGuard<'_, T> {
     }
 }
 
+/// Mutual-exclusion lock that keeps interrupts enabled and yields the current kernel thread
+/// while waiting, so network timeouts, timer ticks, mouse/keyboard IRQs, and other threads
+/// continue making progress.
+///
+/// The desktop (thread 0) goes first: a thread that takes the lock again and again, such as one
+/// reading gigabytes from the disk, would otherwise keep it waiting for seconds.
+pub struct YieldMutex<T> {
+    locked: AtomicBool,
+    desktop_waits: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for YieldMutex<T> {}
+unsafe impl<T: Send> Send for YieldMutex<T> {}
+
+impl<T> YieldMutex<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            desktop_waits: AtomicBool::new(false),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    pub fn lock(&self) -> YieldGuard<'_, T> {
+        let desktop = crate::thread::current_id() == 0;
+        while (!desktop && self.desktop_waits.load(Ordering::Relaxed))
+            || self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            if desktop {
+                self.desktop_waits.store(true, Ordering::Relaxed);
+            }
+            if crate::io::interrupts_enabled() {
+                if !desktop {
+                    crate::thread::yield_now();
+                } else {
+                    unsafe { crate::io::hlt() };
+                }
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        if desktop {
+            self.desktop_waits.store(false, Ordering::Relaxed);
+        }
+        YieldGuard { lock: self }
+    }
+}
+
+pub struct YieldGuard<'a, T> {
+    lock: &'a YieldMutex<T>,
+}
+
+impl<T> Deref for YieldGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for YieldGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for YieldGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryStats {
     pub total_ram_bytes: u64,
@@ -76,188 +182,22 @@ pub struct MemoryStats {
     pub alloc_count: u64,
 }
 
-#[repr(C)]
-struct FreeBlock {
-    size: usize,
-    next: Option<NonNull<FreeBlock>>,
-}
-
-struct HeapInner {
-    head: Option<NonNull<FreeBlock>>,
-    total_bytes: usize,
-    used_bytes: usize,
-    alloc_count: u64,
-    total_ram_bytes: u64,
-}
-
-unsafe impl Send for HeapInner {}
-
-impl HeapInner {
-    const fn empty() -> Self {
-        Self {
-            head: None,
-            total_bytes: 0,
-            used_bytes: 0,
-            alloc_count: 0,
-            total_ram_bytes: 0,
-        }
-    }
-
-    unsafe fn init(&mut self, base: u64, size: usize, total_ram_bytes: u64) {
-        let aligned_base = align_up(base as usize, 16);
-        let diff = aligned_base.saturating_sub(base as usize);
-        let aligned_size = align_down(size.saturating_sub(diff), 16);
-        self.total_ram_bytes = total_ram_bytes;
-        if aligned_size < 32 {
-            return;
-        }
-        let block = aligned_base as *mut FreeBlock;
-        ptr::write(
-            block,
-            FreeBlock {
-                size: aligned_size,
-                next: None,
-            },
-        );
-        self.head = NonNull::new(block);
-        self.total_bytes = aligned_size;
-        self.used_bytes = 0;
-    }
-
-    unsafe fn alloc(&mut self, layout: Layout) -> *mut u8 {
-        let size = align_up(layout.size().max(16), 16);
-        let align = layout.align().max(16);
-
-        let mut prev: Option<NonNull<FreeBlock>> = None;
-        let mut cur = self.head;
-
-        while let Some(mut node) = cur {
-            let addr = node.as_ptr() as usize;
-            let block_size = node.as_ref().size;
-            let end = addr + block_size;
-
-            let mut alloc_start = align_up(addr, align);
-            if alloc_start > addr && alloc_start - addr < 16 {
-                alloc_start = align_up(addr + 16, align);
-            }
-
-            if let Some(alloc_end) = alloc_start.checked_add(size) {
-                if alloc_end <= end {
-                    let front_size = alloc_start - addr;
-                    let back_size = end - alloc_end;
-                    let orig_next = node.as_ref().next;
-
-                    let next_after = if back_size >= 16 {
-                        let back_ptr = alloc_end as *mut FreeBlock;
-                        ptr::write(
-                            back_ptr,
-                            FreeBlock {
-                                size: back_size,
-                                next: orig_next,
-                            },
-                        );
-                        NonNull::new(back_ptr)
-                    } else {
-                        orig_next
-                    };
-
-                    if front_size >= 16 {
-                        node.as_mut().size = front_size;
-                        node.as_mut().next = next_after;
-                    } else if let Some(mut p) = prev {
-                        p.as_mut().next = next_after;
-                    } else {
-                        self.head = next_after;
-                    }
-
-                    self.used_bytes += size;
-                    self.alloc_count += 1;
-                    return alloc_start as *mut u8;
-                }
-            }
-
-            prev = cur;
-            cur = node.as_ref().next;
-        }
-
-        ptr::null_mut()
-    }
-
-    unsafe fn dealloc(&mut self, ptr_raw: *mut u8, layout: Layout) {
-        if ptr_raw.is_null() {
-            return;
-        }
-        let size = align_up(layout.size().max(16), 16);
-        let addr = ptr_raw as usize;
-
-        let new_ptr = addr as *mut FreeBlock;
-        ptr::write(new_ptr, FreeBlock { size, next: None });
-        let mut new_node = NonNull::new_unchecked(new_ptr);
-
-        let mut prev: Option<NonNull<FreeBlock>> = None;
-        let mut cur = self.head;
-
-        while let Some(node) = cur {
-            if (node.as_ptr() as usize) > addr {
-                break;
-            }
-            prev = cur;
-            cur = node.as_ref().next;
-        }
-
-        // Link `new_node` before `cur` (and coalesce with `cur` if adjacent)
-        if let Some(next_node) = cur {
-            if addr + size == next_node.as_ptr() as usize {
-                new_node.as_mut().size += next_node.as_ref().size;
-                new_node.as_mut().next = next_node.as_ref().next;
-            } else {
-                new_node.as_mut().next = Some(next_node);
-            }
-        }
-
-        // Link after `prev` (and coalesce with `prev` if adjacent)
-        if let Some(mut prev_node) = prev {
-            let prev_end = (prev_node.as_ptr() as usize) + prev_node.as_ref().size;
-            if prev_end == addr {
-                prev_node.as_mut().size += new_node.as_ref().size;
-                prev_node.as_mut().next = new_node.as_ref().next;
-            } else {
-                prev_node.as_mut().next = Some(new_node);
-            }
-        } else {
-            self.head = Some(new_node);
-        }
-
-        self.used_bytes = self.used_bytes.saturating_sub(size);
-    }
-}
-
-#[inline(always)]
-const fn align_up(val: usize, align: usize) -> usize {
-    (val + align - 1) & !(align - 1)
-}
-
-#[inline(always)]
-const fn align_down(val: usize, align: usize) -> usize {
-    val & !(align - 1)
-}
-
-pub struct OrbytAllocator(SpinLock<HeapInner>);
+pub struct OrbytAllocator(SpinLock<Heap>);
 
 #[global_allocator]
-static ALLOCATOR: OrbytAllocator = OrbytAllocator(SpinLock::new(HeapInner::empty()));
+static ALLOCATOR: OrbytAllocator = OrbytAllocator(SpinLock::new(Heap::empty()));
 
 unsafe impl GlobalAlloc for OrbytAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut g = self.0.lock();
-        let p = g.alloc(layout);
+        let p = g.alloc(layout.size(), layout.align());
         HEAP_USED.store(g.used_bytes, Ordering::Relaxed);
         p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let mut g = self.0.lock();
-        g.dealloc(ptr, layout);
+        g.dealloc(ptr, layout.size(), layout.align());
         HEAP_USED.store(g.used_bytes, Ordering::Relaxed);
     }
 }
@@ -283,17 +223,52 @@ pub unsafe fn init(heap_base: u64, heap_size: usize, total_ram_bytes: u64) {
     HEAP_TOTAL.store(g.total_bytes, Ordering::Relaxed);
 }
 
+/// Adds a block of free RAM to the heap (memory above 4 GiB the boot loader left out).
+/// The allocator hands out lower addresses first, so it is used once the rest fills up.
+pub unsafe fn add_region(base: u64, len: u64) -> usize {
+    let start = (base as usize + 4095) & !4095;
+    let end = (base + len) as usize & !4095;
+    if end <= start + (1 << 20) {
+        return 0;
+    }
+    let size = end - start;
+    let mut g = ALLOCATOR.0.lock();
+    g.add(start, size);
+    HEAP_TOTAL.store(g.total_bytes, Ordering::Relaxed);
+    HEAP_USED.store(g.used_bytes, Ordering::Relaxed);
+    size
+}
+
 /// Hands the emergency reserve to the allocator (called once, by the panic handler).
 pub fn release_emergency() {
     let eb = EMERGENCY_BASE.swap(0, Ordering::AcqRel);
     if eb != 0 {
         unsafe {
-            let layout = Layout::from_size_align_unchecked(EMERGENCY_BYTES - 16, 16);
-            let mut g = ALLOCATOR.0.lock();
-            g.dealloc(eb as *mut u8, layout);
-            g.used_bytes += EMERGENCY_BYTES - 16;
-            g.total_bytes += EMERGENCY_BYTES - 16;
+            ALLOCATOR.0.lock().add(eb, EMERGENCY_BYTES - 16);
         }
+    }
+}
+
+/// A huge, long-lived block from the highest free memory (see [`Heap::alloc_top`]). Null when
+/// there is no hole that big. Its content is whatever was there.
+pub fn alloc_high(size: usize, align: usize) -> *mut u8 {
+    unsafe {
+        let mut g = ALLOCATOR.0.lock();
+        let p = g.alloc_top(size, align);
+        HEAP_USED.store(g.used_bytes, Ordering::Relaxed);
+        p
+    }
+}
+
+/// Gives back a block of [`alloc_high`].
+///
+/// # Safety
+/// `p` and `size` must be those of one call to `alloc_high`, and nobody may use it any more.
+pub unsafe fn free_high(p: *mut u8, size: usize) {
+    if !p.is_null() {
+        let mut g = ALLOCATOR.0.lock();
+        g.dealloc_top(p, size);
+        HEAP_USED.store(g.used_bytes, Ordering::Relaxed);
     }
 }
 

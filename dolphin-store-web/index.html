@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dolphin Store — apps para OrbytOS</title>
+<meta name="description" content="Descubre, descarga y publica apps para OrbytOS.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="128x128" href="icons/dolphin_store.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<style>
+:root {
+  --bg: #f5f5f7; --panel: #ffffff; --side: #fbfbfd; --line: rgba(0,0,0,.09); --text: #1d1d1f; --sub: #6e6e73;
+  --accent: #0a84ff; --accent2: #5e5ce6; --green: #30b158; --red: #ff3b30; --amber: #ff9f0a; --field: #f0f0f3;
+  --shadow: 0 1px 2px rgba(0,0,0,.05), 0 10px 30px rgba(0,0,0,.07); --radius: 16px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111113; --panel: #1c1c1f; --side: #161618; --line: rgba(255,255,255,.08); --text: #f5f5f7; --sub: #98989f;
+    --field: #2a2a2e; --shadow: 0 1px 2px rgba(0,0,0,.4), 0 12px 34px rgba(0,0,0,.35);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--accent); text-decoration: none; }
+.layout { display: grid; grid-template-columns: 236px 1fr; min-height: 100vh; }
+/* sidebar */
+.side { position: sticky; top: 0; height: 100vh; background: var(--side); border-right: 1px solid var(--line); padding: 18px 14px; display: flex; flex-direction: column; gap: 4px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; padding: 4px 8px 14px; }
+.brand .logo { width: 38px; height: 38px; flex: none; }
+.search { position: relative; margin: 0 0 10px; }
+.search input { width: 100%; padding: 8px 12px 8px 32px; border-radius: 10px; border: 1px solid transparent; background: var(--field); outline: none; }
+.search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(10,132,255,.18); }
+.search svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; color: var(--sub); }
+.nav { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 9px; cursor: pointer; border: none; background: none; width: 100%; text-align: left; }
+.nav:hover { background: var(--field); }
+.nav.on { background: var(--accent); color: #fff; }
+.nav svg { width: 18px; height: 18px; flex: none; }
+.side .sec { font-size: 11px; font-weight: 600; color: var(--sub); text-transform: uppercase; letter-spacing: .05em; margin: 14px 10px 4px; }
+.side .grow { flex: 1; }
+.me { display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 12px; background: var(--panel); box-shadow: var(--shadow); }
+.avatar { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #0ea5e9, #6366f1); color: #fff; display: grid; place-items: center; font-weight: 700; flex: none; }
+.me .who { min-width: 0; flex: 1; font-size: 13px; line-height: 1.25; }
+.me .who b, .me .who span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.me .who span { color: var(--sub); font-size: 12px; }
+/* main */
+main { padding: 28px 36px 60px; min-width: 0; }
+h1 { font-size: 30px; margin: 0 0 4px; letter-spacing: -.02em; }
+h2 { font-size: 21px; margin: 30px 0 12px; letter-spacing: -.01em; }
+.lead { color: var(--sub); margin: 0 0 18px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 34px; padding: 0 16px; border-radius: 999px; border: none; cursor: pointer; background: var(--field); font-weight: 600; font-size: 14px; white-space: nowrap; }
+.btn:hover { filter: brightness(.97); }
+.btn.primary { background: var(--accent); color: #fff; }
+.btn.danger { background: rgba(255,59,48,.12); color: var(--red); }
+.btn.small { height: 28px; padding: 0 12px; font-size: 13px; }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn svg { width: 15px; height: 15px; }
+.hero { position: relative; overflow: hidden; border-radius: 22px; padding: 34px 36px; color: #fff; background: radial-gradient(120% 140% at 100% 0%, #6366f1 0%, rgba(99,102,241,0) 55%), linear-gradient(135deg, #0369a1, #2563eb 55%, #4338ca); box-shadow: var(--shadow); }
+.hero h1 { font-size: 34px; color: #fff; }
+.hero p { max-width: 560px; opacity: .9; margin: 6px 0 18px; }
+.hero .btn { background: rgba(255,255,255,.95); color: #1d4ed8; }
+.hero .btn.ghost { background: rgba(255,255,255,.16); color: #fff; }
+.hero .wave { position: absolute; right: 34px; top: 50%; width: 148px; height: 148px; transform: translateY(-50%) rotate(-6deg); filter: drop-shadow(0 16px 30px rgba(0,0,0,.3)); }
+@media (min-width: 901px) { .hero { padding-right: 220px; } }
+@media (max-width: 900px) { .hero .wave { display: none; } }
+.chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 16px; }
+.chip { border: 1px solid var(--line); background: var(--panel); border-radius: 999px; padding: 6px 14px; cursor: pointer; font-size: 13px; }
+.chip.on { background: var(--text); color: var(--bg); border-color: transparent; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+.card { display: flex; gap: 14px; align-items: center; padding: 14px; background: var(--panel); border-radius: var(--radius); box-shadow: var(--shadow); cursor: pointer; transition: transform .12s ease; text-align: left; border: none; width: 100%; }
+.card:hover { transform: translateY(-2px); }
+.card .meta { min-width: 0; flex: 1; }
+.card .meta b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card .meta span { display: block; color: var(--sub); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.icon { width: 64px; height: 64px; border-radius: 22%; flex: none; object-fit: cover; background: var(--field); box-shadow: 0 0 0 1px var(--line) inset, 0 2px 6px rgba(0,0,0,.08); image-rendering: auto; }
+.icon.px { image-rendering: pixelated; }
+.icon.big { width: 128px; height: 128px; }
+.icon.ph { display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 26px; background: linear-gradient(160deg, #38bdf8, #6366f1); }
+.icon.big.ph { font-size: 52px; }
+.icon.os { background: none; box-shadow: none; border-radius: 0; object-fit: contain; }
+.tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 600; vertical-align: 1px; background: rgba(10,132,255,.13); color: var(--accent); }
+.empty { padding: 40px; text-align: center; color: var(--sub); background: var(--panel); border-radius: var(--radius); box-shadow: var(--shadow); }
+/* detail */
+.detail-head { display: flex; gap: 24px; align-items: center; margin: 8px 0 24px; flex-wrap: wrap; }
+.detail-head .info { flex: 1; min-width: 240px; }
+.detail-head h1 { font-size: 28px; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin: 18px 0; }
+.fact { background: var(--panel); border-radius: 12px; padding: 10px 14px; box-shadow: var(--shadow); }
+.fact span { display: block; font-size: 11px; color: var(--sub); text-transform: uppercase; letter-spacing: .04em; }
+.fact b { font-size: 15px; }
+.box { background: var(--panel); border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow); white-space: pre-wrap; }
+.back { border: none; background: none; color: var(--accent); cursor: pointer; padding: 0; margin-bottom: 8px; font-weight: 600; }
+.stars { color: #ff9f0a; letter-spacing: 1px; }
+.review { padding: 12px 0; border-top: 1px solid var(--line); }
+.review:first-child { border-top: none; }
+.review .top { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--sub); }
+.rate-pick button { border: none; background: none; font-size: 24px; cursor: pointer; color: #c7c7cc; padding: 0 2px; }
+.rate-pick button.on { color: #ff9f0a; }
+.badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: rgba(48,177,88,.14); color: var(--green); }
+.badge.warn { background: rgba(255,159,10,.16); color: #c26a00; }
+.badge.blue { background: rgba(10,132,255,.13); color: var(--accent); }
+/* forms */
+.form { display: grid; gap: 12px; max-width: 640px; }
+.form label { font-size: 13px; color: var(--sub); display: grid; gap: 5px; }
+.form input, .form select, .form textarea { width: 100%; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); outline: none; }
+.form input:focus, .form select:focus, .form textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(10,132,255,.18); }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.drop { border: 2px dashed var(--line); border-radius: var(--radius); padding: 30px; text-align: center; color: var(--sub); cursor: pointer; background: var(--panel); }
+.drop.over { border-color: var(--accent); background: rgba(10,132,255,.06); }
+.pkg { display: flex; gap: 16px; align-items: center; padding: 14px; background: var(--panel); border-radius: var(--radius); box-shadow: var(--shadow); }
+.mine { display: flex; gap: 14px; align-items: center; padding: 12px 14px; background: var(--panel); border-radius: var(--radius); box-shadow: var(--shadow); margin-bottom: 10px; }
+.mine .meta { flex: 1; min-width: 0; }
+.mine .meta span { color: var(--sub); font-size: 13px; }
+.note { padding: 12px 14px; border-radius: 12px; background: rgba(10,132,255,.09); color: var(--text); font-size: 14px; }
+.note.err { background: rgba(255,59,48,.1); }
+.toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(20px); opacity: 0; background: rgba(28,28,30,.94); color: #fff; padding: 10px 18px; border-radius: 12px; font-weight: 600; box-shadow: var(--shadow); transition: .2s; pointer-events: none; z-index: 10; max-width: 90vw; }
+.toast.on { opacity: 1; transform: translateX(-50%); }
+.spin { width: 18px; height: 18px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: sp .8s linear infinite; display: inline-block; vertical-align: middle; }
+@keyframes sp { to { transform: rotate(360deg); } }
+@media (max-width: 820px) {
+  .layout { grid-template-columns: 1fr; }
+  .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; align-items: center; }
+  .side .sec, .side .grow { display: none; }
+  .nav { width: auto; }
+  .search { flex: 1 1 100%; order: 9; }
+  .me { flex: 1 1 100%; }
+  main { padding: 18px; }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="side">
+    <div class="brand"><img class="logo" src="icons/dolphin_store.png" alt="">Dolphin Store</div>
+    <div class="search"><svg viewBox="0 0 16 16"><circle cx="7" cy="7" r="5" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg><input id="q" type="search" placeholder="Buscar apps" autocomplete="off"></div>
+    <button class="nav on" data-view="discover"><svg viewBox="0 0 20 20" fill="none"><path d="M10 2.5l2.2 4.9 5.3.6-4 3.6 1.1 5.3L10 14.2l-4.6 2.7 1.1-5.3-4-3.6 5.3-.6z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>Descubrir</button>
+    <button class="nav" data-view="categories"><svg viewBox="0 0 20 20" fill="none"><rect x="3" y="3" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.5"/></svg>Categorías</button>
+    <div class="sec">Desarrolladores</div>
+    <button class="nav" data-view="publish"><svg viewBox="0 0 20 20" fill="none"><path d="M10 13V3.5M6 7.5l4-4 4 4M3.5 13v3.5h13V13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>Publicar app</button>
+    <button class="nav" data-view="mine"><svg viewBox="0 0 20 20" fill="none"><path d="M4 5.5h12M4 10h12M4 14.5h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>Mis apps</button>
+    <div class="grow"></div>
+    <div class="me" id="me"></div>
+  </aside>
+  <main id="view"></main>
+</div>
+<div class="toast" id="toast"></div>
+<input type="file" id="orpFile" accept=".orp,.orbytpackage" hidden>
+
+<script>
+"use strict";
+// ───────────────────────── configuración ─────────────────────────
+const ACCOUNT = "https://account.erikhub.com";
+const API = ACCOUNT + "/api/apps";
+const APP = "dolphinstore";                 // ?from=dolphinstore en OrbytAccount
+const CATEGORIES = ["Productividad", "Desarrollo", "Utilidades", "Internet", "Multimedia", "Sistema", "Juegos", "Social"];
+const LIST_FIELDS = "id,app_id,name,version,category,description,changelog,developer_name,developer_account_id,icon_b64,size_bytes,downloads,appcheck_score,created,updated";
+
+// Apps de OrbytOS: las mismas que Dolphin Store muestra en el sistema (builtin_dolphin_apps() en
+// crates/orbyt-ui/src/apps/dolphin_store.rs), con sus iconos reales (icons/, renderizados con orbyt-gfx).
+// kind: "m" viene instalada y no se puede quitar · "u" viene instalada y se puede quitar · "o" app oficial que se
+// instala desde Dolphin Store. Sus reseñas usan el mismo app_id que en OrbytOS.
+const LOCAL_APPS = [
+  ["craft", "Craft Studio", "IDE OrbytScript y Publicador", "Crea, prueba y publica apps .orp en Dolphin Store con chequeo AppCheck.", "Desarrollo", "o", 1, "craft"],
+  ["messages", "Messages", "Mensajería entre OrbytAccounts", "Envía mensajes, fotos, archivos y reacciones a otros usuarios de OrbytAccount.", "Social", "m", 1, "messages"],
+  ["camera", "Cámara", "Foto y vídeo con CameraKit", "Captura fotos PNG y vídeos MJPEG desde tu webcam UVC.", "Multimedia", "o", 1, "camera"],
+  ["oreo", "Oreo", "Máquinas virtuales OrbytOS", "Ejecuta sistemas OrbytOS virtualizados con memoria y vCPU dedicadas.", "Sistema", "o", 1, "oreo"],
+  ["dolphin", "Dolphin", "Descargador HTTP/HTTPS e instalador", "Descarga archivos y listas .dl externas desde la web.", "Internet", "o", 0, "dolphin"],
+  ["browser", "Orbit", "Navegador web nativo", "Navegador multi-pestaña con motor OrbitEngine, QuickJS y marcadores.", "Internet", "m", 0, "browser"],
+  ["explorer", "Explorer", "Gestor de archivos OrbytFS", "Explora carpetas, volúmenes USB FAT32 y propiedades del disco.", "Sistema", "m", 0, "explorer"],
+  ["terminal", "Terminal", "OrbytShell UNIX/OrbytOS", "Consola del sistema con comandos de red, archivos y paquetes.", "Desarrollo", "m", 0, "terminal"],
+  ["notes", "Notas", "Editor de notas rápido", "Escribe y organiza notas persistentes con búsqueda y deshacer.", "Productividad", "m", 0, "notes"],
+  ["calendar", "Calendario", "Agenda y eventos", "Organiza tus días y recordatorios en OrbytOS.", "Productividad", "u", 0, "calendar"],
+  ["tasks", "Tareas", "Listas de pendientes", "Gestiona tus tareas y objetivos diarios.", "Productividad", "u", 0, "tasks"],
+  ["clock", "Reloj", "Reloj mundial y alarmas", "Alarmas persistentes, cronómetro y temporizador.", "Utilidades", "m", 0, "clock"],
+  ["calculator", "Calculadora", "Modo básico y científico", "Cálculos rápidos y funciones científicas con historial.", "Utilidades", "u", 0, "calculator"],
+  ["converter", "Conversor", "Unidades y divisas", "Convierte longitudes, pesos, temperaturas y datos.", "Utilidades", "u", 0, "converter"],
+  ["postits", "Post-its", "Notas adhesivas en pantalla", "Notas rápidas flotantes de colores.", "Productividad", "u", 0, "postits"],
+  ["photos", "Fotos", "Visor de imágenes y vídeo", "Visualiza PNG, JPEG, GIF, WebP y vídeos MJPEG.", "Multimedia", "m", 0, "photos"],
+  ["audiox", "Audiox", "Reproductor de audio", "Escucha pistas WAV y sonidos del sistema.", "Multimedia", "m", 0, "audiox"],
+  ["lookin", "LookIn", "Videollamadas y sala rápida", "Conéctate por vídeo y chat con otros equipos OrbytOS.", "Social", "u", 0, "lookin"],
+  ["paint", "Dibujo", "Paint Studio creativo", "Dibuja y exporta ilustraciones en PNG.", "Multimedia", "u", 0, "paint"],
+  ["vault", "Llavero", "PassVault seguro", "Guarda contraseñas y claves protegidas.", "Utilidades", "m", 0, "vault"],
+  ["monitor", "Monitor de Actividad", "Procesos, RAM y SMP", "Supervisa hilos, memoria y dispositivos PCI.", "Sistema", "m", 0, "monitor"],
+  ["diskutil", "Utilidad de Discos", "Gestión de volúmenes", "Inspecciona particiones SATA, NVMe y USB.", "Sistema", "u", 0, "diskutil"],
+  ["translatekit", "TranslateKit", "Entorno Linux Soli", "Instala y ejecuta utilidades Alpine Linux con apt.", "Desarrollo", "u", 0, "translatekit"],
+  ["phonemirror", "Phone Mirroring", "Espejo móvil continuo", "Conecta y controla tu teléfono desde OrbytOS.", "Utilidades", "m", 0, "phonemirror"],
+  ["settings", "Ajustes del Sistema", "OrbytAccount y sistema", "Configura red, apariencia, seguridad y tu cuenta.", "Sistema", "m", 0, "settings"],
+].map(([app_id, name, subtitle, description, category, kind, featured, icon]) => ({
+  id: "os:" + app_id, app_id, name, subtitle, description, category, kind, featured: !!featured, local: true,
+  version: "1.0.0", developer_name: "OrbytOS", icon: `icons/${icon}.png`,
+}));
+const LOCAL_IDS = new Set(LOCAL_APPS.map(a => a.app_id));
+const LOCAL_NOTE = {
+  m: "Viene instalada en OrbytOS y forma parte del sistema.",
+  u: "Viene instalada en OrbytOS. Si la quitas, vuelve a instalarla desde Dolphin Store en tu OrbytOS.",
+  o: "App oficial de OrbytOS. Instálala o actualízala desde Dolphin Store en tu OrbytOS.",
+};
+let community = [];   // apps publicadas por desarrolladores (store_apps)
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const enc = new TextEncoder(), dec = new TextDecoder();
+let apps = [...LOCAL_APPS], ratings = {}, loaded = false, current = { view: "discover" }, dev = null, devChecked = false;
+let pending = null;   // paquete .orp elegido para publicar
+
+function toast(t) { const el = $("#toast"); el.textContent = t; el.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove("on"), 3200); }
+function fmtSize(n) { n = +n || 0; return n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : (n / 1024).toFixed(1) + " KB"; }
+function fmtDate(s) { const d = new Date(String(s || "").replace(" ", "T")); return isNaN(d) ? "" : d.toLocaleDateString("es-ES", { day: "numeric", month: "short", year: "numeric" }); }
+function pbFilterEscape(s) { return String(s).replace(/\\/g, "\\\\").replace(/'/g, "\\'"); }
+
+// ───────────────────────── sesión OrbytAccount ─────────────────────────
+// Login: account.erikhub.com/?from=dolphinstore&state=… → vuelve aquí con ?name&id&email y ?rtk (token firmado de un
+// solo uso) que se canjea por un token de app. Solo con ese token el servidor deja publicar con tu cuenta.
+const SESSION_KEY = "dolphinstore.session", STATE_KEY = "dolphinstore.state";
+let session = null;
+try { session = JSON.parse(localStorage.getItem(SESSION_KEY) || "null"); if (session && session.exp && Date.now() > session.exp) session = null; } catch (e) { session = null; }
+
+function signIn() {
+  const b = new Uint8Array(24); crypto.getRandomValues(b);
+  const state = [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+  localStorage.setItem(STATE_KEY, JSON.stringify({ s: state, exp: Date.now() + 30 * 60 * 1000, back: current.view }));
+  location.href = `${ACCOUNT}/?from=${APP}&state=${state}`;
+}
+function signOut() { session = null; dev = null; devChecked = false; localStorage.removeItem(SESSION_KEY); renderMe(); render(); toast("Sesión cerrada"); }
+
+async function completeSignIn() {
+  const p = new URLSearchParams(location.search);
+  if (!p.has("id") && !p.has("rtk") && !p.has("error")) return null;
+  const rtk = p.get("rtk"), name = p.get("name") || "", id = p.get("id") || "", mail = p.get("email") || p.get("mail") || "";
+  const error = p.get("error");
+  ["id", "name", "email", "mail", "verified", "rtk", "token", "state", "from", "error"].forEach(k => p.delete(k));
+  history.replaceState({}, document.title, location.pathname + (p.toString() ? "?" + p : "") + location.hash);
+  let saved = null; try { saved = JSON.parse(localStorage.getItem(STATE_KEY) || "null"); } catch (e) {}
+  localStorage.removeItem(STATE_KEY);
+  if (saved && saved.back) current.view = saved.back;
+  if (error) throw new Error("Has cancelado el inicio de sesión.");
+  if (!rtk) throw new Error("OrbytAccount no devolvió un inicio de sesión firmado. Actualiza el servidor de account.erikhub.com (app «dolphinstore»).");
+  if (!saved || !saved.s || Date.now() > saved.exp) throw new Error("El inicio de sesión no salió de este navegador o ha caducado. Vuelve a intentarlo.");
+  const r = await fetch(API + "?action=exchange", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ app: APP, rtk, state: saved.s }) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.token) throw new Error(data.error || "No se pudo iniciar sesión con OrbytAccount.");
+  session = { token: data.token, id: data.user?.ID || id, name: data.user?.Nombre || name, email: (data.user?.Mail || mail || "").toLowerCase(), exp: Date.now() + (data.expiresIn || 0) };
+  localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  return session;
+}
+
+function renderMe() {
+  const el = $("#me");
+  if (!session) {
+    el.innerHTML = `<div class="avatar" style="background:var(--field);color:var(--sub)">?</div><div class="who"><b>Sin sesión</b><span>OrbytAccount</span></div><button class="btn small primary" id="bIn">Entrar</button>`;
+    $("#bIn").onclick = signIn;
+  } else {
+    el.innerHTML = `<div class="avatar">${esc((session.name || "?").trim().charAt(0).toUpperCase())}</div><div class="who"><b>${esc(session.name)}</b><span>${esc(session.email || "OrbytAccount")}</span></div><button class="btn small" id="bOut" title="Cerrar sesión">Salir</button>`;
+    $("#bOut").onclick = signOut;
+  }
+}
+
+// ───────────────────────── PocketBase (a través de account.erikhub.com) ─────────────────────────
+async function pb(method, path, body, auth) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (auth) {
+    if (!session) throw new Error("Inicia sesión con tu OrbytAccount.");
+    headers.Authorization = "Bearer " + session.token;
+  }
+  const r = await fetch(`${API}?action=pb&path=${encodeURIComponent(path)}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && auth) { signOut(); throw new Error("Tu sesión ha caducado. Vuelve a entrar con OrbytAccount."); }
+  if (!r.ok) throw new Error(data.message || data.error || "Error " + r.status);
+  return data;
+}
+const list = (col, q) => pb("GET", `/api/collections/${col}/records?${q}`).then(d => d.items || []);
+
+async function loadApps() {
+  community = await list("store_apps", `perPage=200&sort=-updated&fields=${LIST_FIELDS}`);
+  apps = [...LOCAL_APPS, ...community];
+  try {
+    const revs = await list("store_reviews", "perPage=200&sort=-created&fields=app_id,rating");
+    ratings = {};
+    for (const r of revs) { const a = ratings[r.app_id] || (ratings[r.app_id] = { sum: 0, n: 0 }); a.sum += +r.rating || 0; a.n++; }
+  } catch (e) { ratings = {}; }
+  loaded = true;
+}
+
+// ───────────────────────── vistas ─────────────────────────
+function iconHtml(a, big) {
+  const cls = "icon" + (big ? " big" : "");
+  if (a.icon) return `<img class="${cls} os" src="${esc(a.icon)}" alt="">`;
+  if (a.icon_b64) return `<img class="${cls}" src="data:image/png;base64,${a.icon_b64}" alt="" onload="if(this.naturalWidth<=32)this.classList.add('px')">`;
+  return `<div class="${cls} ph">${esc((a.name || "?").charAt(0).toUpperCase())}</div>`;
+}
+function starsHtml(v) { const n = Math.round(v); return `<span class="stars">${"★".repeat(n)}${"☆".repeat(5 - n)}</span>`; }
+function cardHtml(a) {
+  const r = ratings[a.app_id];
+  return `<button class="card" data-app="${esc(a.id)}">${iconHtml(a)}<div class="meta"><b>${esc(a.name)}</b><span>${a.local ? esc(a.subtitle) : esc(a.developer_name || "Desarrollador")}</span><span>${esc(a.category || "Utilidades")}${r ? " · " + (r.sum / r.n).toFixed(1) + " ★" : ""}</span></div></button>`;
+}
+function gridHtml(items) { return items.length ? `<div class="grid">${items.map(cardHtml).join("")}</div>` : `<div class="empty">No hay apps aquí todavía.</div>`; }
+
+function render() {
+  document.querySelectorAll(".nav").forEach(b => b.classList.toggle("on", b.dataset.view === current.view));
+  const v = $("#view");
+  if (!loaded && ["discover", "categories", "app"].includes(current.view)) { v.innerHTML = `<p class="lead"><span class="spin"></span> Cargando Dolphin Store…</p>`; return; }
+  const q = $("#q").value.trim().toLowerCase();
+  if (q && current.view !== "app") {
+    const hits = apps.filter(a => [a.name, a.description, a.developer_name, a.category, a.app_id].join(" ").toLowerCase().includes(q));
+    v.innerHTML = `<h1>Resultados</h1><p class="lead">${hits.length} app${hits.length === 1 ? "" : "s"} para “${esc(q)}”</p>${gridHtml(hits)}`;
+    return;
+  }
+  if (current.view === "discover") return viewDiscover(v);
+  if (current.view === "categories") return viewCategories(v);
+  if (current.view === "app") return viewApp(v);
+  if (current.view === "publish") return viewPublish(v);
+  if (current.view === "mine") return viewMine(v);
+}
+
+function viewDiscover(v) {
+  const newest = community.slice(0, 12);
+  const top = [...community].filter(a => +a.downloads > 0).sort((a, b) => (+b.downloads || 0) - (+a.downloads || 0)).slice(0, 8);
+  const os = [...LOCAL_APPS].sort((a, b) => b.featured - a.featured);
+  v.innerHTML = `
+    <section class="hero">
+      <h1>Apps para OrbytOS</h1>
+      <p>Descubre apps hechas por la comunidad con Craft. Descárgalas en .orp o instálalas desde Dolphin Store en tu OrbytOS. ¿Desarrollas? Publica tus apps con tu OrbytAccount.</p>
+      <div class="row"><button class="btn" data-go="publish">Publicar una app</button><button class="btn ghost" data-go="categories">Ver categorías</button></div>
+      <img class="wave" src="icons/dolphin_store.png" alt="">
+    </section>
+    <h2>Novedades de la comunidad</h2>${newest.length ? gridHtml(newest) : `<div class="empty">Todavía no hay apps de la comunidad. <a href="#" data-go="publish">Publica la primera</a>.</div>`}
+    ${top.length ? `<h2>Más descargadas</h2>${gridHtml(top)}` : ""}
+    <h2>Apps de OrbytOS</h2>${gridHtml(os)}`;
+}
+
+function viewCategories(v) {
+  const cat = current.cat || "Todas";
+  const items = cat === "Todas" ? apps : apps.filter(a => (a.category || "Utilidades") === cat);
+  v.innerHTML = `<h1>Categorías</h1><p class="lead">Explora las apps por tema.</p>
+    <div class="chips">${["Todas", ...CATEGORIES].map(c => `<button class="chip ${c === cat ? "on" : ""}" data-cat="${c}">${c}</button>`).join("")}</div>${gridHtml(items)}`;
+}
+
+async function viewApp(v) {
+  const a = apps.find(x => x.id === current.id);
+  if (!a) { v.innerHTML = `<button class="back" data-go="discover">‹ Volver</button><div class="empty">Esta app ya no está disponible.</div>`; return; }
+  if (a.local) return viewLocalApp(v, a);
+  const r = ratings[a.app_id];
+  const score = +a.appcheck_score || 0;
+  v.innerHTML = `<button class="back" data-go="${esc(current.from || "discover")}">‹ Volver</button>
+    <div class="detail-head">${iconHtml(a, true)}<div class="info"><h1>${esc(a.name)}</h1>
+      <div style="color:var(--sub)">${esc(a.developer_name || "Desarrollador")} · ${esc(a.category || "Utilidades")}</div>
+      <div class="row" style="margin-top:14px"><button class="btn primary" id="bGet"><svg viewBox="0 0 16 16" fill="none"><path d="M8 2v8M4.5 6.5L8 10l3.5-3.5M2.5 13.5h11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>Descargar .orp</button>
+      <span class="badge ${score >= 40 ? "warn" : ""}">AppCheck · ${score >= 40 ? "Revisar" : "Seguro"} (${score}%)</span></div></div></div>
+    <div class="facts">
+      <div class="fact"><span>Versión</span><b>${esc(a.version || "1.0.0")}</b></div>
+      <div class="fact"><span>Tamaño</span><b>${fmtSize(a.size_bytes)}</b></div>
+      <div class="fact"><span>Descargas</span><b>${(+a.downloads || 0).toLocaleString("es-ES")}</b></div>
+      <div class="fact"><span>Valoración</span><b>${r ? (r.sum / r.n).toFixed(1) + " ★ (" + r.n + ")" : "Sin reseñas"}</b></div>
+      <div class="fact"><span>Actualizada</span><b>${fmtDate(a.updated) || "—"}</b></div>
+    </div>
+    <h2>Descripción</h2><div class="box">${esc(a.description || "Sin descripción.")}</div>
+    ${a.changelog ? `<h2>Novedades de la versión ${esc(a.version)}</h2><div class="box">${esc(a.changelog)}</div>` : ""}
+    <p class="note" style="margin-top:18px">Para instalarla en OrbytOS ábrela en <b>Dolphin Store</b> (se actualiza sola) o descarga el .orp y ábrelo con <b>Dolphin</b>.</p>
+    <h2>Reseñas</h2><div class="box" id="reviews" style="white-space:normal"><span class="spin"></span></div>
+    <h2>Escribe una reseña</h2><div id="writeReview"></div>`;
+  $("#bGet").onclick = () => download(a);
+  renderWriteReview(a);
+  await loadReviews(a);
+}
+
+function viewLocalApp(v, a) {
+  const r = ratings[a.app_id];
+  v.innerHTML = `<button class="back" data-go="${esc(current.from || "discover")}">‹ Volver</button>
+    <div class="detail-head">${iconHtml(a, true)}<div class="info"><h1>${esc(a.name)}</h1>
+      <div style="color:var(--sub)">${esc(a.subtitle)} · ${esc(a.category)}</div>
+      <div class="row" style="margin-top:14px"><span class="badge blue">${a.kind === "o" ? "App oficial de OrbytOS" : "Incluida en OrbytOS"}</span><span class="badge">AppCheck · Seguro</span></div></div></div>
+    <div class="facts">
+      <div class="fact"><span>Versión</span><b>${esc(a.version)}</b></div>
+      <div class="fact"><span>Desarrollador</span><b>OrbytOS</b></div>
+      <div class="fact"><span>Categoría</span><b>${esc(a.category)}</b></div>
+      <div class="fact"><span>Valoración</span><b>${r ? (r.sum / r.n).toFixed(1) + " ★ (" + r.n + ")" : "Sin reseñas"}</b></div>
+    </div>
+    <h2>Descripción</h2><div class="box">${esc(a.description)}</div>
+    <p class="note" style="margin-top:18px">${LOCAL_NOTE[a.kind]}</p>
+    <h2>Reseñas</h2><div class="box" id="reviews" style="white-space:normal"><span class="spin"></span></div>
+    <h2>Escribe una reseña</h2><div id="writeReview"></div>`;
+  renderWriteReview(a);
+  loadReviews(a);
+}
+
+async function loadReviews(a) {
+  try {
+    const revs = await list("store_reviews", `perPage=50&sort=-created&filter=${encodeURIComponent(`app_id='${pbFilterEscape(a.app_id)}'`)}`);
+    if (current.view !== "app" || current.id !== a.id) return;
+    $("#reviews").innerHTML = revs.length ? revs.map(x => `<div class="review"><div class="top"><b style="color:var(--text)">${esc(x.author_name)}</b><span>${esc(x.created_label || fmtDate(x.created))}</span></div>${starsHtml(+x.rating || 0)}<div>${esc(x.comment)}</div></div>`).join("") : `<span style="color:var(--sub)">Todavía no hay reseñas. ¡Sé el primero!</span>`;
+  } catch (e) { $("#reviews").textContent = "No se pudieron cargar las reseñas: " + e.message; }
+}
+
+function renderWriteReview(a) {
+  const box = $("#writeReview");
+  if (!session) { box.innerHTML = `<div class="note">Inicia sesión con tu OrbytAccount para valorar esta app. <button class="btn small primary" id="bRevIn" style="margin-left:8px">Entrar</button></div>`; $("#bRevIn").onclick = signIn; return; }
+  let rating = 5;
+  box.innerHTML = `<div class="form"><div class="rate-pick" id="rp">${[1, 2, 3, 4, 5].map(i => `<button data-r="${i}" class="on">★</button>`).join("")}</div>
+    <textarea id="revTxt" rows="3" maxlength="2000" placeholder="¿Qué te ha parecido ${esc(a.name)}?"></textarea><div><button class="btn primary" id="bRev">Publicar reseña</button></div></div>`;
+  $("#rp").onclick = e => { const b = e.target.closest("[data-r]"); if (!b) return; rating = +b.dataset.r; [...$("#rp").children].forEach(x => x.classList.toggle("on", +x.dataset.r <= rating)); };
+  $("#bRev").onclick = async () => {
+    const comment = $("#revTxt").value.trim(); if (!comment) return toast("Escribe un comentario");
+    $("#bRev").disabled = true;
+    try {
+      const now = new Date();
+      await pb("POST", "/api/collections/store_reviews/records", { app_id: a.app_id, author_account_id: session.id, author_name: session.name, author_email: session.email, rating, comment,
+        created_label: now.toLocaleDateString("es-ES") + " " + now.toTimeString().slice(0, 5) }, true);
+      const rr = ratings[a.app_id] || (ratings[a.app_id] = { sum: 0, n: 0 }); rr.sum += rating; rr.n++;
+      toast("¡Gracias por tu reseña!"); render();
+    } catch (e) { toast(e.message); $("#bRev").disabled = false; }
+  };
+}
+
+async function download(a) {
+  const btn = $("#bGet"); btn.disabled = true; btn.innerHTML = `<span class="spin"></span> Descargando…`;
+  try {
+    const rec = await pb("GET", `/api/collections/store_apps/records/${encodeURIComponent(a.id)}?fields=orp_b64,app_id,downloads`);
+    const bytes = b64ToBytes(rec.orp_b64 || "");
+    if (!bytes.length) throw new Error("El paquete está vacío");
+    const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    const link = document.createElement("a"); link.href = url; link.download = `${a.app_id}.orp`; document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    const n = (+rec.downloads || +a.downloads || 0) + 1;
+    pb("PATCH", `/api/collections/store_apps/records/${encodeURIComponent(a.id)}`, { downloads: n }).then(() => { a.downloads = n; }).catch(() => {});
+    toast(`${a.name} descargada`);
+  } catch (e) { toast("No se pudo descargar: " + e.message); }
+  btn.disabled = false; btn.textContent = "Descargar .orp";
+}
+
+// ───────────────────────── desarrolladores ─────────────────────────
+async function ensureDev() {
+  if (!session) { dev = null; return null; }
+  if (devChecked) return dev;
+  const items = await list("store_developers", `perPage=1&filter=${encodeURIComponent(`account_id='${pbFilterEscape(session.id)}'`)}`);
+  dev = items[0] || null; devChecked = true; return dev;
+}
+function needLogin(v, what) {
+  v.innerHTML = `<h1>${what}</h1><p class="lead">Usa tu perfil de desarrollador de OrbytOS: el mismo que en Craft.</p>
+    <div class="empty"><p>Inicia sesión con tu <b>OrbytAccount</b> para publicar y gestionar tus apps.</p><button class="btn primary" id="bLog">Continuar con OrbytAccount</button></div>`;
+  $("#bLog").onclick = signIn;
+}
+function devForm(v, then) {
+  v.innerHTML = `<h1>Cuenta de desarrollador</h1><p class="lead">Crea tu perfil de desarrollador de Dolphin Store. Es el mismo que usa Craft en OrbytOS y en Windows.</p>
+    <div class="form"><label>Nombre de desarrollador<input id="dName" maxlength="60" value="${esc(session.name)}"></label>
+    <label>Bio (opcional)<textarea id="dBio" rows="2" maxlength="300"></textarea></label>
+    <label>Web (opcional)<input id="dWeb" maxlength="200" placeholder="https://"></label>
+    <div><button class="btn primary" id="bDev">Crear cuenta de desarrollador</button></div></div>`;
+  $("#bDev").onclick = async () => {
+    const dev_name = $("#dName").value.trim(); if (!dev_name) return toast("Escribe un nombre de desarrollador");
+    $("#bDev").disabled = true;
+    try {
+      dev = await pb("POST", "/api/collections/store_developers/records", { account_id: session.id, email: session.email, dev_name, bio: $("#dBio").value.trim(), website: $("#dWeb").value.trim(), verified: true }, true);
+      devChecked = true; toast(`Cuenta de desarrollador «${dev_name}» creada`); then();
+    } catch (e) { toast(e.message); $("#bDev").disabled = false; }
+  };
+}
+
+async function withDev(v, title, fn) {
+  if (!session) return needLogin(v, title);
+  v.innerHTML = `<h1>${title}</h1><p class="lead"><span class="spin"></span> Comprobando tu cuenta de desarrollador…</p>`;
+  try { await ensureDev(); } catch (e) { v.innerHTML = `<h1>${title}</h1><div class="note err">${esc(e.message)}</div>`; return; }
+  if (!dev) return devForm(v, render);
+  fn();
+}
+
+function viewPublish(v) {
+  withDev(v, "Publicar app", () => {
+    const upd = current.update ? apps.find(x => x.id === current.update) : null;
+    v.innerHTML = `<h1>${upd ? "Actualizar " + esc(upd.name) : "Publicar app"}</h1>
+      <p class="lead">Publicas como <b>${esc(dev.dev_name)}</b>. Sube el paquete <b>.orp</b> que crea Craft (en OrbytOS o en Windows). Si está firmado con KeySign, la firma se conserva.</p>
+      <div class="drop" id="drop"><b>Arrastra aquí tu .orp</b><br>o haz clic para elegirlo</div>
+      <div id="pkgBox" style="margin-top:16px"></div>`;
+    const drop = $("#drop");
+    drop.onclick = () => $("#orpFile").click();
+    drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+    drop.ondragleave = () => drop.classList.remove("over");
+    drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); const f = e.dataTransfer.files[0]; if (f) pickOrp(f, upd); };
+    $("#orpFile").onchange = () => { const f = $("#orpFile").files[0]; $("#orpFile").value = ""; if (f) pickOrp(f, upd); };
+    if (pending) showPending(upd);
+  });
+}
+
+async function pickOrp(file, upd) {
+  try {
+    const pkg = parseOrp(new Uint8Array(await file.arrayBuffer()));
+    if (upd && pkg.meta.id !== upd.app_id) throw new Error(`Este paquete es «${pkg.meta.id}», pero estás actualizando «${upd.app_id}».`);
+    const threat = scanPackage(pkg);
+    pending = { pkg, threat, file: file.name };
+    showPending(upd);
+  } catch (e) { pending = null; $("#pkgBox").innerHTML = `<div class="note err">${esc(e.message)}</div>`; }
+}
+
+function showPending(upd) {
+  const { pkg, threat } = pending, m = pkg.meta;
+  const icon = pkg.files.get(m.icon || "assets/icon.png");
+  const iconB64 = icon ? bytesToB64(icon) : "";
+  const signed = !!m.ks_sig;
+  const existing = upd || apps.find(x => x.app_id === m.id && x.developer_account_id === session.id);
+  const taken = apps.find(x => x.app_id === m.id && x.developer_account_id !== session.id);
+  const reserved = LOCAL_IDS.has(String(m.id).toLowerCase());
+  $("#pkgBox").innerHTML = `
+    <div class="pkg">${iconHtml({ icon_b64: iconB64, name: m.name }, false)}<div style="flex:1;min-width:0"><b>${esc(m.name)}</b> <span style="color:var(--sub)">v${esc(m.version)} · ${esc(m.id)}</span><br>
+      <span class="badge ${signed ? "blue" : "warn"}">${signed ? "Firmado con KeySign" : "Sin firmar"}</span> <span class="badge ${threat ? "warn" : ""}">${threat ? "AppCheck: bloqueada" : "AppCheck: seguro"}</span>
+      <span style="color:var(--sub);font-size:13px"> · ${pkg.files.size} archivos · ${fmtSize(pkg.size)}</span></div></div>
+    ${threat ? `<div class="note err" style="margin-top:12px">AppCheck ha bloqueado esta app: ${esc(threat)}</div>` : ""}
+    ${taken ? `<div class="note err" style="margin-top:12px">El identificador «${esc(m.id)}» ya lo usa ${reserved ? "una app de OrbytOS" : "otro desarrollador"}. Cámbialo en Craft (pestaña App).</div>` : ""}
+    <div class="form" style="margin-top:14px">
+      <label>Categoría<select id="pCat">${CATEGORIES.map(c => `<option ${c === (m.category || "Utilidades") ? "selected" : ""}>${c}</option>`).join("")}</select></label>
+      <label>Descripción<textarea id="pDesc" rows="3">${esc(m.description)}</textarea></label>
+      <label>Novedades / changelog<textarea id="pLog" rows="3" placeholder="¿Qué hay de nuevo en esta versión?"></textarea></label>
+      <div class="row"><button class="btn primary" id="bPub" ${threat || taken ? "disabled" : ""}>${existing ? "Publicar actualización" : "Publicar en Dolphin Store"}</button><button class="btn" id="bCancel">Cancelar</button></div>
+    </div>`;
+  $("#bCancel").onclick = () => { pending = null; current.update = null; render(); };
+  $("#bPub").onclick = () => publish(existing);
+}
+
+async function publish(existing) {
+  const { pkg } = pending, m = pkg.meta;
+  const btn = $("#bPub"); btn.disabled = true; btn.innerHTML = `<span class="spin"></span> Publicando…`;
+  try {
+    // Igual que Craft: solo instalable desde Dolphin Store. Si NO está firmado se pone tu nombre de desarrollador
+    // como autor (con firma no se toca: el autor forma parte del hash de KeySign).
+    m.store_only = "true"; m.store_app_id = m.id;
+    if (!m.ks_sig) m.author = dev.dev_name;
+    const bytes = encodeOrp(pkg);
+    const icon = pkg.files.get(m.icon || "assets/icon.png");
+    const desc = $("#pDesc").value.trim();
+    const body = {
+      app_id: m.id, name: m.name, version: m.version || "1.0.0", category: $("#pCat").value || "Utilidades",
+      description: desc || m.description || "", changelog: $("#pLog").value.trim() || "Versión publicada desde Dolphin Store web.",
+      developer_account_id: session.id, developer_name: dev.dev_name, developer_email: session.email,
+      icon_b64: icon ? bytesToB64(icon) : "", orp_b64: bytesToB64(bytes), size_bytes: bytes.length, appcheck_score: 0,
+    };
+    if (existing) await pb("PATCH", `/api/collections/store_apps/records/${encodeURIComponent(existing.id)}`, body, true);
+    else await pb("POST", "/api/collections/store_apps/records", { ...body, downloads: 0 }, true);
+    toast(`${m.name} v${m.version} publicada en Dolphin Store`);
+    pending = null; current.update = null;
+    await loadApps(); current.view = "mine"; render();
+  } catch (e) { toast("Error publicando: " + e.message); btn.disabled = false; btn.textContent = existing ? "Publicar actualización" : "Publicar en Dolphin Store"; }
+}
+
+function viewMine(v) {
+  withDev(v, "Mis apps", () => {
+    const mine = apps.filter(a => a.developer_account_id === session.id);
+    v.innerHTML = `<h1>Mis apps</h1><p class="lead">Desarrollador: <b>${esc(dev.dev_name)}</b> · ${mine.length} app${mine.length === 1 ? "" : "s"} publicadas</p>
+      ${mine.length ? mine.map(a => `<div class="mine">${iconHtml(a)}<div class="meta"><b>${esc(a.name)}</b><br><span>v${esc(a.version)} · ${esc(a.category)} · ${(+a.downloads || 0)} descargas · ${fmtDate(a.updated)}</span></div>
+        <button class="btn small" data-open="${esc(a.id)}">Ver</button><button class="btn small primary" data-upd="${esc(a.id)}">Actualizar</button><button class="btn small danger" data-del="${esc(a.id)}">Borrar</button></div>`).join("")
+        : `<div class="empty">Aún no has publicado ninguna app. <a href="#" data-go="publish">Publica la primera</a>.</div>`}`;
+  });
+}
+
+// ───────────────────────── formato .orp (ORBPKG1) ─────────────────────────
+function parseOrp(b) {
+  if (dec.decode(b.subarray(0, 8)) !== "ORBPKG1\n") throw new Error("Esto no es un paquete .orp de OrbytOS.");
+  let pos = 8; const meta = {}, files = new Map(); let count = 0;
+  const line = () => { let e = b.indexOf(10, pos); if (e < 0) e = b.length; const l = dec.decode(b.subarray(pos, e)).replace(/\r$/, ""); pos = e + 1; return l; };
+  while (pos < b.length) {
+    const l = line();
+    if (l.startsWith("FILES=")) { count = +l.slice(6) || 0; break; }
+    const i = l.indexOf("="); if (i > 0) meta[l.slice(0, i)] = l.slice(i + 1);
+  }
+  for (let n = 0; n < count; n++) {
+    const l = line(); if (!l.startsWith("FILE ")) throw new Error("Paquete .orp dañado");
+    const sp = l.lastIndexOf(" "), path = l.slice(5, sp), len = +l.slice(sp + 1);
+    if (!(len >= 0) || pos + len > b.length) throw new Error("Paquete .orp truncado");
+    files.set(path, b.slice(pos, pos + len)); pos += len; if (b[pos] === 10) pos++;
+  }
+  if (!meta.id || !meta.name) throw new Error("Al paquete le falta el identificador o el nombre.");
+  if (meta.native === "true") throw new Error("Las apps nativas no se pueden publicar en Dolphin Store.");
+  meta.version = meta.version || "1.0.0";
+  return { meta, files, size: b.length };
+}
+const HEAD_KEYS = ["id", "name", "version", "author", "category", "description", "entry", "native", "icon"];
+const KS_KEYS = ["ks_cert", "ks_account", "ks_issuer", "ks_fp", "ks_hash", "ks_sig", "ks_os"];
+function encodeOrp(pkg) {
+  const m = pkg.meta, clean = v => String(v ?? "").replace(/[\r\n]/g, " ");
+  const d = { entry: "main.orb", native: "false", icon: "assets/icon.png", author: "Developer", category: "Utilidades", description: "" };
+  let head = "ORBPKG1\n" + HEAD_KEYS.map(k => `${k}=${clean(m[k] ?? d[k] ?? "")}`).join("\n") + "\n";
+  for (const k of KS_KEYS) if (m[k]) head += `${k}=${clean(m[k])}\n`;
+  if (m.store_only === "true") head += "store_only=true\n";
+  if (m.store_app_id) head += `store_app_id=${clean(m.store_app_id)}\n`;
+  head += `FILES=${pkg.files.size}\n`;
+  const parts = [enc.encode(head)];
+  for (const [path, data] of pkg.files) parts.push(enc.encode(`FILE ${path} ${data.length}\n`), data, enc.encode("\n"));
+  const out = new Uint8Array(parts.reduce((a, p) => a + p.length, 0)); let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+// Mismas reglas que KeySign en OrbytOS (scan_package_for_malware).
+function scanPackage(pkg) {
+  for (const [path, bytes] of pkg.files) {
+    if (/\.(png|jpe?g|webp)$/i.test(path)) continue;
+    let txt; try { txt = new TextDecoder("utf-8", { fatal: true }).decode(bytes).toLowerCase(); } catch (e) { continue; }
+    if (txt.includes("orbyt_malware_signature") || txt.includes("keysign_malware_test")) return `firma de malware detectada en ${path}`;
+    if (txt.includes("/.keysign/device.key") || txt.includes("/.keysafe") || txt.includes("erikaccount_session")) return `intento de robo de credenciales en ${path}`;
+    if (txt.includes("rm -rf /") || txt.includes("wipe_state")) return `modificación destructiva del sistema en ${path}`;
+  }
+  return null;
+}
+function bytesToB64(u8) { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); }
+function b64ToBytes(b64) { const s = atob(b64.replace(/\s/g, "")); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; }
+
+// ───────────────────────── eventos ─────────────────────────
+document.addEventListener("click", async e => {
+  const nav = e.target.closest(".nav"); if (nav) { current = { view: nav.dataset.view }; $("#q").value = ""; render(); return; }
+  const go = e.target.closest("[data-go]"); if (go) { e.preventDefault(); current = { view: go.dataset.go }; render(); return; }
+  const card = e.target.closest("[data-app]"); if (card) { current = { view: "app", id: card.dataset.app, from: current.view === "app" ? "discover" : current.view }; $("#q").value = ""; render(); scrollTo(0, 0); return; }
+  const cat = e.target.closest("[data-cat]"); if (cat) { current.cat = cat.dataset.cat; render(); return; }
+  const op = e.target.closest("[data-open]"); if (op) { current = { view: "app", id: op.dataset.open, from: "mine" }; render(); return; }
+  const up = e.target.closest("[data-upd]"); if (up) { pending = null; current = { view: "publish", update: up.dataset.upd }; render(); return; }
+  const del = e.target.closest("[data-del]");
+  if (del) {
+    const a = apps.find(x => x.id === del.dataset.del); if (!a) return;
+    if (!confirm(`¿Borrar «${a.name}» de Dolphin Store? Los usuarios ya no podrán descargarla ni recibir actualizaciones.`)) return;
+    try { await pb("DELETE", `/api/collections/store_apps/records/${encodeURIComponent(a.id)}`, undefined, true); apps = apps.filter(x => x !== a); toast(`${a.name} borrada`); render(); }
+    catch (err) { toast(err.message); }
+  }
+});
+$("#q").addEventListener("input", () => { if (current.view === "app") current = { view: "discover" }; render(); });
+
+(async () => {
+  try { const s = await completeSignIn(); if (s) toast(`Hola, ${s.name}`); } catch (e) { toast(e.message); }
+  renderMe(); render();
+  try { await loadApps(); } catch (e) { loaded = true; community = []; apps = [...LOCAL_APPS]; toast("No se pudo cargar el catálogo: " + e.message); }
+  render();
+})();
+</script>
+</body>
+</html>

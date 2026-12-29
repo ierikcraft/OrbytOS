@@ -1625,8 +1625,8 @@ impl PhoneMirrorApp {
         let sr = self.last_screen_rect.get();
         if sr.w > 0 && sr.h > 0 {
             self.drag_cur = (
-                mx.clamp(sr.x, sr.right() - 1),
-                my.clamp(sr.y, sr.bottom() - 1),
+                mx.clamp(sr.x, (sr.right() - 1).max(sr.x)),
+                my.clamp(sr.y, (sr.bottom() - 1).max(sr.y)),
             );
         }
         true

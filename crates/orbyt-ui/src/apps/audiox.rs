@@ -742,6 +742,8 @@ struct AudioTrack {
     format: &'static str,
     size_bytes: usize,
     dur_ms: u64,
+    /// `fs::file_stamp` when the metadata was read.
+    stamp: Option<u64>,
 }
 
 pub struct AudioxApp {
@@ -827,10 +829,15 @@ impl AudioxApp {
 
     pub fn refresh(&mut self) {
         let prev_sel = self.selected.and_then(|i| self.tracks.get(i).map(|t| t.path.clone()));
-        self.tracks.clear();
+        // Unchanged files keep their parsed metadata: refresh runs on every
+        // filesystem write, and re-reading every song each time made the whole
+        // desktop stutter.
+        let mut old: alloc::collections::BTreeMap<String, AudioTrack> =
+            self.tracks.drain(..).map(|t| (t.path.clone(), t)).collect();
         let mut seen = BTreeSet::new();
         for dir in &SCAN_DIRS {
-            let Ok(list) = fs::list_dir(dir) else { continue };
+            let dir = fs::normalize_path("/", dir);
+            let Ok(list) = fs::list_dir(&dir) else { continue };
             for ent in list {
                 if ent.is_dir || !is_audio_filename(&ent.name) {
                     continue;
@@ -838,6 +845,13 @@ impl AudioxApp {
                 let full = format!("{}/{}", dir, ent.name);
                 if !seen.insert(full.clone()) {
                     continue;
+                }
+                let stamp = fs::file_stamp(&full);
+                if let Some(t) = old.remove(&full) {
+                    if stamp.is_some() && t.stamp == stamp {
+                        self.tracks.push(t);
+                        continue;
+                    }
                 }
                 if let Ok(bytes) = fs::read_file(&full) {
                     let meta = parse_audio_meta(&ent.name, &bytes);
@@ -849,8 +863,15 @@ impl AudioxApp {
                         format: meta.format,
                         size_bytes: bytes.len(),
                         dur_ms: meta.dur_ms,
+                        stamp,
                     });
                 }
+            }
+        }
+        // Files opened from elsewhere stay in the list while they exist.
+        for (path, t) in old {
+            if !seen.contains(&path) && t.stamp.is_some() && fs::file_stamp(&path) == t.stamp {
+                self.tracks.push(t);
             }
         }
         self.tracks.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
@@ -878,6 +899,7 @@ impl AudioxApp {
                     format: meta.format,
                     size_bytes: bytes.len(),
                     dur_ms: meta.dur_ms,
+                    stamp: fs::file_stamp(&norm),
                 },
             );
             self.selected = Some(0);
@@ -991,7 +1013,7 @@ impl AudioxApp {
             let ry = rect.y + 44 + i as i32 * 32;
             let active = self.folder == *f;
             if active {
-                fill_rounded_rect(canvas, rect.x + 8, ry, SIDEBAR_W - 16, 28, 7, theme.accent);
+                crate::liquidkit::select(canvas, "audiox.sidebar", i as u64, orbyt_gfx::Rect::new(rect.x + 8, ry, SIDEBAR_W - 16, 28), 7, theme.accent);
             }
             let fg = if active { Color::WHITE } else { theme.text_primary };
             draw_text(canvas, rect.x + 18, ry + 6, label, FontStyle::Ui12, fg);
@@ -1129,7 +1151,7 @@ impl AudioxApp {
                     Color::rgb(139, 92, 246),
                 );
             }
-            let kx = (track_r.x + filled).clamp(track_r.x + 4, track_r.right() - 4);
+            let kx = (track_r.x + filled).clamp(track_r.x + 4, (track_r.right() - 4).max(track_r.x + 4));
             fill_circle_aa(canvas, kx, track_r.y + 3, 5, Color::WHITE);
         }
         draw_text(canvas, prog.x, prog.bottom() + 2, &Self::fmt_time(cur_pos), FontStyle::Ui12, theme.text_muted);
@@ -1183,7 +1205,7 @@ impl AudioxApp {
         if vf > 0 {
             fill_rounded_rect(canvas, vol_r.x, vol_r.y + 3, vf, 6, 3, theme.accent);
         }
-        fill_circle_aa(canvas, (vol_r.x + vf).clamp(vol_r.x + 4, vol_r.right() - 4), vol_r.y + 6, 5, Color::WHITE);
+        fill_circle_aa(canvas, (vol_r.x + vf).clamp(vol_r.x + 4, (vol_r.right() - 4).max(vol_r.x + 4)), vol_r.y + 6, 5, Color::WHITE);
 
         // Library track list
         fill_rounded_rect(canvas, list_r.x, list_r.y, list_r.w, list_r.h, 10, theme.surface_elevated.with_alpha(120));
@@ -1312,7 +1334,7 @@ impl AudioxApp {
                 self.selected.and_then(|i| self.tracks.get(i).map(|t| t.dur_ms)).unwrap_or(0)
             };
             if dur > 0 {
-                let rel = (mx - prog.x).clamp(0, prog.w) as u64;
+                let rel = (mx - prog.x).clamp(0, (prog.w).max(0)) as u64;
                 seek_ms((rel * dur) / prog.w.max(1) as u64);
             }
             return AppAction::None;
@@ -1320,7 +1342,7 @@ impl AudioxApp {
 
         let vol_hit = Rect::new(vol_r.x - 4, vol_r.y - 6, vol_r.w + 8, 24);
         if vol_hit.contains(mx, my) {
-            let v = (((mx - vol_r.x).clamp(0, vol_r.w) * 100) / vol_r.w.max(1)) as u8;
+            let v = (((mx - vol_r.x).clamp(0, (vol_r.w).max(0)) * 100) / vol_r.w.max(1)) as u8;
             set_volume(v);
             return AppAction::None;
         }
@@ -1427,6 +1449,6 @@ impl AudioxApp {
             return;
         }
         let max_s = (self.visible_indices().len() as i32 * 44 - 160).max(0);
-        self.scroll_y = (self.scroll_y + delta * 36).clamp(0, max_s);
+        self.scroll_y = (self.scroll_y + delta * 36).clamp(0, (max_s).max(0));
     }
 }

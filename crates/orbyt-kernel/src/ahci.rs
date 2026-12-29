@@ -4,7 +4,7 @@ use alloc::alloc::{alloc_zeroed, Layout};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
-use crate::memory::SpinLock;
+use crate::memory::YieldMutex;
 use crate::pci;
 
 const AHCI_CAP: usize = 0x00;
@@ -34,9 +34,13 @@ const SATA_SIG_ATA: u32 = 0x0000_0101;
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xEA;
+const ATA_CMD_IDENTIFY: u8 = 0xEC;
 
 const BOUNCE_SECTORS: usize = 128; // 64 KiB
 const BOUNCE_BYTES: usize = BOUNCE_SECTORS * 512;
+/// Transfers bigger than the bounce buffer go straight to or from the caller's memory (it is
+/// physically contiguous: memory is identity mapped), this many sectors per command.
+const DIRECT_SECTORS: usize = 2048; // 1 MiB
 
 #[repr(C)]
 struct HbaCmdHeader {
@@ -62,11 +66,21 @@ struct AhciController {
     cmd_list: *mut HbaCmdHeader,
     cmd_table: *mut u8,
     bounce: *mut u8,
+    dma64: bool,
+}
+
+impl AhciController {
+    /// Whether the controller can reach this memory by itself.
+    fn reaches(&self, p: *const u8, bytes: usize) -> bool {
+        p as usize % 2 == 0 && (self.dma64 || p as u64 + bytes as u64 <= 0x1_0000_0000)
+    }
 }
 
 unsafe impl Send for AhciController {}
 
-static AHCI: SpinLock<Option<AhciController>> = SpinLock::new(None);
+/// Interrupts stay on while a command runs: writing hundreds of MiB, or emptying the disk's
+/// cache, takes seconds.
+static AHCI: YieldMutex<Option<AhciController>> = YieldMutex::new(None);
 static READY: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
@@ -140,29 +154,125 @@ unsafe fn start_port(port_base: usize) {
     mmio_write32(port_base + PORT_CMD, cmd | PORT_CMD_FRE | PORT_CMD_ST);
 }
 
-pub fn init() -> Option<(usize, u8)> {
-    let devs = pci::devices();
-    let dev = devs
-        .into_iter()
-        .find(|d| d.class_code == 0x01 && d.subclass == 0x06)?;
-
-    let abar = unsafe {
-        let cmd = pci::read_config(dev.bus, dev.slot, dev.func, 0x04);
-        pci::write_config(dev.bus, dev.slot, dev.func, 0x04, cmd | 0x06);
-        let bar5 = pci::read_config(dev.bus, dev.slot, dev.func, 0x24);
-        (bar5 & 0xFFFF_FFF0) as usize
-    };
-    if abar == 0 {
-        return None;
+/// Internal disks that are not NVMe: SATA (AHCI), else IDE. The one with OrbytOS if any has it.
+pub fn init() -> bool {
+    let sata = find_sata();
+    if let Some((abar, port)) = sata {
+        crate::serial_println!("[OK] AHCI SATA disk ready (ABAR 0x{:x}, port {})", abar, port);
+        if crate::persist::on_sata() {
+            return true;
+        }
     }
+    IDE.store(true, Ordering::Release);
+    let ide = crate::ide::init(sata.is_none(), crate::persist::on_sata);
+    IDE.store(ide, Ordering::Release);
+    if ide && crate::persist::on_sata() {
+        return true;
+    }
+    // Last, the memories soldered to the board of small laptops and tablets.
+    IDE.store(false, Ordering::Release);
+    EMMC.store(true, Ordering::Release);
+    let emmc = crate::sdhci::init(sata.is_none() && !ide, crate::persist::on_sata);
+    EMMC.store(emmc, Ordering::Release);
+    IDE.store(ide && !emmc, Ordering::Release);
+    ide || emmc || sata.is_some()
+}
 
+/// The disk in use is an IDE one.
+static IDE: AtomicBool = AtomicBool::new(false);
+/// The disk in use is an eMMC memory.
+static EMMC: AtomicBool = AtomicBool::new(false);
+
+/// Every SATA disk: (registers of its controller, port).
+pub(crate) fn sata_ports() -> alloc::vec::Vec<(usize, u8)> {
+    let mut disks: alloc::vec::Vec<(usize, u8)> = alloc::vec::Vec::new();
+    for dev in pci::devices().iter().filter(|d| {
+        // Intel and AMD boards in RAID mode keep the same registers.
+        let raid = d.subclass == 0x04
+            && ((d.vendor_id == 0x8086 && !crate::vmd::is_vmd(d))
+                || (d.vendor_id == 0x1022 && matches!(d.device_id, 0x43BD | 0x7905 | 0x7916 | 0x7917))
+                || (d.vendor_id == 0x1002 && matches!(d.device_id, 0x4392 | 0x4393)));
+        d.class_code == 0x01 && (d.subclass == 0x06 || raid)
+    }) {
+        if let Some(abar) = pci::open(dev, 5, 0x1100) {
+            disks.extend(ports(abar as usize).into_iter().map(|p| (abar as usize, p)));
+        }
+    }
+    disks
+}
+
+/// Reads who the disk in use is: (model, sectors, bytes per sector).
+fn identify() -> Option<(alloc::string::String, u64, u32)> {
+    let guard = AHCI.lock();
+    let ctrl = guard.as_ref()?;
+    let w = unsafe {
+        exec_ata(ctrl, ATA_CMD_IDENTIFY, 0, 1, false, ctrl.bounce).ok()?;
+        core::slice::from_raw_parts(ctrl.bounce as *const u16, 256)
+    };
+    let model: alloc::vec::Vec<u8> = w[27..47].iter().flat_map(|x| x.to_be_bytes()).collect();
+    let lba48 = w[83] & 1 << 10 != 0;
+    let sectors = if lba48 { w[100] as u64 | (w[101] as u64) << 16 | (w[102] as u64) << 32 } else { 0 };
+    // Bit 14 set and 15 clear: the word is valid.
+    let size = if w[106] & 0xD000 == 0x5000 { (w[117] as u32 | (w[118] as u32) << 16) * 2 } else { 512 };
+    Some((alloc::string::String::from_utf8_lossy(&model).trim().into(), sectors, size))
+}
+
+/// Uses this disk from now on, and says who it is.
+pub(crate) fn select_sata((abar, port): (usize, u8)) -> Option<(alloc::string::String, u64, u32)> {
+    IDE.store(false, Ordering::Release);
+    EMMC.store(false, Ordering::Release);
+    open_port(abar, port)?;
+    identify()
+}
+
+pub(crate) fn release_sata((abar, port): (usize, u8)) {
+    close_port(abar, port);
+}
+
+pub(crate) fn select_ide(d: crate::ide::Drive) {
+    crate::ide::select(d);
+    EMMC.store(false, Ordering::Release);
+    IDE.store(true, Ordering::Release);
+}
+
+pub(crate) fn select_emmc(base: u64) -> Result<(), &'static str> {
+    crate::sdhci::select(base)?;
+    IDE.store(false, Ordering::Release);
+    EMMC.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// The disk that holds OrbytOS, else the first.
+fn find_sata() -> Option<(usize, u8)> {
+    let disks = sata_ports();
+    let first = *disks.first()?;
+    if disks.len() > 1 {
+        for &(abar, p) in &disks {
+            if open_port(abar, p).is_some() && crate::persist::on_sata() {
+                return Some((abar, p));
+            }
+            close_port(abar, p);
+        }
+    }
+    open_port(first.0, first.1)
+}
+
+/// Stops a port's DMA, so that its buffers are no longer in use.
+fn close_port(abar: usize, p: u8) {
+    READY.store(false, Ordering::Release);
+    *AHCI.lock() = None;
+    unsafe { stop_port(abar + 0x100 + p as usize * 0x80) };
+}
+
+/// Ports of a controller with a disk on them.
+fn ports(abar: usize) -> alloc::vec::Vec<u8> {
     unsafe {
         let ghc = mmio_read32(abar + AHCI_GHC);
         mmio_write32(abar + AHCI_GHC, ghc | (1 << 31));
         fence(Ordering::SeqCst);
 
         let pi = mmio_read32(abar + AHCI_PI);
-        let mut active_port: Option<(usize, u8)> = None;
+        let mut found = alloc::vec::Vec::new();
         for p in 0..32u8 {
             if (pi & (1 << p)) == 0 {
                 continue;
@@ -174,13 +284,17 @@ pub fn init() -> Option<(usize, u8)> {
             if det == 3 && ipm == 1 {
                 let sig = mmio_read32(port_base + PORT_SIG);
                 if sig == SATA_SIG_ATA {
-                    active_port = Some((port_base, p));
-                    break;
+                    found.push(p);
                 }
             }
         }
+        found
+    }
+}
 
-        let (port_base, port_num) = active_port?;
+fn open_port(abar: usize, port_num: u8) -> Option<(usize, u8)> {
+    unsafe {
+        let port_base = abar + 0x100 + port_num as usize * 0x80;
         stop_port(port_base);
 
         let dma64 = (mmio_read32(abar + AHCI_CAP) & CAP_S64A) != 0;
@@ -208,6 +322,7 @@ pub fn init() -> Option<(usize, u8)> {
             cmd_list,
             cmd_table,
             bounce,
+            dma64,
         });
         READY.store(true, Ordering::Release);
         Some((abar, port_num))
@@ -215,7 +330,20 @@ pub fn init() -> Option<(usize, u8)> {
 }
 
 pub fn is_ready() -> bool {
-    READY.load(Ordering::Acquire)
+    READY.load(Ordering::Acquire) || is_ide() || is_emmc()
+}
+
+pub fn is_emmc() -> bool {
+    EMMC.load(Ordering::Acquire)
+}
+
+/// What the disk in use is connected by.
+pub fn kind() -> &'static str {
+    if is_emmc() { "eMMC" } else if is_ide() { "IDE" } else { "SATA" }
+}
+
+pub fn is_ide() -> bool {
+    IDE.load(Ordering::Acquire)
 }
 
 unsafe fn exec_ata(
@@ -224,6 +352,7 @@ unsafe fn exec_ata(
     lba: u64,
     sectors: u16,
     write: bool,
+    buf: *const u8,
 ) -> Result<(), &'static str> {
     for _ in 0..1_000_000 {
         let tfd = mmio_read32(ctrl.port_base + PORT_TFD);
@@ -251,8 +380,8 @@ unsafe fn exec_ata(
 
     if has_data {
         let prdt = &mut *(ctrl.cmd_table.add(0x80) as *mut HbaPrdtEntry);
-        prdt.dba = lo32(ctrl.bounce);
-        prdt.dbau = hi32(ctrl.bounce);
+        prdt.dba = lo32(buf);
+        prdt.dbau = hi32(buf);
         prdt.rsv = 0;
         prdt.dbc = (bytes - 1) as u32;
     }
@@ -276,7 +405,15 @@ unsafe fn exec_ata(
     fence(Ordering::SeqCst);
     mmio_write32(ctrl.port_base + PORT_CI, 1);
 
-    for _ in 0..4_000_000 {
+    // A slow command (a flush) must not keep a core busy: after a while, let others use it.
+    let may_yield = crate::io::interrupts_enabled() && crate::thread::is_worker_thread();
+    for i in 0..4_000_000u32 {
+        if may_yield && i > 300 {
+            crate::thread::sleep_ms(1);
+            if i > 60_000 {
+                break;
+            }
+        }
         let ci = mmio_read32(ctrl.port_base + PORT_CI);
         let is = mmio_read32(ctrl.port_base + PORT_IS);
         if (is & (1 << 30)) != 0 {
@@ -301,17 +438,30 @@ pub fn read_sectors(lba: u64, count: u32, buf: &mut [u8]) -> Result<(), &'static
     if buf.len() < expected {
         return Err("Buffer de lectura insuficiente");
     }
-    let guard = AHCI.lock();
-    let ctrl = guard.as_ref().ok_or("AHCI no inicializado")?;
-
+    if is_ide() {
+        return crate::ide::read(lba, &mut buf[..expected]);
+    }
+    if is_emmc() {
+        return crate::sdhci::read(lba, &mut buf[..expected]);
+    }
     let mut cur_lba = lba;
     let mut rem = count as usize;
     let mut off = 0usize;
     while rem > 0 {
-        let chunk = rem.min(BOUNCE_SECTORS);
+        // One command at a time, so other threads get their turn at the disk in between.
+        let guard = AHCI.lock();
+        let ctrl = guard.as_ref().ok_or("AHCI no inicializado")?;
+        let chunk;
         unsafe {
-            exec_ata(ctrl, ATA_CMD_READ_DMA_EXT, cur_lba, chunk as u16, false)?;
-            core::ptr::copy_nonoverlapping(ctrl.bounce, buf.as_mut_ptr().add(off), chunk * 512);
+            let dst = buf.as_mut_ptr().add(off);
+            if rem > BOUNCE_SECTORS && ctrl.reaches(dst, rem.min(DIRECT_SECTORS) * 512) {
+                chunk = rem.min(DIRECT_SECTORS);
+                exec_ata(ctrl, ATA_CMD_READ_DMA_EXT, cur_lba, chunk as u16, false, dst)?;
+            } else {
+                chunk = rem.min(BOUNCE_SECTORS);
+                exec_ata(ctrl, ATA_CMD_READ_DMA_EXT, cur_lba, chunk as u16, false, ctrl.bounce)?;
+                core::ptr::copy_nonoverlapping(ctrl.bounce, dst, chunk * 512);
+            }
         }
         cur_lba += chunk as u64;
         rem -= chunk;
@@ -325,24 +475,39 @@ pub fn write_sectors(lba: u64, count: u32, data: &[u8]) -> Result<(), &'static s
     if data.len() < expected {
         return Err("Datos insuficientes para escribir");
     }
-    let guard = AHCI.lock();
-    let ctrl = guard.as_ref().ok_or("AHCI no inicializado")?;
-
+    if is_ide() {
+        return crate::ide::write(lba, &data[..expected]);
+    }
+    if is_emmc() {
+        return crate::sdhci::write(lba, &data[..expected]);
+    }
     let mut cur_lba = lba;
     let mut rem = count as usize;
     let mut off = 0usize;
     while rem > 0 {
-        let chunk = rem.min(BOUNCE_SECTORS);
+        // One command at a time, so other threads get their turn at the disk in between.
+        let guard = AHCI.lock();
+        let ctrl = guard.as_ref().ok_or("AHCI no inicializado")?;
+        let chunk;
         unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr().add(off), ctrl.bounce, chunk * 512);
-            exec_ata(ctrl, ATA_CMD_WRITE_DMA_EXT, cur_lba, chunk as u16, true)?;
+            let src = data.as_ptr().add(off);
+            if rem > BOUNCE_SECTORS && ctrl.reaches(src, rem.min(DIRECT_SECTORS) * 512) {
+                chunk = rem.min(DIRECT_SECTORS);
+                exec_ata(ctrl, ATA_CMD_WRITE_DMA_EXT, cur_lba, chunk as u16, true, src)?;
+            } else {
+                chunk = rem.min(BOUNCE_SECTORS);
+                core::ptr::copy_nonoverlapping(src, ctrl.bounce, chunk * 512);
+                exec_ata(ctrl, ATA_CMD_WRITE_DMA_EXT, cur_lba, chunk as u16, true, ctrl.bounce)?;
+            }
         }
         cur_lba += chunk as u64;
         rem -= chunk;
         off += chunk * 512;
     }
+    let guard = AHCI.lock();
+    let ctrl = guard.as_ref().ok_or("AHCI no inicializado")?;
     unsafe {
-        let _ = exec_ata(ctrl, ATA_CMD_FLUSH_CACHE_EXT, 0, 0, false);
+        let _ = exec_ata(ctrl, ATA_CMD_FLUSH_CACHE_EXT, 0, 0, false, ctrl.bounce);
     }
     Ok(())
 }

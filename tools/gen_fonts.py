@@ -7,8 +7,29 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parent.parent
 OUT_FILE = ROOT / "crates" / "orbyt-gfx" / "src" / "font_data.rs"
 
-EXTRA_CHARS = "áéíóúñüàèòçïÁÉÍÓÚÑÜÀÈÒÇÏ·¿¡°×÷—•←→−…"
-CHARS = sorted(set([chr(c) for c in range(0x20, 0x7F)] + list(EXTRA_CHARS)), key=ord)
+EXTRA_CHARS = "áéíóúñüàèòçïÁÉÍÓÚÑÜÀÈÒÇÏ·¿¡°×÷—•←→−…★☆"
+# Text fonts: all of Latin-1 and Latin Extended-A, Cyrillic, typography, arrows, maths and boxes.
+WIDE_CHARS = (
+    [chr(c) for c in range(0xA0, 0x180) if c != 0xAD]
+    + [chr(c) for c in range(0x400, 0x460)]
+    + list("ƒπαβγδεθλμσφωΔΣΩΦ–‘’‚“”„†‡‰‹›€₧™№↑↓↔↕↵⇧⌘⌥⌫⌐√∞≈≠≡≤≥∂∑∏∫∩")
+    + [chr(c) for c in range(0x2550, 0x256D)]
+    + list("─│┌┐└┘├┤┬┴┼▀▄█▌▐░▒▓■□▪▫▲△▶▸▼▾◀◂●○◆◇✓✗✕")
+)
+# Titles only (32 and 56 px): the same letters, without Cyrillic, boxes or shapes.
+TITLE_CHARS = [chr(c) for c in range(0xA0, 0x180) if c != 0xAD] + list("–‘’“”„‹›€™↑↓√≤≥≈")
+SYMBOL_CHARS = set("★☆")
+SYMBOL_FONT_CANDIDATES = ["C:/Windows/Fonts/seguisym.ttf", "C:/Windows/Fonts/segoeui.ttf"]
+BASE_CHARS = [chr(c) for c in range(0x20, 0x7F)] + list(EXTRA_CHARS)
+
+
+def chars_for(size: int) -> list[str]:
+    return sorted(set(BASE_CHARS + (TITLE_CHARS if size > 20 else WIDE_CHARS)), key=ord)
+
+
+def lacks(font: ImageFont.FreeTypeFont, ch: str) -> bool:
+    """Whether `font` draws its "missing character" box for `ch`."""
+    return not ch.isspace() and bytes(font.getmask(ch)) == bytes(font.getmask("\U0010FFFE"))
 
 FONT_SPECS = [
     ("FONT_UI_12", ["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf"], 12),
@@ -42,6 +63,8 @@ def rust_char_literal(ch: str) -> str:
 def rasterize_font(name: str, font: ImageFont.FreeTypeFont, size: int) -> tuple[str, int]:
     ascent, descent = font.getmetrics()
     line_height = max(ascent + descent, size + 2)
+    sym_font = find_font(SYMBOL_FONT_CANDIDATES, size)
+    sym_ascent, _ = sym_font.getmetrics()
     pad = 16
     tmp_w = size * 3 + pad * 2
     tmp_h = line_height + pad * 2
@@ -49,11 +72,24 @@ def rasterize_font(name: str, font: ImageFont.FreeTypeFont, size: int) -> tuple[
     bitmap = bytearray()
     glyph_entries: list[str] = []
 
-    for ch in CHARS:
-        advance = max(1, min(255, int(round(font.getlength(ch)))))
+    mono = "MONO" in name
+    for ch in chars_for(size):
+        fallback = ch not in SYMBOL_CHARS and lacks(font, ch)
+        if fallback and lacks(sym_font, ch):
+            print(f"  {name}: no font has {ch!r} (U+{ord(ch):04X})")
+            continue
+        if ch in SYMBOL_CHARS or fallback:
+            active_font = sym_font
+            draw_y = pad + (ascent - sym_ascent)
+        else:
+            active_font = font
+            draw_y = pad
+        advance = max(1, min(255, int(round(active_font.getlength(ch)))))
+        if mono and fallback:
+            advance = int(round(font.getlength("M")))  # keep the terminal's columns
         img = Image.new("L", (tmp_w, tmp_h), 0)
         draw = ImageDraw.Draw(img)
-        draw.text((pad, pad), ch, font=font, fill=255)
+        draw.text((pad, draw_y), ch, font=active_font, fill=255)
         bbox = img.getbbox()
         if bbox is None:
             glyph_entries.append(
@@ -132,7 +168,7 @@ def main() -> None:
         section, nbytes = rasterize_font(name, font, size)
         parts.append(section)
         total_bytes += nbytes
-        print(f"Rasterized {name}: {len(CHARS)} glyphs, {nbytes} bitmap bytes")
+        print(f"Rasterized {name}: {len(chars_for(size))} glyphs, {nbytes} bitmap bytes")
 
     OUT_FILE.write_text("\n".join(parts), encoding="utf-8")
     print(f"Wrote {OUT_FILE} ({OUT_FILE.stat().st_size} bytes total, {total_bytes} raw bitmap bytes)")

@@ -577,7 +577,8 @@ def gen_launchpad(sq_mask: Image.Image) -> Image.Image:
 
 
 def gen_calendar(sq_mask: Image.Image) -> Image.Image:
-    """macOS Calendar icon: white squircle with crimson header band and bold date."""
+    """macOS Calendar icon: white squircle with crimson header band. The system draws today's
+    month and day over it (see save_calendar_text)."""
     img = vgradient(HI, (254, 255, 255), (234, 238, 246))
     draw = ImageDraw.Draw(img)
     header_h = 64
@@ -585,11 +586,30 @@ def gen_calendar(sq_mask: Image.Image) -> Image.Image:
         c = lerp_color((248, 82, 74), (212, 42, 38), y / max(1, header_h - 1))
         draw.line([(0, y), (HI, y)], fill=(*c, 255))
     draw.rectangle([0, header_h, HI, header_h + 2], fill=(0, 0, 0, 24))
+    return finish_squircle(img, sq_mask, rim_alpha=75)
+
+
+CALENDAR_MONTHS = [
+    "ENE FEB MAR ABR MAY JUN JUL AGO SEP OCT NOV DIC".split(),
+    "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(),
+    "GEN FEB MAR ABR MAI JUN JUL AGO SET OCT NOV DES".split(),
+]
+
+
+def save_calendar_text() -> None:
+    """Alpha masks for the Calendar icon: 31 days, then 12 months in Spanish, English and
+    Catalan. Each is a full-width strip: rows 3/8..15/16 of the icon (day), 1/16..3/8 (month)."""
     f_mon = load_font(26, bold=True)
     f_day = load_font(82, bold=True)
-    draw.text((HI // 2, 36), "DIC", font=f_mon, fill=(255, 255, 255, 248), anchor="mm")
-    draw.text((HI // 2, 124), "5", font=f_day, fill=(36, 40, 50, 255), anchor="mm")
-    return finish_squircle(img, sq_mask, rim_alpha=75)
+    for sz in (64, 48, 24):
+        out = bytearray()
+        for text, y, font, top, bottom in [
+            (str(d), 124, f_day, sz * 3 // 8, sz * 15 // 16) for d in range(1, 32)
+        ] + [(m, 36, f_mon, sz // 16, sz * 3 // 8) for lang in CALENDAR_MONTHS for m in lang]:
+            hi = Image.new("L", (HI, HI), 0)
+            ImageDraw.Draw(hi).text((HI // 2, y), text, font=font, fill=255, anchor="mm")
+            out += hi.resize((sz, sz), Image.Resampling.LANCZOS).crop((0, top, sz, bottom)).tobytes()
+        (ASSETS_DIR / f"calendar_text_{sz}.alpha").write_bytes(bytes(out))
 
 
 def gen_clock(sq_mask: Image.Image) -> Image.Image:
@@ -701,6 +721,119 @@ def gen_dolphin(sq_mask: Image.Image) -> Image.Image:
     draw.polygon([(bx - 13, by - 1), (bx + 13, by - 1), (bx, by + 13)], fill=(255, 255, 255, 255))
 
     return finish_squircle(img, sq_mask, rim_alpha=75)
+
+
+def gen_dolphin_store(sq_mask: Image.Image) -> Image.Image:
+    """Vibrant ocean squircle with a sculpted leaping dolphin and shopping bag store badge."""
+    # 3-stop ocean vertical gradient: turquoise-cyan -> royal ocean blue -> deep sapphire-indigo
+    img = Image.new("RGBA", (HI, HI))
+    px = img.load()
+    top = (18, 212, 255)
+    mid = (20, 108, 242)
+    bot = (18, 46, 178)
+    for y in range(HI):
+        t = y / max(1, HI - 1)
+        if t < 0.5:
+            r, g, b = lerp_color(top, mid, t * 2.0)
+        else:
+            r, g, b = lerp_color(mid, bot, (t - 0.5) * 2.0)
+        for x in range(HI):
+            px[x, y] = (r, g, b, 255)
+
+    # Soft blurred upper-left aqua aurora glow
+    aurora = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    ad = ImageDraw.Draw(aurora)
+    ad.ellipse([-12, -16, 132, 124], fill=(165, 252, 255, 110))
+    aurora = aurora.filter(ImageFilter.GaussianBlur(radius=14))
+    img = Image.alpha_composite(img, aurora)
+
+    # Delicate translucent glass circle ring + layered ocean waves along the bottom
+    bg_fx = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bg_fx)
+    bd.ellipse([32, 28, 158, 154], outline=(255, 255, 255, 58), width=3)
+    bd.chord([-34, 124, HI + 32, 232], start=180, end=360, fill=(255, 255, 255, 36))
+    bd.chord([-18, 138, HI + 44, 242], start=180, end=360, fill=(130, 232, 255, 48))
+    bd.arc([-34, 124, HI + 32, 232], start=192, end=348, fill=(255, 255, 255, 125), width=3)
+    img = Image.alpha_composite(img, bg_fx)
+
+    # Sculpted leaping dolphin polygon (tail flukes -> arched back -> dorsal fin -> snout -> belly)
+    dolphin_pts: list[tuple[float, float]] = []
+    # Back arch from tail base up to dorsal fin base
+    dolphin_pts.extend(_sample_qbezier((44, 114), (54, 68), (82, 50), 16))
+    # Swept-back dorsal fin
+    dolphin_pts.extend(_sample_qbezier((82, 50), (74, 34), (66, 26), 10))
+    dolphin_pts.extend(_sample_qbezier((66, 26), (90, 32), (104, 46), 10))
+    # Rounded forehead/melon tapering to sleek right-upward rostrum/snout
+    dolphin_pts.extend(_sample_qbezier((104, 46), (128, 44), (144, 58), 10))
+    dolphin_pts.extend(_sample_qbezier((144, 58), (156, 62), (156, 68), 6))
+    dolphin_pts.extend(_sample_qbezier((156, 68), (148, 74), (134, 74), 8))
+    # Curved throat & belly down to pectoral fin
+    dolphin_pts.extend(_sample_qbezier((134, 74), (118, 74), (104, 84), 10))
+    # Swept pectoral fin
+    dolphin_pts.extend(_sample_qbezier((104, 84), (112, 98), (106, 110), 8))
+    dolphin_pts.extend(_sample_qbezier((106, 110), (96, 102), (90, 92), 8))
+    # Inner arch back toward tail stem
+    dolphin_pts.extend(_sample_qbezier((90, 92), (70, 96), (56, 122), 14))
+    # Forked crescent tail flukes rising out of the bottom-left wave
+    dolphin_pts.extend(_sample_qbezier((56, 122), (56, 136), (44, 146), 8))
+    dolphin_pts.extend(_sample_qbezier((44, 146), (43, 132), (38, 126), 6))
+    dolphin_pts.extend(_sample_qbezier((38, 126), (26, 126), (22, 114), 8))
+    dolphin_pts.extend(_sample_qbezier((22, 114), (34, 114), (44, 114), 6))
+
+    # Build crisp alpha mask of dolphin silhouette for soft drop shadow & vertical gradient fill
+    d_mask = Image.new("L", (HI, HI), 0)
+    md = ImageDraw.Draw(d_mask)
+    md.polygon(dolphin_pts, fill=255)
+
+    d_shadow = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    d_shadow_alpha = d_mask.point(lambda v: int(v * 0.42))
+    d_shadow.paste((0, 22, 84, 255), (3, 5), d_shadow_alpha)
+    d_shadow = d_shadow.filter(ImageFilter.GaussianBlur(radius=4.0))
+    img = Image.alpha_composite(img, d_shadow)
+
+    # Dolphin gradient fill: pure white top -> ice-cyan bottom
+    d_fill = vgradient(HI, (255, 255, 255), (214, 244, 255))
+    d_fill.putalpha(d_mask)
+    img = Image.alpha_composite(img, d_fill)
+
+    draw = ImageDraw.Draw(img, "RGBA")
+    # Dark-sapphire eye + tiny white specular dot
+    draw.ellipse([126, 59, 134, 67], fill=(14, 46, 146, 255))
+    draw.ellipse([128, 61, 130, 63], fill=(255, 255, 255, 235))
+
+    # 3 small water-splash droplets arcing behind/above the leap
+    for sx, sy, sr in [(48, 56, 4.5), (56, 40, 3.2), (118, 32, 3.5)]:
+        draw.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=(216, 250, 255, 225))
+
+    # Sleek frosted deep-sapphire circular Store badge with shopping bag at bottom-right
+    bx, by, br = 140, 142, 26
+    draw.ellipse(
+        [bx - br, by - br + 2, bx + br, by + br + 2],
+        fill=(0, 12, 54, 95),
+    )
+    draw.ellipse(
+        [bx - br, by - br, bx + br, by + br],
+        fill=(12, 48, 148, 240),
+        outline=(255, 255, 255, 225),
+        width=3,
+    )
+    # Shopping bag handle (curved arch) + rounded bag body
+    draw.arc(
+        [bx - 6, by - 14, bx + 6, by - 1],
+        start=180,
+        end=360,
+        fill=(255, 255, 255, 255),
+        width=3,
+    )
+    draw.rounded_rectangle(
+        [bx - 12, by - 6, bx + 12, by + 13],
+        radius=4,
+        fill=(255, 255, 255, 255),
+    )
+    draw.ellipse([bx - 7, by - 3, bx - 4, by], fill=(12, 48, 148, 220))
+    draw.ellipse([bx + 4, by - 3, bx + 7, by], fill=(12, 48, 148, 220))
+
+    return finish_squircle(img, sq_mask, rim_alpha=85)
 
 
 def load_orbyt_logo_square_alpha(pad_ratio: float = 0.04) -> Image.Image:
@@ -913,6 +1046,449 @@ def export_android_icons(res_dir: Path, icons: dict[str, Image.Image], logo_alph
     print(f"Exported {len(icons) + 2} Android PNG icons -> {out_dir}")
 
 
+
+def _shadow_of(layer: Image.Image, offset: int = 5, blur: float = 5.0, alpha: float = 0.45) -> Image.Image:
+    sh = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    a = layer.split()[3].point(lambda v: int(v * alpha))
+    sh.paste((0, 0, 0, 255), (0, offset), a)
+    return sh.filter(ImageFilter.GaussianBlur(radius=blur))
+
+
+def _glow(box, color, blur):
+    g = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    ImageDraw.Draw(g).ellipse(box, fill=color)
+    return g.filter(ImageFilter.GaussianBlur(radius=blur))
+
+
+def gen_messages(mask: Image.Image) -> Image.Image:
+    """Messages: fresh green squircle with a glossy white speech bubble."""
+    base = vgradient(HI, (104, 238, 122), (22, 172, 62))
+    base = Image.alpha_composite(base, _glow([20, -30, HI - 20, 100], (255, 255, 255, 60), 18))
+
+    bubble = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bubble)
+    bd.ellipse([30, 40, HI - 30, 142], fill=(255, 255, 255, 255))
+    bd.polygon([(52, 118), (82, 132), (40, 158)], fill=(255, 255, 255, 255))
+    base = Image.alpha_composite(base, _shadow_of(bubble, 6, 6, 0.35))
+    shade = vgradient(HI, (255, 255, 255), (226, 240, 230))
+    base.paste(shade, (0, 0), bubble.split()[3])
+    return finish_squircle(base, mask, rim_alpha=95)
+
+
+def gen_weather(mask: Image.Image) -> Image.Image:
+    """Weather: bright sky squircle, glowing sun behind a soft white cloud."""
+    base = vgradient(HI, (66, 160, 250), (24, 92, 210))
+    base = Image.alpha_composite(base, _glow([30, 20, 120, 110], (255, 214, 90, 150), 16))
+
+    sun = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(sun)
+    cx, cy, r = 76, 66, 30
+    for i in range(10):
+        ang = i / 10 * math.pi * 2
+        sd.line([(cx + math.cos(ang) * (r + 8), cy + math.sin(ang) * (r + 8)),
+                 (cx + math.cos(ang) * (r + 18), cy + math.sin(ang) * (r + 18))], fill=(255, 220, 92, 235), width=6)
+    sun_grad = vgradient(HI, (255, 236, 120), (255, 170, 40))
+    smask = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(smask).ellipse([cx - r, cy - r, cx + r, cy + r], fill=255)
+    sun.paste(sun_grad, (0, 0), smask)
+    base = Image.alpha_composite(base, sun)
+
+    cloud = Image.new("L", (HI, HI), 0)
+    cd = ImageDraw.Draw(cloud)
+    cd.ellipse([58, 86, 112, 140], fill=255)
+    cd.ellipse([88, 66, 154, 132], fill=255)
+    cd.ellipse([132, 96, 168, 132], fill=255)
+    cd.rounded_rectangle([44, 108, 168, 148], radius=20, fill=255)
+    cl = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    cl.paste((255, 255, 255, 255), (0, 0), cloud)
+    base = Image.alpha_composite(base, _shadow_of(cl, 6, 6, 0.30))
+    base.paste(vgradient(HI, (255, 255, 255), (214, 228, 246)), (0, 0), cloud)
+    return finish_squircle(base, mask, rim_alpha=100)
+
+
+def gen_camera(mask: Image.Image) -> Image.Image:
+    """Camera: graphite squircle with a silver camera body and a deep glass lens."""
+    base = vgradient(HI, (78, 84, 96), (26, 28, 34))
+    base = Image.alpha_composite(base, _glow([10, -40, HI - 10, 80], (255, 255, 255, 40), 16))
+
+    body = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    bm = Image.new("L", (HI, HI), 0)
+    bmd = ImageDraw.Draw(bm)
+    bmd.rounded_rectangle([30, 62, HI - 30, 150], radius=18, fill=255)
+    bmd.rounded_rectangle([66, 48, 112, 70], radius=8, fill=255)
+    body.paste(vgradient(HI, (244, 246, 250), (176, 182, 194)), (0, 0), bm)
+    base = Image.alpha_composite(base, _shadow_of(body, 6, 6, 0.5))
+    base = Image.alpha_composite(base, body)
+
+    d = ImageDraw.Draw(base)
+    d.rectangle([30, 84, HI - 30, 90], fill=(40, 44, 54, 255))
+    cx, cy = HI // 2, 106
+    d.ellipse([cx - 38, cy - 38, cx + 38, cy + 38], fill=(36, 40, 50, 255))
+    d.ellipse([cx - 32, cy - 32, cx + 32, cy + 32], fill=(150, 158, 172, 255))
+    lens = vgradient(HI, (58, 92, 190), (12, 16, 40))
+    lm = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(lm).ellipse([cx - 26, cy - 26, cx + 26, cy + 26], fill=255)
+    base.paste(lens, (0, 0), lm)
+    d = ImageDraw.Draw(base)
+    d.ellipse([cx - 12, cy - 12, cx + 12, cy + 12], fill=(8, 10, 22, 255))
+    d.ellipse([cx - 18, cy - 20, cx - 4, cy - 8], fill=(200, 220, 255, 170))
+    d.ellipse([cx + 6, cy + 8, cx + 12, cy + 14], fill=(150, 120, 255, 140))
+    d.ellipse([HI - 54, 70, HI - 42, 80], fill=(255, 214, 110, 255))
+    return finish_squircle(base, mask, rim_alpha=90)
+
+
+def gen_backup(mask: Image.Image) -> Image.Image:
+    """Backup: teal squircle with a clock wrapped by a counter-clockwise arrow."""
+    base = vgradient(HI, (56, 214, 192), (12, 104, 136))
+    base = Image.alpha_composite(base, _glow([30, 30, HI - 30, HI - 30], (180, 255, 240, 70), 16))
+    cx, cy = HI // 2, HI // 2 + 2
+
+    ring = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring)
+    R = 56
+    rd.arc([cx - R, cy - R, cx + R, cy + R], start=-210, end=110, fill=(255, 255, 255, 255), width=13)
+    # Arrow head at the arc's start (about 150 degrees), pointing counter-clockwise.
+    ang = math.radians(150)
+    ax, ay = cx + math.cos(ang) * R, cy + math.sin(ang) * R
+    rd.polygon([(ax - 22, ay - 6), (ax + 14, ay - 10), (ax - 2, ay + 22)], fill=(255, 255, 255, 255))
+    face = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(face).ellipse([cx - 36, cy - 36, cx + 36, cy + 36], fill=255)
+    ring.paste(vgradient(HI, (255, 255, 255), (222, 244, 242)), (0, 0), face)
+    rd = ImageDraw.Draw(ring)
+    hand = (14, 104, 132, 255)
+    rd.line([(cx, cy), (cx, cy - 26)], fill=hand, width=8)
+    rd.line([(cx, cy), (cx + 18, cy + 10)], fill=hand, width=8)
+    rd.ellipse([cx - 7, cy - 7, cx + 7, cy + 7], fill=hand)
+    base = Image.alpha_composite(base, _shadow_of(ring, 5, 5, 0.35))
+    base = Image.alpha_composite(base, ring)
+    return finish_squircle(base, mask, rim_alpha=95)
+
+
+def gen_orbytdrop(mask: Image.Image) -> Image.Image:
+    """OrbytDrop: deep blue squircle with luminous concentric waves around a bright core."""
+    base = vgradient(HI, (70, 186, 255), (14, 70, 200))
+    cx, cy = HI // 2, HI // 2 + 4
+    base = Image.alpha_composite(base, _glow([cx - 50, cy - 50, cx + 50, cy + 50], (150, 220, 255, 120), 18))
+    waves = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    wd = ImageDraw.Draw(waves)
+    for r, a in ((26, 255), (46, 205), (66, 140)):
+        wd.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(255, 255, 255, a), width=9)
+    wd.ellipse([cx - 13, cy - 13, cx + 13, cy + 13], fill=(255, 255, 255, 255))
+    base = Image.alpha_composite(base, _shadow_of(waves, 4, 5, 0.35))
+    base = Image.alpha_composite(base, waves)
+    return finish_squircle(base, mask, rim_alpha=100)
+
+
+def gen_pdfer(mask: Image.Image) -> Image.Image:
+    """PDFer: crimson squircle with a white page, folded corner and a PDF band."""
+    base = vgradient(HI, (246, 92, 76), (170, 20, 34))
+    base = Image.alpha_composite(base, _glow([20, -30, HI - 20, 90], (255, 220, 200, 60), 16))
+
+    page = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    pm = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(pm).polygon([(52, 30), (118, 30), (144, 56), (144, 162), (52, 162)], fill=255)
+    pm = pm.filter(ImageFilter.GaussianBlur(0.6))
+    page.paste(vgradient(HI, (255, 255, 255), (232, 234, 240)), (0, 0), pm)
+    base = Image.alpha_composite(base, _shadow_of(page, 6, 6, 0.45))
+    base = Image.alpha_composite(base, page)
+    d = ImageDraw.Draw(base)
+    d.polygon([(118, 30), (118, 56), (144, 56)], fill=(204, 208, 218, 255))
+    for i in range(3):
+        d.rounded_rectangle([66, 68 + i * 16, 130 - (i == 2) * 22, 74 + i * 16], radius=3, fill=(196, 200, 210, 255))
+    band = Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+    ImageDraw.Draw(band).rounded_rectangle([38, 114, 154, 148], radius=9, fill=(226, 36, 40, 255))
+    base = Image.alpha_composite(base, _shadow_of(band, 3, 3, 0.4))
+    base = Image.alpha_composite(base, band)
+    d = ImageDraw.Draw(base)
+    d.text((HI // 2 - 2, 131), "PDF", font=load_font(30, bold=True), fill=(255, 255, 255, 255), anchor="mm")
+    return finish_squircle(base, mask, rim_alpha=95)
+
+
+
+def _layer():
+    return Image.new("RGBA", (HI, HI), (0, 0, 0, 0))
+
+
+def _paste_grad(dst: Image.Image, mask_l: Image.Image, top, bot) -> Image.Image:
+    dst.paste(vgradient(HI, top, bot), (0, 0), mask_l)
+    return dst
+
+
+def gen_craft(mask: Image.Image) -> Image.Image:
+    """Craft Studio: blueprint-blue squircle with grid and a glowing </> emblem."""
+    base = vgradient(HI, (46, 116, 246), (12, 60, 170))
+    grid = _layer()
+    gd = ImageDraw.Draw(grid)
+    for g in range(16, HI, 22):
+        gd.line([(g, 0), (g, HI)], fill=(255, 255, 255, 26), width=2)
+        gd.line([(0, g), (HI, g)], fill=(255, 255, 255, 26), width=2)
+    base = Image.alpha_composite(base, grid)
+    base = Image.alpha_composite(base, _glow([40, 40, HI - 40, HI - 40], (120, 210, 255, 110), 18))
+    em = _layer()
+    ed = ImageDraw.Draw(em)
+    cx, cy = HI // 2, HI // 2
+    w = 14
+    for pts in ([(cx - 30, cy - 30), (cx - 60, cy), (cx - 30, cy + 30)], [(cx + 30, cy - 30), (cx + 60, cy), (cx + 30, cy + 30)]):
+        ed.line(pts, fill=(255, 255, 255, 255), width=w, joint="curve")
+        for p in (pts[0], pts[2]):
+            ed.ellipse([p[0] - w / 2, p[1] - w / 2, p[0] + w / 2, p[1] + w / 2], fill=(255, 255, 255, 255))
+    ed.line([(cx + 12, cy - 40), (cx - 12, cy + 40)], fill=(170, 228, 255, 255), width=w)
+    base = Image.alpha_composite(base, _shadow_of(em, 5, 5, 0.4))
+    base = Image.alpha_composite(base, em)
+    return finish_squircle(base, mask, rim_alpha=100)
+
+
+def gen_postits(mask: Image.Image) -> Image.Image:
+    """Post-its: slate squircle with three stacked sticky notes (blue, pink, yellow)."""
+    base = vgradient(HI, (62, 70, 90), (26, 30, 42))
+
+    def note(box, top, bot, band, tilt):
+        n = _layer()
+        m = Image.new("L", (HI, HI), 0)
+        ImageDraw.Draw(m).rounded_rectangle(box, radius=10, fill=255)
+        n.paste(vgradient(HI, top, bot), (0, 0), m)
+        ImageDraw.Draw(n).rounded_rectangle([box[0], box[1], box[2], box[1] + 18], radius=10, fill=band)
+        ImageDraw.Draw(n).rectangle([box[0], box[1] + 10, box[2], box[1] + 18], fill=band)
+        return n.rotate(tilt, center=((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), resample=Image.Resampling.BICUBIC)
+
+    for box, top, bot, band, tilt in (
+        ([28, 30, 120, 118], (160, 222, 255), (110, 196, 248), (60, 176, 240, 255), 8),
+        ([66, 40, 158, 128], (252, 190, 224), (244, 150, 200), (236, 100, 170, 255), -6),
+    ):
+        n = note(box, top, bot, band, tilt)
+        base = Image.alpha_composite(base, _shadow_of(n, 5, 5, 0.45))
+        base = Image.alpha_composite(base, n)
+    front = _layer()
+    fm = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(fm).polygon([(40, 70), (150, 70), (150, 140), (130, 162), (40, 162)], fill=255)
+    front.paste(vgradient(HI, (255, 246, 160), (252, 222, 90)), (0, 0), fm)
+    fd = ImageDraw.Draw(front)
+    fd.rectangle([40, 70, 150, 88], fill=(250, 200, 30, 255))
+    fd.polygon([(150, 140), (130, 140), (130, 162)], fill=(226, 172, 10, 255))
+    fd.rounded_rectangle([56, 108, 132, 113], radius=2, fill=(140, 90, 20, 150))
+    fd.rounded_rectangle([56, 126, 110, 131], radius=2, fill=(140, 90, 20, 120))
+    base = Image.alpha_composite(base, _shadow_of(front, 6, 6, 0.5))
+    base = Image.alpha_composite(base, front)
+    return finish_squircle(base, mask, rim_alpha=85)
+
+
+def gen_oreo(mask: Image.Image) -> Image.Image:
+    """Oreo (virtual machines): violet squircle with screens nested inside a monitor."""
+    base = vgradient(HI, (104, 92, 246), (140, 44, 222))
+    base = Image.alpha_composite(base, _glow([30, 20, HI - 30, 120], (255, 255, 255, 50), 16))
+    mon = _layer()
+    md = ImageDraw.Draw(mon)
+    md.rounded_rectangle([86, 128, 106, 150], radius=3, fill=(230, 232, 245, 255))
+    md.rounded_rectangle([66, 146, 126, 156], radius=5, fill=(230, 232, 245, 255))
+    md.rounded_rectangle([30, 40, HI - 30, 134], radius=14, fill=(238, 240, 250, 255))
+    md.rounded_rectangle([38, 48, HI - 38, 126], radius=10, fill=(28, 20, 70, 255))
+    md.rounded_rectangle([54, 60, HI - 54, 114], radius=8, fill=(78, 62, 190, 255), outline=(220, 214, 255, 255), width=3)
+    md.rounded_rectangle([72, 72, HI - 72, 102], radius=6, fill=(255, 255, 255, 255))
+    base = Image.alpha_composite(base, _shadow_of(mon, 6, 6, 0.45))
+    base = Image.alpha_composite(base, mon)
+    return finish_squircle(base, mask, rim_alpha=95)
+
+
+def gen_paint(mask: Image.Image) -> Image.Image:
+    """Paint Studio: midnight-violet squircle, colour orbs and a diagonal brush."""
+    base = vgradient(HI, (52, 40, 116), (18, 16, 46))
+    orbs = _layer()
+    od = ImageDraw.Draw(orbs)
+    cx, cy, r = 78, 98, 30
+    for dx, dy, col in ((-18, -18, (244, 63, 94, 215)), (16, -20, (245, 158, 11, 210)), (-20, 16, (6, 182, 212, 215)), (16, 16, (16, 185, 129, 210))):
+        od.ellipse([cx + dx - r, cy + dy - r, cx + dx + r, cy + dy + r], fill=col)
+    od.ellipse([cx - 14, cy - 14, cx + 14, cy + 14], fill=(255, 255, 255, 230))
+    base = Image.alpha_composite(base, _glow([30, 50, 130, 150], (255, 140, 200, 70), 16))
+    base = Image.alpha_composite(base, orbs)
+    br = _layer()
+    bd = ImageDraw.Draw(br)
+    bd.line([(160, 30), (110, 82)], fill=(150, 66, 18, 255), width=18)
+    bd.line([(160, 30), (110, 82)], fill=(222, 128, 22, 255), width=11)
+    bd.line([(110, 82), (96, 96)], fill=(214, 222, 234, 255), width=20)
+    bd.polygon([(88, 92), (102, 106), (70, 140), (60, 130)], fill=(70, 196, 250, 255))
+    bd.polygon([(70, 140), (60, 130), (52, 146)], fill=(244, 70, 140, 255))
+    base = Image.alpha_composite(base, _shadow_of(br, 5, 4, 0.5))
+    base = Image.alpha_composite(base, br)
+    return finish_squircle(base, mask, rim_alpha=90)
+
+
+def gen_vault(mask: Image.Image) -> Image.Image:
+    """PassVault: navy squircle with a steel safe dial and a golden keyhole."""
+    base = vgradient(HI, (40, 76, 168), (12, 20, 44))
+    base = Image.alpha_composite(base, _glow([40, 40, HI - 40, HI - 40], (120, 170, 255, 80), 18))
+    cx, cy = HI // 2, HI // 2 + 2
+    dial = _layer()
+    dm = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(dm).ellipse([cx - 60, cy - 60, cx + 60, cy + 60], fill=255)
+    dial.paste(vgradient(HI, (236, 242, 250), (140, 152, 172)), (0, 0), dm)
+    dd = ImageDraw.Draw(dial)
+    for i in range(24):
+        a = i / 24 * math.pi * 2
+        r0 = 50 if i % 2 else 46
+        dd.line([(cx + math.cos(a) * r0, cy + math.sin(a) * r0), (cx + math.cos(a) * 56, cy + math.sin(a) * 56)], fill=(90, 100, 120, 255), width=3)
+    dd.ellipse([cx - 42, cy - 42, cx + 42, cy + 42], fill=(28, 38, 60, 255))
+    gold = Image.new("L", (HI, HI), 0)
+    gdr = ImageDraw.Draw(gold)
+    gdr.ellipse([cx - 13, cy - 22, cx + 13, cy + 4], fill=255)
+    gdr.polygon([(cx - 8, cy - 4), (cx + 8, cy - 4), (cx + 12, cy + 26), (cx - 12, cy + 26)], fill=255)
+    dial.paste(vgradient(HI, (255, 228, 110), (232, 160, 20)), (0, 0), gold)
+    base = Image.alpha_composite(base, _shadow_of(dial, 6, 6, 0.5))
+    base = Image.alpha_composite(base, dial)
+    return finish_squircle(base, mask, rim_alpha=95)
+
+
+def gen_diskutil(mask: Image.Image) -> Image.Image:
+    """Disk Utility: slate squircle with an aluminium drive, usage bar and activity LED."""
+    base = vgradient(HI, (86, 102, 126), (30, 40, 58))
+    drive = _layer()
+    dm = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(dm).rounded_rectangle([34, 46, HI - 34, HI - 50], radius=16, fill=255)
+    drive.paste(vgradient(HI, (246, 248, 252), (150, 162, 180)), (0, 0), dm)
+    dd = ImageDraw.Draw(drive)
+    dd.rounded_rectangle([34, 46, HI - 34, HI - 50], radius=16, outline=(255, 255, 255, 160), width=2)
+    for sx in (48, HI - 48):
+        dd.ellipse([sx - 5, 58, sx + 5, 68], fill=(120, 130, 150, 255))
+    bx0, bx1, by = 50, HI - 50, HI - 78
+    dd.rounded_rectangle([bx0, by, bx1, by + 14], radius=7, fill=(48, 60, 82, 255))
+    w = bx1 - bx0
+    segs = [(0.0, 0.38, (59, 130, 246)), (0.38, 0.62, (168, 85, 247)), (0.62, 0.78, (245, 158, 11))]
+    for a, b, c in segs:
+        dd.rectangle([bx0 + int(w * a) + (7 if a == 0 else 0), by + 2, bx0 + int(w * b), by + 12], fill=c + (255,))
+    dd.ellipse([bx0 + 1, by + 2, bx0 + 13, by + 12], fill=(59, 130, 246, 255))
+    dd.ellipse([HI - 60, 76, HI - 48, 88], fill=(52, 211, 153, 255))
+    base = Image.alpha_composite(base, _glow([HI - 70, 66, HI - 38, 98], (52, 211, 153, 160), 5))
+    base = Image.alpha_composite(base, _shadow_of(drive, 6, 6, 0.5))
+    base = Image.alpha_composite(base, drive)
+    return finish_squircle(base, mask, rim_alpha=90)
+
+
+def gen_translatekit(mask: Image.Image) -> Image.Image:
+    """TranslateKit: teal-to-indigo squircle, a Linux terminal and two-way arrows."""
+    base = vgradient(HI, (24, 196, 176), (82, 72, 232))
+    win = _layer()
+    wd = ImageDraw.Draw(win)
+    wd.rounded_rectangle([28, 32, HI - 28, 116], radius=14, fill=(14, 22, 42, 255))
+    for i, c in enumerate(((248, 113, 113), (251, 191, 36), (52, 211, 153))):
+        wd.ellipse([42 + i * 16, 44, 52 + i * 16, 54], fill=c + (255,))
+    wd.line([(48, 72), (66, 86), (48, 100)], fill=(94, 234, 212, 255), width=9, joint="curve")
+    wd.rounded_rectangle([76, 94, 110, 101], radius=3, fill=(226, 232, 240, 255))
+    base = Image.alpha_composite(base, _shadow_of(win, 5, 5, 0.45))
+    base = Image.alpha_composite(base, win)
+    ar = _layer()
+    ad = ImageDraw.Draw(ar)
+    ad.line([(40, 134), (148, 134)], fill=(255, 255, 255, 245), width=8)
+    ad.polygon([(156, 134), (138, 122), (138, 146)], fill=(255, 255, 255, 245))
+    ad.line([(44, 158), (152, 158)], fill=(255, 255, 255, 180), width=8)
+    ad.polygon([(36, 158), (54, 146), (54, 170)], fill=(255, 255, 255, 180))
+    base = Image.alpha_composite(base, _shadow_of(ar, 3, 3, 0.35))
+    base = Image.alpha_composite(base, ar)
+    return finish_squircle(base, mask, rim_alpha=100)
+
+
+def gen_chromium(mask: Image.Image) -> Image.Image:
+    """Chromium (via TranslateKit): light tile, three-part blue wheel, TranslateKit badge."""
+    base = vgradient(HI, (252, 253, 255), (220, 228, 240))
+    cx, cy, R = HI * 0.47, HI * 0.55, HI * 0.33
+    wheel = _layer()
+    wp = wheel.load()
+    dirs = [(0.26, -0.966), (-0.966, 0.26), (0.707, 0.707)]
+    seg = [(86, 145, 232), (44, 104, 200), (118, 170, 240)]
+    rw, ri = R * 0.52, R * 0.40
+    for y in range(HI):
+        for x in range(HI):
+            fx, fy = x + 0.5 - cx, y + 0.5 - cy
+            d2 = fx * fx + fy * fy
+            if d2 > R * R:
+                continue
+            if d2 <= ri * ri:
+                t = (fy / ri + 1) * 0.5
+                c = (int(40 + 20 * (1 - t)), int(110 + 30 * (1 - t)), int(215 + 25 * (1 - t)))
+            elif d2 <= rw * rw:
+                c = (255, 255, 255)
+            else:
+                c = seg[max(range(3), key=lambda i: fx * dirs[i][0] + fy * dirs[i][1])]
+            wp[x, y] = c + (255,)
+    base = Image.alpha_composite(base, _shadow_of(wheel, 5, 6, 0.35))
+    base = Image.alpha_composite(base, wheel)
+    # TranslateKit badge (top right) with a white ring.
+    b = 78
+    badge = gen_translatekit(make_squircle_mask(HI, margin=10, power=4.6)).resize((b, b), Image.Resampling.LANCZOS)
+    bx, by = HI - b - 14, 10
+    ring = _layer()
+    ImageDraw.Draw(ring).rounded_rectangle([bx + 2, by + 2, bx + b - 2, by + b - 4], radius=22, fill=(255, 255, 255, 255))
+    base = Image.alpha_composite(base, ring)
+    base.alpha_composite(badge, (bx, by))
+    return finish_squircle(base, mask, rim_alpha=70)
+
+
+def gen_zipper(mask: Image.Image) -> Image.Image:
+    """Compresor: amber squircle with a white package closed by a metal zip."""
+    base = vgradient(HI, (255, 206, 92), (238, 122, 22))
+    base = Image.alpha_composite(base, _glow([20, -30, HI - 20, 100], (255, 246, 214, 80), 18))
+    cx = HI // 2
+
+    box = _layer()
+    bm = Image.new("L", (HI, HI), 0)
+    ImageDraw.Draw(bm).rounded_rectangle([38, 40, HI - 38, HI - 36], radius=16, fill=255)
+    _paste_grad(box, bm, (255, 255, 255), (236, 230, 220))
+    base = Image.alpha_composite(base, _shadow_of(box, 6, 6, 0.42))
+    base = Image.alpha_composite(base, box)
+
+    # Dark tape with alternating teeth, then the pull tab.
+    d = ImageDraw.Draw(base)
+    d.rectangle([cx - 13, 40, cx + 13, 104], fill=(92, 70, 48, 255))
+    for i in range(6):
+        y = 44 + i * 10
+        x = cx - 11 if i % 2 == 0 else cx + 1
+        d.rounded_rectangle([x, y, x + 10, y + 6], radius=2, fill=(255, 214, 120, 255))
+    tab = _layer()
+    tm = Image.new("L", (HI, HI), 0)
+    td = ImageDraw.Draw(tm)
+    td.rounded_rectangle([cx - 17, 92, cx + 17, 142], radius=11, fill=255)
+    td.rounded_rectangle([cx - 7, 116, cx + 7, 133], radius=6, fill=0)
+    _paste_grad(tab, tm, (255, 176, 58), (222, 98, 12))
+    base = Image.alpha_composite(base, _shadow_of(tab, 4, 4, 0.45))
+    base = Image.alpha_composite(base, tab)
+    return finish_squircle(base, mask, rim_alpha=95)
+
+
+def gen_rionai(mask: Image.Image) -> Image.Image:
+    """RionAI: near-black squircle with its four-pointed star in blue, violet and pink."""
+    base = vgradient(HI, (44, 44, 54), (10, 10, 14))
+    base = Image.alpha_composite(base, _glow([36, 36, HI - 36, HI - 36], (120, 92, 255, 90), 24))
+
+    def star(cx, cy, r):
+        n = 4
+        m = Image.new("L", (HI, HI), 0)
+        px = m.load()
+
+        def f(u):
+            u = abs(u) / r
+            return 0.82 * math.sqrt(u) + 0.18 * u
+
+        for y in range(max(0, cy - r), min(HI, cy + r)):
+            for x in range(max(0, cx - r), min(HI, cx + r)):
+                hit = sum(
+                    f(x + (i + 0.5) / n - cx) + f(y + (j + 0.5) / n - cy) <= 1 for i in range(n) for j in range(n)
+                )
+                px[x, y] = hit * 255 // (n * n)
+        layer = _layer()
+        lp = layer.load()
+        for y in range(HI):
+            for x in range(HI):
+                if px[x, y]:
+                    t = max(0.0, min(1.0, (x + y - cx - cy + 1.1 * r) / (2.2 * r)))
+                    a, b, c = (76, 166, 255), (150, 112, 255), (255, 112, 184)
+                    col = lerp_color(a, b, t * 2) if t < 0.5 else lerp_color(b, c, t * 2 - 1)
+                    lp[x, y] = col + (px[x, y],)
+        return layer
+
+    for layer in (star(HI // 2 - 6, HI // 2 + 6, 66), star(HI - 52, 52, 22)):
+        base = Image.alpha_composite(base, _shadow_of(layer, 3, 6, 0.5))
+        base = Image.alpha_composite(base, layer)
+    return finish_squircle(base, mask, rim_alpha=80)
+
+
 def save_icon(img: Image.Image, stem: str, sizes: list[int]) -> list[tuple[str, int, Image.Image]]:
     saved = []
     for sz in sizes:
@@ -933,6 +1509,7 @@ def main() -> None:
         "explorer": gen_explorer(sq_mask),
         "browser": gen_browser(sq_mask),
         "dolphin": gen_dolphin(sq_mask),
+        "dolphin_store": gen_dolphin_store(sq_mask),
         "terminal": gen_terminal(sq_mask),
         "notes": gen_notes(sq_mask),
         "calendar": gen_calendar(sq_mask),
@@ -944,6 +1521,27 @@ def main() -> None:
         "settings": gen_settings(sq_mask),
         "audiox": gen_audiox(sq_mask),
         "phone_mirror": gen_phone_mirror(sq_mask),
+    }
+    # Apps added later: also a 128 px copy for large views (Dolphin Store, About…).
+    big_icons = {
+        "messages": gen_messages(sq_mask),
+        "weather": gen_weather(sq_mask),
+        "camera": gen_camera(sq_mask),
+        "backup": gen_backup(sq_mask),
+        "orbytdrop": gen_orbytdrop(sq_mask),
+        "pdfer": gen_pdfer(sq_mask),
+        "craft": gen_craft(sq_mask),
+        "postits": gen_postits(sq_mask),
+        "photos": gen_photos(sq_mask),
+        "lookin": gen_lookin(sq_mask),
+        "oreo": gen_oreo(sq_mask),
+        "paint": gen_paint(sq_mask),
+        "vault": gen_vault(sq_mask),
+        "diskutil": gen_diskutil(sq_mask),
+        "translatekit": gen_translatekit(sq_mask),
+        "chromium": gen_chromium(sq_mask),
+        "zipper": gen_zipper(sq_mask),
+        "rionai": gen_rionai(sq_mask),
     }
 
     desktop_icons = {
@@ -957,8 +1555,11 @@ def main() -> None:
     rendered = []
     for name, img in app_icons.items():
         rendered.extend(save_icon(img, name, [64, 48, 24]))
+    for name, img in big_icons.items():
+        rendered.extend(save_icon(img, name, [128, 64, 48, 24]))
     for name, (img, sizes) in desktop_icons.items():
         rendered.extend(save_icon(img, name, sizes))
+    save_calendar_text()
     logo_masks = save_orbyt_logo_masks()
 
     if DEFAULT_ANDROID_RES.exists():

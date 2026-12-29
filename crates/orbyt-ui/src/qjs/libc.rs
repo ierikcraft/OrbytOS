@@ -278,6 +278,7 @@ pub unsafe extern "C" fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm {
 // ───────────────────────────── setjmp / longjmp ─────────────────────────────
 // Win64 layout: rbx rbp rdi rsi r12 r13 r14 r15 rsp rip, xmm6..xmm15, mxcsr.
 
+#[cfg(not(target_arch = "wasm32"))]
 core::arch::global_asm!(
     ".text",
     ".globl setjmp",

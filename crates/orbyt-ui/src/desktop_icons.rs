@@ -10,7 +10,7 @@ use orbyt_kernel::timer;
 use crate::apps::{AppAction, AppId};
 use crate::dock::DOCK_H;
 use crate::menubar::MENUBAR_H;
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::Theme;
 
 const TILE_W: i32 = 88;
 const TILE_H: i32 = 82;
@@ -37,7 +37,8 @@ pub struct DesktopItem {
 pub struct DesktopIcons {
     pub items: Vec<DesktopItem>,
     pub selected: Option<usize>,
-    dragging: Option<(usize, i32, i32)>,
+    dragging: Option<(usize, i32, i32, i32, i32)>,
+    drag_moved: bool,
     last_click_idx: Option<usize>,
     last_click_ms: u64,
 }
@@ -83,10 +84,14 @@ impl DesktopIcons {
             items,
             selected: None,
             dragging: None,
+            drag_moved: false,
             last_click_idx: None,
             last_click_ms: 0,
         };
         me.load_layout(screen_w);
+        // Files placed in ~/Desktop may have been reconstructed from the filesystem
+        // after loading an older layout. Persist their initial positions as well.
+        me.save_layout();
         me
     }
 
@@ -181,6 +186,60 @@ impl DesktopIcons {
         }
     }
 
+    /// Synchronizes desktop file/folder icons with ~/Desktop while retaining positions.
+    pub fn refresh_desktop(&mut self, screen_w: usize, screen_h: usize) -> bool {
+        let Ok(entries) = orbyt_kernel::fs::list_dir("/Users/orbyt/Desktop") else {
+            return false;
+        };
+        let entries: Vec<_> = entries.into_iter().filter(|e| !e.name.starts_with('.')).collect();
+        let prefix = "/Users/orbyt/Desktop/";
+        let mut changed = false;
+
+        let old_len = self.items.len();
+        self.items.retain(|it| {
+            let path = match &it.target {
+                DesktopTarget::Folder(p) | DesktopTarget::File(p) if p.starts_with(prefix) => Some(p.as_str()),
+                _ => None,
+            };
+            match path {
+                Some(path) => entries.iter().any(|e| alloc::format!("{}{}", prefix, e.name) == path),
+                None => true,
+            }
+        });
+        changed |= self.items.len() != old_len;
+
+        for ent in entries {
+            let path = alloc::format!("{}{}", prefix, ent.name);
+            let existing = self.items.iter_mut().find(|it| match &it.target {
+                DesktopTarget::Folder(p) | DesktopTarget::File(p) => p == &path,
+                _ => false,
+            });
+            let kind = if ent.is_dir { DesktopIconKind::Folder } else { DesktopIconKind::File };
+            if let Some(item) = existing {
+                if item.label != ent.name || item.kind != kind {
+                    item.label = ent.name;
+                    item.kind = kind;
+                    changed = true;
+                }
+            } else {
+                let (x, y) = self.next_slot(screen_w, screen_h);
+                self.items.push(DesktopItem {
+                    label: ent.name,
+                    kind,
+                    target: if ent.is_dir { DesktopTarget::Folder(path) } else { DesktopTarget::File(path) },
+                    x,
+                    y,
+                });
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.save_layout();
+        }
+        changed
+    }
+
     pub fn clear_selection(&mut self) {
         self.selected = None;
     }
@@ -206,12 +265,20 @@ impl DesktopIcons {
             DesktopTarget::Folder(p) => AppAction::OpenExplorerDir(p.clone()),
             DesktopTarget::File(p) => {
                 let lower = p.to_ascii_lowercase();
-                if crate::orp::is_orp_filename(&lower) {
+                if crate::keysign::is_ks_source(&lower) {
+                    AppAction::OpenKsFile(p.clone())
+                } else if crate::orp::is_orp_filename(&lower) {
                     AppAction::OpenOrpFile(p.clone())
                 } else if orbyt_gfx::image::is_image_filename(&lower) {
                     AppAction::OpenImageFile(p.clone())
+                } else if crate::apps::pdfer::is_pdf_filename(&lower) {
+                    AppAction::OpenPdfFile(p.clone())
+                } else if crate::zipkit::is_zip_filename(&lower) {
+                    AppAction::OpenZipFile(p.clone())
                 } else if crate::apps::audiox::is_audio_filename(&lower) {
                     AppAction::OpenAudioFile(p.clone())
+                } else if wsoli::is_windows_filename(&lower) {
+                    AppAction::OpenExeFile(p.clone())
                 } else if lower.ends_with(".html") || lower.ends_with(".htm") {
                     AppAction::OpenUrl(alloc::format!("file://{}", p))
                 } else {
@@ -258,6 +325,14 @@ impl DesktopIcons {
         }
     }
 
+    /// Path of the file or folder behind the item (to compress or extract it).
+    pub fn item_path(&self, idx: usize) -> Option<String> {
+        match &self.items.get(idx)?.target {
+            DesktopTarget::File(p) | DesktopTarget::Folder(p) if p != "/" => Some(p.clone()),
+            _ => None,
+        }
+    }
+
     pub fn reveal_item_action(&self, idx: usize) -> AppAction {
         let Some(it) = self.items.get(idx) else {
             return AppAction::None;
@@ -272,18 +347,21 @@ impl DesktopIcons {
         }
     }
 
-    pub fn trash_item(&mut self, idx: usize) {
+    pub fn trash_item(&mut self, idx: usize) -> bool {
         if !self.is_trashable(idx) {
-            return;
+            return false;
         }
         let path = match &self.items[idx].target {
             DesktopTarget::Folder(p) | DesktopTarget::File(p) => p.clone(),
-            _ => return,
+            _ => return false,
         };
-        let _ = orbyt_kernel::fs::move_to_trash(&path);
+        if orbyt_kernel::fs::move_to_trash(&path).is_err() {
+            return false;
+        }
         self.items.remove(idx);
         self.selected = None;
         self.save_layout();
+        true
     }
 
     fn next_slot(&self, screen_w: usize, screen_h: usize) -> (i32, i32) {
@@ -476,44 +554,12 @@ impl DesktopIcons {
                 let pill_x = item.x + (TILE_W - pill_w) / 2;
                 fill_rounded_rect(canvas, pill_x, ly - 2, pill_w, lh + 4, 6, theme.accent);
                 draw_text_clipped(canvas, lx, ly, max_lw, &item.label, FontStyle::Ui12, Color::WHITE);
-            } else if theme.mode == ThemeMode::Dark {
-                draw_text_clipped(
-                    canvas,
-                    lx,
-                    ly + 1,
-                    max_lw,
-                    &item.label,
-                    FontStyle::Ui12,
-                    Color::rgba(0, 0, 0, 170),
-                );
-                draw_text_clipped(
-                    canvas,
-                    lx,
-                    ly,
-                    max_lw,
-                    &item.label,
-                    FontStyle::Ui12,
-                    Color::rgb(245, 248, 255),
-                );
             } else {
-                draw_text_clipped(
-                    canvas,
-                    lx,
-                    ly + 1,
-                    max_lw,
-                    &item.label,
-                    FontStyle::Ui12,
-                    Color::rgba(255, 255, 255, 190),
-                );
-                draw_text_clipped(
-                    canvas,
-                    lx,
-                    ly,
-                    max_lw,
-                    &item.label,
-                    FontStyle::Ui12,
-                    Color::rgb(22, 26, 36),
-                );
+                // Over a colourful wallpaper: white label with a soft shadow, in both modes.
+                for &(dx, dy, a) in &[(0, 1, 150u8), (1, 1, 70), (-1, 1, 70), (0, 2, 50)] {
+                    draw_text_clipped(canvas, lx + dx, ly + dy, max_lw, &item.label, FontStyle::Ui12, Color::rgba(0, 0, 0, a));
+                }
+                draw_text_clipped(canvas, lx, ly, max_lw, &item.label, FontStyle::Ui12, Color::rgb(255, 255, 255));
             }
         }
     }
@@ -542,27 +588,38 @@ impl DesktopIcons {
 
         if is_double {
             self.dragging = None;
+            self.drag_moved = false;
             return (true, self.open_item(idx));
         }
 
-        self.dragging = Some((idx, mx - self.items[idx].x, my - self.items[idx].y));
+        self.dragging = Some((idx, mx - self.items[idx].x, my - self.items[idx].y, mx, my));
+        self.drag_moved = false;
         (true, AppAction::None)
     }
 
     pub fn on_mouse_move(&mut self, mx: i32, my: i32, screen_w: usize, screen_h: usize) -> bool {
-        let Some((idx, off_x, off_y)) = self.dragging else {
+        let Some((idx, off_x, off_y, start_x, start_y)) = self.dragging else {
             return false;
         };
+        let dx = mx - start_x;
+        let dy = my - start_y;
+        if !self.drag_moved && dx * dx + dy * dy <= 64 {
+            return false;
+        }
+        self.drag_moved = true;
         if let Some(item) = self.items.get_mut(idx) {
-            item.x = (mx - off_x).clamp(8, screen_w as i32 - TILE_W - 8);
-            item.y = (my - off_y).clamp(MENUBAR_H + 8, screen_h as i32 - DOCK_H - TILE_H - 16);
+            item.x = (mx - off_x).clamp(8, (screen_w as i32 - TILE_W - 8).max(8));
+            item.y = (my - off_y).clamp(MENUBAR_H + 8, (screen_h as i32 - DOCK_H - TILE_H - 16).max(MENUBAR_H + 8));
         }
         true
     }
 
-    pub fn on_mouse_up(&mut self) {
-        if self.dragging.take().is_some() {
+    pub fn on_mouse_up(&mut self) -> Option<usize> {
+        let dragged = self.dragging.take().and_then(|(idx, _, _, _, _)| if self.drag_moved { Some(idx) } else { None });
+        if self.drag_moved {
             self.save_layout();
         }
+        self.drag_moved = false;
+        dragged
     }
 }

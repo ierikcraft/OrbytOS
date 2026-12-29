@@ -1,0 +1,9 @@
+# OrbytOS Web needs WebAssembly threads (shared memory + atomics), which means rebuilding
+# `core` and `alloc` with those features: only nightly can do that (-Z build-std).
+# The rest of OrbytOS keeps building with stable.
+[toolchain]
+# GNU host, like the stable toolchain: the MSVC one needs link.exe for build scripts.
+channel = "nightly-x86_64-pc-windows-gnu"
+components = ["rust-src"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

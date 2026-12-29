@@ -101,6 +101,25 @@ fn paint_abs(canvas: &mut Canvas, a: &AbsFrag, cx: &PaintCtx, base_x: f32, base_
     }
 }
 
+/// Children in order, then the `position: sticky` ones (shifted to stay in view) on top.
+fn paint_children<'a>(canvas: &mut Canvas, f: &'a Frag, x: f32, y: f32, cx: &PaintCtx, a: u8, deferred: &mut Vec<(f32, f32, &'a Frag, i64)>) {
+    let mut any_sticky = false;
+    for c in &f.children {
+        if c.sticky_top.is_some() {
+            any_sticky = true;
+            continue;
+        }
+        paint_frag_inner(canvas, c, x, y, cx, a, deferred, false);
+    }
+    if any_sticky {
+        // cx.oy is where the top of the viewport sits on the canvas.
+        for c in f.children.iter().filter(|c| c.sticky_top.is_some()) {
+            let shift = super::layout::sticky_shift(c, y, f.h, cx.oy);
+            paint_frag_inner(canvas, c, x, y + shift, cx, a, deferred, false);
+        }
+    }
+}
+
 fn paint_frag<'a>(canvas: &mut Canvas, f: &'a Frag, px: f32, py: f32, cx: &PaintCtx, alpha: u8, deferred: &mut Vec<(f32, f32, &'a Frag, i64)>) {
     paint_frag_inner(canvas, f, px, py, cx, alpha, deferred, false)
 }
@@ -191,14 +210,10 @@ fn paint_frag_core<'a>(canvas: &mut Canvas, f: &'a Frag, px: f32, py: f32, cx: &
                     if cys { (f.h - bt - bb).max(0.0) as i32 + 1 } else { 300000 },
                 );
                 canvas.push_clip(r);
-                for c in &f.children {
-                    paint_frag_inner(canvas, c, x, y, cx, a, deferred, false);
-                }
+                paint_children(canvas, f, x, y, cx, a, deferred);
                 canvas.pop_clip();
             } else {
-                for c in &f.children {
-                    paint_frag_inner(canvas, c, x, y, cx, a, deferred, false);
-                }
+                paint_children(canvas, f, x, y, cx, a, deferred);
             }
             // focus ring for focused element
             if let (Some(n), Some(fo)) = (f.node, cx.focused) {
@@ -1125,11 +1140,11 @@ fn paint_control(canvas: &mut Canvas, kind: &Control, f: &Frag, x: f32, y: f32, 
                     let track_w = (iw - 40 - right_pad).max(30);
                     let ty = by + bar_h / 2 - 2;
                     shapes::fill_rounded_rect(canvas, track_x, ty, track_w, 4, 2, Color::rgba(255, 255, 255, ((72u16 * a as u16) / 255) as u8));
-                    let prog_w = (((pos_ms.min(dur_ms) as i64) * track_w as i64) / dur_ms.max(1) as i64).clamp(0, track_w as i64) as i32;
+                    let prog_w = (((pos_ms.min(dur_ms) as i64) * track_w as i64) / dur_ms.max(1) as i64).clamp(0, (track_w as i64).max(0)) as i32;
                     if prog_w > 0 {
                         shapes::fill_rounded_rect(canvas, track_x, ty, prog_w, 4, 2, Color::rgba(239, 68, 68, a));
                     }
-                    shapes::fill_circle_aa(canvas, (track_x + prog_w).clamp(track_x + 4, track_x + track_w), ty + 2, 5, Color::rgba(255, 255, 255, a));
+                    shapes::fill_circle_aa(canvas, (track_x + prog_w).clamp(track_x + 4, (track_x + track_w).max(track_x + 4)), ty + 2, 5, Color::rgba(255, 255, 255, a));
 
                     if iw >= 240 {
                         let ps = pos_ms / 1000;

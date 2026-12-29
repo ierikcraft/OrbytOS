@@ -308,6 +308,7 @@ pub fn http_request_ex(
             return Err(format!("URL no válida: {}", current_url));
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
         let dst_ip = proto::dns_resolve(&host).map_err(|e| String::from(e))?;
         let default_port = if is_https { 443 } else { 80 };
         let host_hdr = if port == default_port {
@@ -372,7 +373,8 @@ pub fn http_request_ex(
         };
         // Reuse HTTPS connections for idempotent requests (a page loads many resources from
         // the same servers); anything that changes state gets its own connection.
-        let keep_alive = is_https && matches!(method.as_str(), "GET" | "HEAD");
+        // (HEAD answers carry a Content-Length but no body: close so the read ends.)
+        let keep_alive = is_https && method == "GET";
         let hdr_str = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\n{}{}{}{}{}{}Accept-Language: es-ES,es;q=0.9,en;q=0.8\r\nAccept-Encoding: identity\r\nConnection: {}\r\n\r\n",
             method, path, host_hdr, ua_hdr, cookie_hdr, ref_hdr, extra, body_hdr, accept,
@@ -384,6 +386,10 @@ pub fn http_request_ex(
         }
 
         let t0 = crate::timer::uptime_ms();
+        // OrbytOS Web: the cloud PC's network (the OreoCloud proxy) does DNS, TCP and TLS.
+        #[cfg(target_arch = "wasm32")]
+        let raw = crate::web::http_raw(is_https, &host, port, &req_bytes, timeout_ms, max_bytes);
+        #[cfg(not(target_arch = "wasm32"))]
         let raw = if is_https {
             tls::tls_request_ka(dst_ip, port, &host, &req_bytes, timeout_ms, max_bytes, keep_alive)
         } else {

@@ -3,7 +3,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
 use orbyt_gfx::icons::{draw_app_icon_24, draw_finder_icon_18, draw_launchpad_icon_24, draw_search_icon};
-use orbyt_gfx::shapes::{draw_soft_shadow, fill_rounded_rect, stroke_rounded_rect};
+use orbyt_gfx::shapes::{
+    fill_rounded_rect, };
 use orbyt_gfx::{Canvas, Color, Rect};
 use orbyt_kernel::fs;
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
@@ -18,6 +19,8 @@ use crate::theme::{Theme, ThemeMode};
 enum SpotlightKind {
     CalcResult,
     App(AppId),
+    /// A program of Windows: its shortcut.
+    Windows(String),
     File(String),
     Action(SpotlightAction),
 }
@@ -25,6 +28,8 @@ enum SpotlightKind {
 #[derive(Clone, Copy)]
 enum SpotlightAction {
     OpenLaunchpad,
+    OpenMissionControl,
+    OpenClipboardHistory,
     ToggleTheme,
     LockScreen,
     Reboot,
@@ -71,8 +76,8 @@ impl Spotlight {
     }
 
     fn bounds(screen_w: usize, screen_h: usize, count: usize) -> Rect {
-        let w = 540.min(screen_w as i32 - 40);
-        let h = 54 + if count == 0 { 44 } else { count as i32 * 40 + 10 };
+        let w = 560.min(screen_w as i32 - 40);
+        let h = 54 + if count == 0 { 44 } else { count as i32 * 40 + 34 };
         let x = (screen_w as i32 - w) / 2;
         let y = (screen_h as i32) / 5;
         Rect::new(x, y, w, h)
@@ -126,6 +131,16 @@ impl Spotlight {
             }
         }
 
+        for w in crate::winapps::list().iter() {
+            if !ql.is_empty() && w.name.to_lowercase().contains(&ql) {
+                self.items.push(SpotlightItem {
+                    title: w.name.clone(),
+                    subtitle: i18n::tr(lang, "Programa de Windows", "Windows program", "Programa de Windows"),
+                    kind: SpotlightKind::Windows(w.path.clone()),
+                });
+            }
+        }
+
         // 3. Files in OrbytFS (when query is non-empty)
         if !ql.is_empty() {
             for m in fs::search(q, 5) {
@@ -144,6 +159,14 @@ impl Spotlight {
             (
                 i18n::tr(lang, "Launchpad (Todas las aplicaciones)", "Launchpad (All Apps)", "Launchpad (Totes les apps)"),
                 SpotlightAction::OpenLaunchpad,
+            ),
+            (
+                "Mission Control",
+                SpotlightAction::OpenMissionControl,
+            ),
+            (
+                i18n::tr(lang, "Historial del portapapeles", "Clipboard History", "Historial del porta-retalls"),
+                SpotlightAction::OpenClipboardHistory,
             ),
             (
                 i18n::tr(lang, "Cambiar tema Claro / Oscuro", "Toggle Light / Dark Theme", "Canvia el tema Clar / Fosc"),
@@ -186,14 +209,21 @@ impl Spotlight {
         match item.kind {
             SpotlightKind::CalcResult => AppAction::OpenApp(AppId::Calculator),
             SpotlightKind::App(app) => AppAction::OpenApp(app),
+            SpotlightKind::Windows(path) => AppAction::OpenExeFile(path),
             SpotlightKind::File(path) => {
                 let lower = path.to_ascii_lowercase();
                 if crate::orp::is_orp_filename(&lower) {
                     AppAction::OpenOrpFile(path)
                 } else if orbyt_gfx::image::is_image_filename(&lower) {
                     AppAction::OpenImageFile(path)
+                } else if crate::apps::pdfer::is_pdf_filename(&lower) {
+                    AppAction::OpenPdfFile(path)
+                } else if crate::zipkit::is_zip_filename(&lower) {
+                    AppAction::OpenZipFile(path)
                 } else if crate::apps::audiox::is_audio_filename(&lower) {
                     AppAction::OpenAudioFile(path)
+                } else if wsoli::is_windows_filename(&lower) {
+                    AppAction::OpenExeFile(path)
                 } else if lower.ends_with(".html") || lower.ends_with(".htm") {
                     AppAction::OpenUrl(format!("file://{}", path))
                 } else {
@@ -202,6 +232,8 @@ impl Spotlight {
             }
             SpotlightKind::Action(act) => match act {
                 SpotlightAction::OpenLaunchpad => AppAction::ToggleLaunchpad,
+                SpotlightAction::OpenMissionControl => AppAction::ToggleMissionControl,
+                SpotlightAction::OpenClipboardHistory => AppAction::ToggleClipboardHistory,
                 SpotlightAction::ToggleTheme => AppAction::SetTheme(if current_mode == ThemeMode::Dark {
                     ThemeMode::Light
                 } else {
@@ -219,10 +251,7 @@ impl Spotlight {
             return;
         }
         let r = Self::bounds(canvas.width, canvas.height, self.items.len());
-        draw_soft_shadow(canvas, r.x, r.y, r.w, r.h, 14, 22, 100);
-        canvas.blur_rect_fast(r.x, r.y, r.w, r.h);
-        fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 14, theme.spotlight_bg);
-        stroke_rounded_rect(canvas, r.x, r.y, r.w, r.h, 14, theme.window_border);
+        crate::glassui::panel(canvas, r, 26, theme);
 
         // Search input header
         draw_search_icon(canvas, r.x + 24, r.y + 26, theme.text_secondary);
@@ -293,6 +322,11 @@ impl Spotlight {
                         draw_app_icon_24(canvas, r.x + 16, iy + 6, app.icon());
                     }
                 }
+                SpotlightKind::Windows(path) => {
+                    if let Some(w) = crate::winapps::list().iter().find(|w| w.path == *path) {
+                        crate::winapps::draw_icon(canvas, w, r.x + 16, iy + 6, 24);
+                    }
+                }
                 SpotlightKind::Action(SpotlightAction::OpenLaunchpad) => {
                     draw_launchpad_icon_24(canvas, r.x + 16, iy + 6);
                 }
@@ -304,11 +338,31 @@ impl Spotlight {
                 ),
             }
             let fg = if sel { Color::WHITE } else { theme.text_primary };
-            let fg_sub = if sel { Color::rgba(255, 255, 255, 210) } else { theme.text_muted };
             draw_text_clipped(canvas, r.x + 46, iy + 9, r.w - 190, &item.title, FontStyle::Ui14, fg);
-            let (sw, _) = measure_text(item.subtitle, FontStyle::Ui12);
-            draw_text(canvas, r.right() - sw - 22, iy + 11, item.subtitle, FontStyle::Ui12, fg_sub);
+            let sw = measure_text(item.subtitle, FontStyle::Ui12).0 + 14;
+            if sel {
+                fill_rounded_rect(canvas, r.right() - sw - 16, iy + 9, sw, 18, 9, Color::rgba(255, 255, 255, 42));
+                draw_text(canvas, r.right() - sw - 9, iy + 11, item.subtitle, FontStyle::Ui12, Color::WHITE);
+            } else {
+                crate::widgets::draw_pill_badge(canvas, r.right() - sw - 16, iy + 9, item.subtitle, theme.accent);
+            }
         }
+
+        let hint = i18n::tr(
+            prefs::language(),
+            "↑↓ Navegar  •  ↵ Abrir  •  Esc Cerrar",
+            "↑↓ Navigate  •  ↵ Open  •  Esc Close",
+            "↑↓ Navega  •  ↵ Obre  •  Esc Tanca",
+        );
+        let hw = measure_text(hint, FontStyle::Ui12).0;
+        draw_text(
+            canvas,
+            r.x + (r.w - hw) / 2,
+            r.bottom() - 22,
+            hint,
+            FontStyle::Ui12,
+            theme.text_muted,
+        );
     }
 
     pub fn on_mouse_down(

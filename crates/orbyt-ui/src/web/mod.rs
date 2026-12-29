@@ -50,7 +50,15 @@ pub struct VideoState {
 pub trait Fetcher {
     fn text(&self, url: &str) -> Option<String>;
     fn image(&self, url: &str) -> Option<Img>;
+    /// Starts downloading these text resources all at once and waits for them, so the
+    /// `text` calls that follow are served from memory instead of one round trip each.
+    fn prefetch(&self, _urls: &[String]) {}
 }
+
+/// Third-party trackers Orbit never downloads or runs.
+const TRACKERS: [&str; 8] = ["googletagmanager", "google-analytics", "/gtag/", "doubleclick", "recaptcha", "hotjar", "connect.facebook.net", "/analytics.js"];
+/// External stylesheets per page (they block the first paint).
+const MAX_PAGE_CSS: usize = 12;
 
 struct LayoutCache {
     width: f32,
@@ -61,6 +69,8 @@ struct LayoutCache {
 
 pub struct Page {
     pub url: String,
+    /// HTTPS failed before a verified page could be presented.
+    pub trust_unverified: bool,
     pub base: String,
     pub title: String,
     pub dom: Dom,
@@ -95,7 +105,17 @@ pub struct Page {
     pub cookies: String,
     /// Scripts inserted at runtime (createElement('script')) waiting to run.
     pub pending_scripts: Vec<String>,
+    /// Element under the pointer / being pressed / matched by the URL fragment.
+    pub hovered: Option<NodeId>,
+    pub active: Option<NodeId>,
+    pub target: Option<NodeId>,
+    /// Lazily computed: does any stylesheet use :hover / :active?
+    hover_rules: core::cell::Cell<u8>,
 }
+
+// Orbit builds a Page on a worker and transfers its exclusive ownership back to the UI thread.
+// The page's Rc/RefCell values are never accessed concurrently or shared outside the Page.
+unsafe impl Send for Page {}
 
 /// Page CSS rules relevant to inline SVG (indices into `sheets`) and sibling info for matching.
 struct SvgCss {
@@ -122,9 +142,10 @@ pub fn resolve_url(base: &str, href: &str) -> String {
 impl Page {
     /// Builds a page from HTML. `fetch` loads external stylesheets (synchronously).
     pub fn new(url: &str, html: &str, fetch: Option<&dyn Fetcher>) -> Page {
+        let t_start = orbyt_kernel::timer::uptime_ms();
         orbyt_kernel::serial_println!("[WEB] cargando {} ({} bytes HTML), libre {} KiB", url, html.len(), orbyt_kernel::memory::free_bytes() / 1024);
         let mut dom = dom::parse_document(html);
-        orbyt_kernel::serial_println!("[WEB] DOM listo: libre {} KiB", orbyt_kernel::memory::free_bytes() / 1024);
+        orbyt_kernel::serial_println!("[WEB] DOM listo en {} ms", orbyt_kernel::timer::uptime_ms() - t_start);
         let mut base = String::from(url);
         if let Some(b) = dom.find(dom.head, &|d: &Dom, n| d.tag(n) == "base") {
             if let Some(h) = dom.attr(b, "href") {
@@ -163,6 +184,58 @@ impl Page {
         // Walk document order for <style>, <link rel=stylesheet>, <script>, <video>.
         let mut order: Vec<NodeId> = Vec::new();
         collect_elems(&dom, dom.html, &mut order);
+        let mut perf_net_ms = 0u64;
+        let mut perf_css_ms = 0u64;
+        // Download every stylesheet and script the loop below will ask for in parallel first:
+        // the page then costs about one round trip instead of one per resource.
+        if let Some(f) = fetch {
+            let mut urls: Vec<String> = Vec::new();
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut n_css = 0usize;
+            for &n in &order {
+                match dom.tag(n) {
+                    "link" => {
+                        let rel = dom.attr(n, "rel").unwrap_or("").to_ascii_lowercase();
+                        if !rel.split_whitespace().any(|r| r == "stylesheet") || rel.contains("alternate") {
+                            continue;
+                        }
+                        if dom.attr(n, "media").map(|m| m.trim().to_ascii_lowercase().starts_with("print")).unwrap_or(false) {
+                            continue;
+                        }
+                        let Some(href) = dom.attr(n, "href") else { continue };
+                        let abs = resolve_url(&base, href);
+                        if n_css < MAX_PAGE_CSS && seen.insert(abs.clone()) {
+                            n_css += 1;
+                            urls.push(abs);
+                        }
+                    }
+                    "script" if qjs => {
+                        let ty = dom.attr(n, "type").unwrap_or("").to_ascii_lowercase();
+                        let module = ty == "module";
+                        let classic = ty.is_empty() || ty.contains("javascript") || ty.contains("ecmascript");
+                        if !(module || classic) || (dom.attr(n, "nomodule").is_some() && !module) {
+                            continue;
+                        }
+                        let Some(src) = dom.attr(n, "src") else { continue };
+                        let abs = resolve_url(&base, src);
+                        let sl = abs.to_ascii_lowercase();
+                        if sl.contains("tailwindcss") || sl.contains("cdn.tailwind") || TRACKERS.iter().any(|t| sl.contains(t)) {
+                            continue;
+                        }
+                        if urls.len() < 80 && seen.insert(abs.clone()) {
+                            urls.push(abs);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !urls.is_empty() {
+                let t0 = orbyt_kernel::timer::uptime_ms();
+                f.prefetch(&urls);
+                perf_net_ms += orbyt_kernel::timer::uptime_ms() - t0;
+                orbyt_kernel::serial_println!("[WEB] {} recursos descargados en paralelo en {} ms", urls.len(), orbyt_kernel::timer::uptime_ms() - t0);
+            }
+        }
         for &n in &order {
             match dom.tag(n) {
                 "style" => {
@@ -193,17 +266,23 @@ impl Page {
                     if !seen_css.insert(abs.clone()) {
                         continue;
                     }
-                    if fetched_css >= 32 || css_bytes > 8_000_000 || orbyt_kernel::memory::engine_low() {
+                    // Stylesheets are fetched sequentially before the first paint. Bound
+                    // them so a page with dozens of remote sheets still becomes usable.
+                    if fetched_css >= MAX_PAGE_CSS || css_bytes > 3_000_000 || orbyt_kernel::memory::engine_low() {
                         orbyt_kernel::serial_println!("[WEB] CSS omitido (límite): {}", abs);
                         continue;
                     }
                     if let Some(f) = fetch {
+                        let t0 = orbyt_kernel::timer::uptime_ms();
                         let got = f.text(&abs);
+                        perf_net_ms += orbyt_kernel::timer::uptime_ms() - t0;
                         orbyt_kernel::serial_println!("[WEB] CSS {} -> {:?} bytes", abs, got.as_ref().map(|t| t.len()));
                         if let Some(txt) = got {
                             fetched_css += 1;
                             css_bytes += txt.len();
+                            let t0 = orbyt_kernel::timer::uptime_ms();
                             let mut sh = css::parse_stylesheet(&txt);
+                            perf_css_ms += orbyt_kernel::timer::uptime_ms() - t0;
                             if let Some(m) = dom.attr(n, "media") {
                                 wrap_media(&mut sh, m);
                             }
@@ -236,8 +315,7 @@ impl Page {
                         if let Some(src) = dom.attr(n, "src") {
                             let abs = resolve_url(&base, src);
                             let sl = abs.to_ascii_lowercase();
-                            let trackers = ["googletagmanager", "google-analytics", "/gtag/", "doubleclick", "recaptcha", "hotjar", "connect.facebook.net", "/analytics.js"];
-                            if trackers.iter().any(|t| sl.contains(t)) {
+                            if TRACKERS.iter().any(|t| sl.contains(t)) {
                                 continue;
                             }
                             if scripts.len() >= 64 || js_bytes > 16_000_000 || orbyt_kernel::memory::engine_low() {
@@ -246,7 +324,9 @@ impl Page {
                                 continue;
                             }
                             if let Some(f) = fetch {
+                                let t0 = orbyt_kernel::timer::uptime_ms();
                                 let got = f.text(&abs);
+                                perf_net_ms += orbyt_kernel::timer::uptime_ms() - t0;
                                 orbyt_kernel::serial_println!("[WEB] JS {} -> {:?} bytes", abs, got.as_ref().map(|t| t.len()));
                                 if let Some(t) = got {
                                     if t.len() < 8_000_000 {
@@ -373,9 +453,10 @@ impl Page {
             sheets.push((sh, TIER_AUTHOR));
         }
         let index = RuleIndex::build(&sheets);
-        orbyt_kernel::serial_println!("[WEB] CSS listo: libre {} KiB", orbyt_kernel::memory::free_bytes() / 1024);
+        orbyt_kernel::serial_println!("[WEB] CSS listo a los {} ms (red CSS/JS {} ms, parseo CSS {} ms), libre {} KiB", orbyt_kernel::timer::uptime_ms() - t_start, perf_net_ms, perf_css_ms, orbyt_kernel::memory::free_bytes() / 1024);
         Page {
             url: String::from(url),
+            trust_unverified: false,
             base,
             title,
             dom,
@@ -403,6 +484,97 @@ impl Page {
             cookies: String::new(),
             pending_post: None,
             pending_scripts: Vec::new(),
+            hovered: None,
+            active: None,
+            target: None,
+            hover_rules: core::cell::Cell::new(0),
+        }
+    }
+
+    pub fn ui_state(&self) -> css::UiState<'_> {
+        css::UiState { hover: self.hovered, active: self.active, target: self.target, values: Some(&self.values), any_state: false }
+    }
+
+    /// Whether any rule depends on :hover / :active (else hover changes need no restyle).
+    fn uses_hover_rules(&self) -> bool {
+        if self.hover_rules.get() == 0 {
+            let any = self.sheets.iter().any(|(sh, _)| sh.rules.iter().any(|r| r.selectors.iter().any(sel_has)));
+            self.hover_rules.set(if any { 2 } else { 1 });
+        }
+        self.hover_rules.get() == 2
+    }
+
+    /// Nodes on the inclusive ancestor chain of `n`.
+    fn chain(&self, n: Option<NodeId>) -> Vec<NodeId> {
+        let mut v = Vec::new();
+        let mut cur = n;
+        while let Some(c) = cur {
+            v.push(c);
+            cur = self.dom.nodes[c].parent;
+        }
+        v
+    }
+
+    /// Would toggling the hover/active state of any node in `changed` alter matching?
+    fn state_sensitive(&self, changed: &[NodeId]) -> bool {
+        if !self.uses_hover_rules() {
+            return false;
+        }
+        let sib = css::compute_sib_info(&self.dom);
+        let on = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused, ui: css::UiState { any_state: true, ..self.ui_state() } };
+        let off = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused, ui: css::UiState { hover: None, active: None, ..self.ui_state() } };
+        for (sh, _) in &self.sheets {
+            for r in &sh.rules {
+                for sel in r.selectors.iter().filter(|s| sel_has(s)) {
+                    for &n in changed {
+                        if css::matches_selector(&on, n, sel) != css::matches_selector(&off, n, sel) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Pointer moved over `n`: updates :hover. Returns true if the page must repaint.
+    pub fn set_hover(&mut self, n: Option<NodeId>) -> bool {
+        let n = n.filter(|&x| self.dom.elem(x).is_some()).or_else(|| n.and_then(|x| self.dom.nodes[x].parent));
+        if n == self.hovered {
+            return false;
+        }
+        let old = self.chain(self.hovered);
+        let new = self.chain(n);
+        self.hovered = n;
+        let changed: Vec<NodeId> = old.iter().filter(|x| !new.contains(x)).chain(new.iter().filter(|x| !old.contains(x))).copied().collect();
+        if self.state_sensitive(&changed) {
+            self.invalidate();
+            return true;
+        }
+        false
+    }
+
+    /// Mouse button pressed / released over `n` (:active).
+    pub fn set_active(&mut self, n: Option<NodeId>) -> bool {
+        if n == self.active {
+            return false;
+        }
+        let mut changed = self.chain(self.active);
+        changed.extend(self.chain(n));
+        self.active = n;
+        if self.state_sensitive(&changed) {
+            self.invalidate();
+            return true;
+        }
+        false
+    }
+
+    /// URL fragment changed (:target).
+    pub fn set_target_fragment(&mut self, frag: &str) {
+        let t = if frag.is_empty() { None } else { self.dom.find_by_id(frag) };
+        if t != self.target {
+            self.target = t;
+            self.invalidate();
         }
     }
 
@@ -422,9 +594,10 @@ impl Page {
                 return c.clone();
             }
         }
+        let t0 = orbyt_kernel::timer::uptime_ms();
         let mut eng = StyleEngine { sheets: &self.sheets, index: &self.index, vw, vh, media_cache: BTreeMap::new() };
-        let c = Rc::new(eng.compute_all(&self.dom, self.focused));
-        orbyt_kernel::serial_println!("[WEB] estilos calculados: libre {} KiB", orbyt_kernel::memory::free_bytes() / 1024);
+        let c = Rc::new(eng.compute_all(&self.dom, self.focused, self.ui_state()));
+        orbyt_kernel::serial_println!("[WEB] estilos calculados en {} ms ({} nodos)", orbyt_kernel::timer::uptime_ms() - t0, self.dom.nodes.len());
         *self.computed.borrow_mut() = Some((vw, self.gen, c.clone()));
         c
     }
@@ -437,9 +610,10 @@ impl Page {
             }
         }
         let comp = self.computed(vw, vh);
+        let t0 = orbyt_kernel::timer::uptime_ms();
         let lay = Layouter::new(&self.dom, &comp.styles, &comp.before, &comp.after, self, vw, vh, self.focused);
         let r = Rc::new(lay.layout());
-        orbyt_kernel::serial_println!("[WEB] layout listo: libre {} KiB", orbyt_kernel::memory::free_bytes() / 1024);
+        orbyt_kernel::serial_println!("[WEB] layout listo en {} ms", orbyt_kernel::timer::uptime_ms() - t0);
         // queue images that are visible in the tree
         {
             let mut q = self.image_queue.borrow_mut();
@@ -526,6 +700,30 @@ impl Page {
         changed
     }
 
+    /// Removes one queued image URL so Orbit can fetch and decode it on a kernel worker.
+    pub fn take_image_request(&mut self) -> Option<String> {
+        if self.images.len() >= MAX_IMAGES {
+            self.image_queue.borrow_mut().clear();
+            return None;
+        }
+        let mut queue = self.image_queue.borrow_mut();
+        if queue.is_empty() { None } else { Some(queue.remove(0)) }
+    }
+
+    /// Installs a worker result on the UI thread and invalidates layout if dimensions changed.
+    pub fn finish_image_request(&mut self, url: String, image: Option<Img>) -> bool {
+        match image {
+            Some(img) => { self.images.insert(url, img); }
+            None => { self.failed_images.insert(url); }
+        }
+        self.gen += 1;
+        let prev = self.computed.borrow().as_ref().map(|(w, _, c)| (*w, c.clone()));
+        if let Some((w, c)) = prev {
+            *self.computed.borrow_mut() = Some((w, self.gen, c));
+        }
+        true
+    }
+
     /// Loads one image: `data:` URIs are decoded locally (SVG, PNG); `.svg` URLs are fetched
     /// as text and kept as vectors; everything else goes through the fetcher.
     fn load_image(&mut self, fetch: &dyn Fetcher, url: &str) -> Option<Img> {
@@ -604,8 +802,8 @@ impl Page {
         if w < 0.5 || h < 0.5 {
             return true;
         }
-        let iw = (orbyt_gfx::webfont::ceilf(w - 0.01) as u32).clamp(1, svg::MAX_DIM);
-        let ih = (orbyt_gfx::webfont::ceilf(h - 0.01) as u32).clamp(1, svg::MAX_DIM);
+        let iw = (orbyt_gfx::webfont::ceilf(w - 0.01) as u32).clamp(1, (svg::MAX_DIM).max(1));
+        let ih = (orbyt_gfx::webfont::ceilf(h - 0.01) as u32).clamp(1, (svg::MAX_DIM).max(1));
         let dx = orbyt_gfx::webfont::roundf(x) as i32;
         let dy = orbyt_gfx::webfont::roundf(y) as i32;
         if canvas.clip().intersect(Rect::new(dx, dy, iw as i32, ih as i32)).is_empty() {
@@ -649,11 +847,12 @@ impl Page {
         // absolute/fixed boxes are on top, last painted first
         for a in lr.abs.iter().rev() {
             let (px, py) = if a.fixed { (x, y - 0.0) } else { (x, y + scroll_y) };
-            if let Some(n) = hit_frag(&a.frag, 0.0, 0.0, px, py) {
+            let view_top = if a.fixed { 0.0 } else { scroll_y };
+            if let Some(n) = hit_frag(&a.frag, 0.0, 0.0, px, py, view_top) {
                 return Some(n);
             }
         }
-        hit_frag(&lr.root, 0.0, 0.0, x, y + scroll_y)
+        hit_frag(&lr.root, 0.0, 0.0, x, y + scroll_y, scroll_y)
     }
 
     pub fn ancestors(&self, n: NodeId) -> Vec<NodeId> {
@@ -738,7 +937,12 @@ impl Page {
 
     pub fn set_value(&mut self, n: NodeId, v: String) {
         self.values.insert(n, v);
-        self.invalidate_layout_only();
+        // Text inputs have a fixed control box; changing their displayed value
+        // needs repainting but not a whole-document layout. Textareas can grow
+        // with their contents, so those still invalidate geometry.
+        if self.dom.tag(n) == "textarea" {
+            self.invalidate_layout_only();
+        }
     }
 
     pub fn set_focus(&mut self, n: Option<NodeId>) {
@@ -964,6 +1168,34 @@ impl Page {
         lr.boxes.get(&n).map(|b| b.1)
     }
 
+    /// Page y positions of laid-out text fragments containing `needle` (case-insensitive).
+    pub fn find_text_positions(&self, vw: f32, vh: f32, needle: &str) -> Vec<i32> {
+        let mut out = Vec::new();
+        let q = needle.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return out;
+        }
+        fn walk(f: &Frag, ox: f32, oy: f32, q: &str, out: &mut Vec<i32>) {
+            let ax = ox + f.x + f.dx;
+            let ay = oy + f.y + f.dy;
+            if let FragKind::Text { text, .. } = &f.kind {
+                if text.to_ascii_lowercase().contains(q) {
+                    out.push((ay as i32).max(0));
+                }
+            }
+            for c in &f.children {
+                walk(c, ax, ay, q, out);
+            }
+        }
+        let lr = self.layout(vw, vh);
+        walk(&lr.root, 0.0, 0.0, &q, &mut out);
+        for a in &lr.abs {
+            walk(&a.frag, 0.0, 0.0, &q, &mut out);
+        }
+        out.sort_unstable();
+        out
+    }
+
     pub fn cursor_is_pointer(&self, n: NodeId) -> bool {
         self.link_at(n).is_some()
             || self.dom.ancestors_inclusive(n).iter().any(|&a| matches!(self.dom.tag(a), "button" | "summary" | "select") || self.dom.attr(a, "onclick").is_some())
@@ -1114,6 +1346,15 @@ fn unhide_entrance_animations(dom: &mut Dom, order: &[NodeId]) {
     }
 }
 
+/// Does a selector involve :hover / :active anywhere?
+fn sel_has(sel: &css::Selector) -> bool {
+    sel.parts.iter().any(|c| c.pseudos.iter().any(|p| match p {
+        css::Pseudo::Hover | css::Pseudo::Active => true,
+        css::Pseudo::Not(l) | css::Pseudo::Is(l) | css::Pseudo::Where(l) | css::Pseudo::Has(l) => l.iter().any(sel_has),
+        _ => false,
+    }))
+}
+
 fn collect_elems(dom: &Dom, root: NodeId, out: &mut Vec<NodeId>) {
     let mut stack = alloc::vec![root];
     while let Some(n) = stack.pop() {
@@ -1176,7 +1417,8 @@ fn collect_image_urls(f: &Frag, cb: &mut dyn FnMut(&str)) {
     }
 }
 
-fn hit_frag(f: &Frag, px: f32, py: f32, x: f32, y: f32) -> Option<NodeId> {
+/// `view_top`: top of the viewport in the same (page) coordinates, for sticky boxes.
+fn hit_frag(f: &Frag, px: f32, py: f32, x: f32, y: f32, view_top: f32) -> Option<NodeId> {
     if orbyt_kernel::stackguard::engine_low() {
         return None;
     }
@@ -1189,9 +1431,15 @@ fn hit_frag(f: &Frag, px: f32, py: f32, x: f32, y: f32) -> Option<NodeId> {
     if f.clip && !inside {
         return None;
     }
-    // children: last painted on top
-    for c in f.children.iter().rev() {
-        if let Some(n) = hit_frag(c, fx, fy, x, y) {
+    // children: last painted on top (sticky ones are painted after the rest)
+    for c in f.children.iter().rev().filter(|c| c.sticky_top.is_some()) {
+        let shift = layout::sticky_shift(c, fy, f.h, view_top);
+        if let Some(n) = hit_frag(c, fx, fy + shift, x, y, view_top) {
+            return Some(n);
+        }
+    }
+    for c in f.children.iter().rev().filter(|c| c.sticky_top.is_none()) {
+        if let Some(n) = hit_frag(c, fx, fy, x, y, view_top) {
             return Some(n);
         }
     }
@@ -1357,7 +1605,15 @@ impl crate::javakit::JsDomHost for Page {
     fn set_input_value(&mut self, id: &str, val: String) {
         if let Some(n) = self.node_of(id) {
             self.values.insert(n, val);
-            self.invalidate();
+            // Control values are painted from `values`; they do not change CSS.
+            // Text inputs use a stable control box, so preserve both style and
+            // layout caches while typing. Textareas and value-labelled buttons
+            // can change their intrinsic size and need a layout pass.
+            let tag = self.dom.tag(n);
+            let ty = self.dom.attr(n, "type").unwrap_or("").to_ascii_lowercase();
+            if tag != "input" || matches!(ty.as_str(), "button" | "submit" | "reset" | "image") {
+                self.invalidate_layout_only();
+            }
         }
     }
     fn get_style_prop(&self, id: &str, prop: &str) -> Option<String> {
@@ -1648,7 +1904,7 @@ impl crate::javakit::JsDomHost for Page {
         let Some(r) = self.node_of(root) else { return Vec::new() };
         let Some(list) = css::parse_selector_list(sel) else { return Vec::new() };
         let sib = css::compute_sib_info(&self.dom);
-        let cx = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused };
+        let cx = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused, ui: self.ui_state() };
         let mut all = Vec::new();
         collect_elems(&self.dom, r, &mut all);
         let mut out = Vec::new();
@@ -1669,7 +1925,7 @@ impl crate::javakit::JsDomHost for Page {
         }
         let Some(list) = css::parse_selector_list(sel) else { return false };
         let sib = css::compute_sib_info(&self.dom);
-        let cx = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused };
+        let cx = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused, ui: self.ui_state() };
         list.iter().any(|s| s.pseudo_elem.is_none() && css::matches_selector(&cx, n, s))
     }
     fn clone_node(&mut self, id: &str, deep: bool) -> Option<String> {
@@ -1925,7 +2181,7 @@ impl Page {
     pub fn query_selector_all_nodes(&self, sel: &str, first_only: bool) -> Vec<NodeId> {
         let Some(list) = css::parse_selector_list(sel) else { return Vec::new() };
         let sib = css::compute_sib_info(&self.dom);
-        let cx = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused };
+        let cx = css::MatchCtx { dom: &self.dom, sib: &sib, focused: self.focused, ui: self.ui_state() };
         let mut all = Vec::new();
         collect_elems(&self.dom, self.dom.html, &mut all);
         let mut out = Vec::new();

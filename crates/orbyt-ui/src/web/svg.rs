@@ -19,7 +19,7 @@ use super::dom::{Dom, NodeId, NodeKind};
 
 const PI: f32 = core::f32::consts::PI;
 
-fn absf(x: f32) -> f32 {
+pub(crate) fn absf(x: f32) -> f32 {
     if x < 0.0 {
         -x
     } else {
@@ -38,7 +38,7 @@ pub fn sqrtf(x: f32) -> f32 {
     y
 }
 
-fn sinf(x: f32) -> f32 {
+pub(crate) fn sinf(x: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
@@ -56,7 +56,7 @@ fn sinf(x: f32) -> f32 {
     x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0)))))
 }
 
-fn cosf(x: f32) -> f32 {
+pub(crate) fn cosf(x: f32) -> f32 {
     sinf(x + PI / 2.0)
 }
 
@@ -108,10 +108,10 @@ pub struct Tf {
 impl Tf {
     pub const ID: Tf = Tf { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
 
-    fn translate(x: f32, y: f32) -> Tf {
+    pub(crate) fn translate(x: f32, y: f32) -> Tf {
         Tf { e: x, f: y, ..Tf::ID }
     }
-    fn scale(sx: f32, sy: f32) -> Tf {
+    pub(crate) fn scale(sx: f32, sy: f32) -> Tf {
         Tf { a: sx, d: sy, ..Tf::ID }
     }
     fn rotate(deg: f32) -> Tf {
@@ -120,7 +120,7 @@ impl Tf {
         Tf { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 }
     }
     /// `self ∘ o`: applies `o` first, then `self`.
-    fn mul(self, o: Tf) -> Tf {
+    pub(crate) fn mul(self, o: Tf) -> Tf {
         Tf {
             a: self.a * o.a + self.c * o.b,
             b: self.b * o.a + self.d * o.b,
@@ -131,10 +131,10 @@ impl Tf {
         }
     }
     #[inline]
-    fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+    pub(crate) fn apply(&self, x: f32, y: f32) -> (f32, f32) {
         (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f)
     }
-    fn invert(&self) -> Option<Tf> {
+    pub(crate) fn invert(&self) -> Option<Tf> {
         let det = self.a * self.d - self.b * self.c;
         if absf(det) < 1e-12 {
             return None;
@@ -149,7 +149,7 @@ impl Tf {
             f: (self.b * self.e - self.a * self.f) * id,
         })
     }
-    fn scale_factor(&self) -> f32 {
+    pub(crate) fn scale_factor(&self) -> f32 {
         sqrtf(absf(self.a * self.d - self.b * self.c))
     }
 }
@@ -261,7 +261,7 @@ fn parse_transform(s: &str) -> Tf {
 // ───────────────────────────── paths ─────────────────────────────
 
 #[derive(Clone, Copy, Debug)]
-enum Seg {
+pub enum Seg {
     M(f32, f32),
     L(f32, f32),
     C(f32, f32, f32, f32, f32, f32),
@@ -495,10 +495,10 @@ fn ellipse_segs(out: &mut Vec<Seg>, cx: f32, cy: f32, rx: f32, ry: f32) {
     out.push(Seg::Z);
 }
 
-type P = (f32, f32);
+pub(crate) type P = (f32, f32);
 
 /// Flattens segments to device-space polylines `(points, closed)`.
-fn flatten(segs: &[Seg], tf: &Tf) -> Vec<(Vec<P>, bool)> {
+pub(crate) fn flatten(segs: &[Seg], tf: &Tf) -> Vec<(Vec<P>, bool)> {
     let mut out: Vec<(Vec<P>, bool)> = Vec::new();
     let mut cur: Vec<P> = Vec::new();
     let (mut ux, mut uy) = (0.0f32, 0.0f32); // current point (user space)
@@ -615,7 +615,7 @@ fn seg_bbox(segs: &[Seg]) -> (f32, f32, f32, f32) {
 // ───────────────────────────── rasterizer ─────────────────────────────
 
 #[derive(Clone, Copy)]
-struct Edge {
+pub(crate) struct Edge {
     x0: f32,
     y0: f32,
     x1: f32,
@@ -623,7 +623,7 @@ struct Edge {
     dir: i8,
 }
 
-fn push_poly_edges(edges: &mut Vec<Edge>, pts: &[P]) {
+pub(crate) fn push_poly_edges(edges: &mut Vec<Edge>, pts: &[P]) {
     let n = pts.len();
     if n < 2 {
         return;
@@ -663,7 +663,7 @@ fn push_pos_poly(edges: &mut Vec<Edge>, mut pts: Vec<P>) {
 
 /// Scanline coverage: calls `emit(row, x0, x1, cov)` for each row with coverage in
 /// `cov[x0..=x1]` (0..1). Horizontal coverage is exact, vertical uses `sub` sub-scanlines.
-fn rasterize(edges: &mut Vec<Edge>, w: usize, h: usize, evenodd: bool, mut emit: impl FnMut(usize, usize, usize, &[f32])) {
+pub(crate) fn rasterize(edges: &mut Vec<Edge>, w: usize, h: usize, evenodd: bool, mut emit: impl FnMut(usize, usize, usize, &[f32])) {
     if edges.is_empty() || w == 0 || h == 0 {
         return;
     }
@@ -764,19 +764,19 @@ fn circle_poly(cx: f32, cy: f32, r: f32) -> Vec<P> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Cap {
+pub(crate) enum Cap {
     Butt,
     Round,
     Square,
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Join {
+pub(crate) enum Join {
     Miter,
     Round,
     Bevel,
 }
 
-fn apply_dashes(polys: Vec<(Vec<P>, bool)>, dash: &[f32], offset: f32) -> Vec<(Vec<P>, bool)> {
+pub(crate) fn apply_dashes(polys: Vec<(Vec<P>, bool)>, dash: &[f32], offset: f32) -> Vec<(Vec<P>, bool)> {
     let total: f32 = dash.iter().sum();
     if total <= 0.01 || dash.iter().any(|d| *d < 0.0) {
         return polys;
@@ -835,7 +835,7 @@ fn apply_dashes(polys: Vec<(Vec<P>, bool)>, dash: &[f32], offset: f32) -> Vec<(V
     out
 }
 
-fn stroke_edges(polys: &[(Vec<P>, bool)], hw: f32, cap: Cap, join: Join, miter: f32) -> Vec<Edge> {
+pub(crate) fn stroke_edges(polys: &[(Vec<P>, bool)], hw: f32, cap: Cap, join: Join, miter: f32) -> Vec<Edge> {
     let mut edges = Vec::new();
     for (raw, closed) in polys {
         // dedupe
@@ -1408,7 +1408,7 @@ impl<'a> Ctx<'a> {
             }
         }
         if !self.rules.is_empty() {
-            let cx = MatchCtx { dom: self.dom, sib: self.sib, focused: None };
+            let cx = MatchCtx { dom: self.dom, sib: self.sib, focused: None, ui: Default::default() };
             let mut matched: Vec<(u32, usize)> = Vec::new();
             for (ri, r) in self.rules.iter().enumerate() {
                 let mut best: Option<u32> = None;
@@ -1713,7 +1713,7 @@ impl<'a> Ctx<'a> {
             }
             // CSS rules for stops (class-based gradients)
             if !self.rules.is_empty() {
-                let cx = MatchCtx { dom: self.dom, sib: self.sib, focused: None };
+                let cx = MatchCtx { dom: self.dom, sib: self.sib, focused: None, ui: Default::default() };
                 for r in self.rules.iter() {
                     if r.selectors.iter().any(|s| s.pseudo_elem.is_none() && css::matches_selector(&cx, k, s)) {
                         for d in &r.decls {

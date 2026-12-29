@@ -46,6 +46,11 @@ pub fn is_mandatory(app: AppId) -> bool {
             | AppId::Notes
             | AppId::Clock
             | AppId::ActivityMonitor
+            | AppId::Vault
+            | AppId::DolphinStore
+            | AppId::Messages
+            | AppId::Backup
+            | AppId::RionAi
     )
 }
 
@@ -58,6 +63,13 @@ fn builtin_key(app: AppId) -> Option<&'static str> {
         AppId::Calculator => Some("calculator"),
         AppId::PostIts => Some("postits"),
         AppId::LookIn => Some("lookin"),
+        AppId::Paint => Some("paint"),
+        AppId::DiskUtil => Some("diskutil"),
+        AppId::TranslateKit => Some("translatekit"),
+        AppId::OrbytDrop => Some("orbytdrop"),
+        AppId::Weather => Some("weather"),
+        AppId::PdFer => Some("pdfer"),
+        AppId::Zipper => Some("zipper"),
         _ => None,
     }
 }
@@ -254,6 +266,8 @@ pub fn uninstall(app: AppId) -> Result<String, String> {
     let _ = fs::mkdir(CACHE_DIR);
     let _ = fs::write_file(&format!("{}/{}.orp", CACHE_DIR, pkg_id), &bytes);
     remember(&pkg_id, &name);
+    // AppVault: una app desinstalada pierde los accesos que le diste.
+    crate::appvault::revoke_all(&pkg_id);
     orp::rescan_applications();
     persist::mark_dirty();
     Ok(name)

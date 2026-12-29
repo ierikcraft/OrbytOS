@@ -92,6 +92,8 @@ fn wallpaper_name(k: WallpaperKind) -> &'static str {
         WallpaperKind::SequoiaDawn => "Sequoia",
         WallpaperKind::SilverMist => "Silver",
         WallpaperKind::DeepSpace => "Deep Space",
+        WallpaperKind::Tide => "Tide",
+        WallpaperKind::TideNight => "Tide Night",
     }
 }
 
@@ -292,7 +294,7 @@ fn decode_disk(data: &[u8]) -> Option<DiskImage> {
         let path = String::from(core::str::from_utf8(take_lp(&mut cur)?).ok()?);
         let is_dir = *cur.first()? != 0;
         cur = &cur[1..];
-        entries.push((path, is_dir, take_lp(&mut cur)?.to_vec()));
+        entries.push((path, is_dir, alloc::sync::Arc::new(take_lp(&mut cur)?.to_vec())));
     }
     let m = u32::from_le_bytes(cur.get(..4)?.try_into().ok()?) as usize;
     cur = &cur[4..];
@@ -543,7 +545,10 @@ impl Guest {
             self.disk_dirty_since = Some(timer::uptime_ms());
         }
         match action {
-            AppAction::None => {}
+            AppAction::None
+            | AppAction::ToggleMissionControl
+            | AppAction::ToggleClipboardHistory
+            | AppAction::TakeScreenshot => {}
             AppAction::ToggleLaunchpad => self.toggle_launchpad(),
             AppAction::InstallDolphin => {
                 let _ = dolphin::install_desktop_app();
@@ -578,6 +583,18 @@ impl Guest {
                     self.wm.open_audio_file(&p, &ctx);
                 }
             }
+            // Windows programs run on the PC, not inside the cloud one.
+            AppAction::OpenExeFile(_) => {}
+            AppAction::OpenZipFile(p) => {
+                if self.admit(AppId::Zipper) {
+                    self.wm.open_zip_file(&p, &ctx);
+                }
+            }
+            AppAction::OpenPdfFile(p) => {
+                if self.admit(AppId::PdFer) {
+                    self.wm.open_pdf_file(&p, &ctx);
+                }
+            }
             AppAction::OpenOrpFile(p) => {
                 if self.admit(AppId::Orp(0)) {
                     self.wm.open_orp_file(&p, &ctx);
@@ -586,6 +603,21 @@ impl Guest {
             AppAction::OpenOrpId(id) => {
                 if self.admit(AppId::Orp(0)) {
                     self.wm.open_orp_id(&id, &ctx);
+                }
+            }
+            AppAction::OpenKsFile(p) => {
+                match crate::keysign::install_ks_source(&p, None) {
+                    Ok(res) => {
+                        let verb = if res.updated { "actualizada" } else { "instalada" };
+                        self.notify(format!(
+                            "KeySign: lista '{}' {} ({} cert, {} apps)",
+                            res.list.name,
+                            verb,
+                            res.list.certs.len(),
+                            res.list.programs.len()
+                        ));
+                    }
+                    Err(e) => self.notify(format!("KeySign: {}", e)),
                 }
             }
             AppAction::PreviewOrpFile(p) => self.wm.preview_orp_file(&p, &ctx),
@@ -654,7 +686,14 @@ impl Guest {
         let ctx = self.ctx(true);
         let (w, h) = (self.cfg.w as usize, self.cfg.h as usize);
         match act {
-            MenuAction::None | MenuAction::OpenSpotlight => AppAction::None,
+            MenuAction::None
+            | MenuAction::OpenSpotlight
+            | MenuAction::ToggleNotifications
+            | MenuAction::ReportProblem
+            | MenuAction::ToggleMissionControl
+            | MenuAction::ToggleClipboardHistory
+            | MenuAction::EmojiPicker
+            | MenuAction::TakeScreenshot => AppAction::None,
             MenuAction::AboutOrbytOS => {
                 self.wm.open_about(&ctx);
                 AppAction::None
@@ -891,7 +930,7 @@ impl Guest {
             let bx = (w - bw) / 2;
             let by = h / 2 + 46;
             fill_rounded_rect(&mut self.canvas, bx, by, bw, 5, 2, Color::rgba(255, 255, 255, 50));
-            let fw = ((bw * p) / 1000).clamp(5, bw);
+            let fw = ((bw * p) / 1000).clamp(5, (bw).max(5));
             fill_rounded_rect(&mut self.canvas, bx, by, fw, 5, 2, Color::WHITE);
         }
     }
@@ -1038,8 +1077,8 @@ impl OreoApp {
     fn to_guest_clamped(rect: Rect, gw: i32, gh: i32, mx: i32, my: i32) -> (i32, i32) {
         let d = Self::screen_dst(rect, gw, gh);
         (
-            (((mx - d.x) * gw) / d.w).clamp(0, gw - 1),
-            (((my - d.y) * gh) / d.h).clamp(0, gh - 1),
+            (((mx - d.x) * gw) / d.w).clamp(0, (gw - 1).max(0)),
+            (((my - d.y) * gh) / d.h).clamp(0, (gh - 1).max(0)),
         )
     }
 
@@ -1429,7 +1468,7 @@ impl OreoApp {
             }
             let sel = self.mode == Mode::Library && i == self.selected;
             if sel {
-                fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 9, theme.accent.with_alpha(60));
+                crate::liquidkit::select(canvas, "oreo.vms", i as u64, orbyt_gfx::Rect::new(r.x, r.y, r.w, r.h), 9, theme.accent.with_alpha(60));
             }
             draw_vm_glyph(canvas, r.x + 10, r.y + 11, 28, vm.dark);
             draw_text(canvas, r.x + 48, r.y + 9, &vm.name, FontStyle::Ui14, theme.text_primary);

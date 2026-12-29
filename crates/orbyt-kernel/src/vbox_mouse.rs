@@ -271,5 +271,5 @@ pub fn poll_absolute(screen_w: i32, screen_h: i32) -> Option<(i32, i32)> {
     let max_y = (screen_h - 1).max(0) as i64;
     let sx = ((rx as i64 * max_x + 32767) / 65535) as i32;
     let sy = ((ry as i64 * max_y + 32767) / 65535) as i32;
-    Some((sx.clamp(0, max_x as i32), sy.clamp(0, max_y as i32)))
+    Some((sx.clamp(0, (max_x as i32).max(0)), sy.clamp(0, (max_y as i32).max(0))))
 }

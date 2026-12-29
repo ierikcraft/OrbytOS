@@ -1,0 +1,9 @@
+[package]
+name = "soli"
+version = "0.1.0"
+edition = "2021"
+description = "Soli (Separated Orbyt Linux Instance): Linux compatibility module for OrbytOS, kept outside the kernel"
+
+[dependencies]
+orbyt-kernel = { path = "../orbyt-kernel" }
+orbyt-gfx = { path = "../orbyt-gfx" }

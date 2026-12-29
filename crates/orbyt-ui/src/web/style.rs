@@ -2986,7 +2986,7 @@ impl<'a> StyleEngine<'a> {
         (&rule.selectors[r.sel as usize], rule)
     }
 
-    pub fn compute_all(&mut self, dom: &Dom, focused: Option<NodeId>) -> Computed {
+    pub fn compute_all(&mut self, dom: &Dom, focused: Option<NodeId>, ui: css::UiState) -> Computed {
         let sib = css::compute_sib_info(dom);
         let mut out = Computed {
             styles: alloc::vec![None; dom.nodes.len()],
@@ -3002,7 +3002,7 @@ impl<'a> StyleEngine<'a> {
             let NodeKind::Element(_) = &dom.nodes[n].kind else {
                 continue;
             };
-            let cx = MatchCtx { dom, sib: &sib, focused };
+            let cx = MatchCtx { dom, sib: &sib, focused, ui };
             let st = Rc::new(self.compute_element(dom, n, &cx, &parent_style, root_font));
             if n == dom.html {
                 root_font = st.font_size;

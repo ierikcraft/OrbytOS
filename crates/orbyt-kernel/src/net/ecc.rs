@@ -138,6 +138,46 @@ impl<'a> Field<'a> {
     }
 }
 
+/// `k` times a point of P-256 (X || Y), or times its generator. `None` for a point off the curve.
+/// Not constant-time: only for keys used once, as Bluetooth pairing does.
+pub fn p256_mul(k: &[u8; 32], point: Option<&[u8; 64]>) -> Option<[u8; 64]> {
+    let n = 8;
+    let m = Mont::new(&bignum::from_be(&hex(P256.p), n))?;
+    let f = Field { m: &m };
+    let prime = bignum::from_be(&hex(P256.p), n);
+    let (x, y) = match point {
+        Some(q) => (bignum::from_be(&q[..32], n), bignum::from_be(&q[32..], n)),
+        None => (bignum::from_be(&hex(P256.gx), n), bignum::from_be(&hex(P256.gy), n)),
+    };
+    if bignum::cmp(&x, &prime) != Ordering::Less || bignum::cmp(&y, &prime) != Ordering::Less {
+        return None;
+    }
+    let (x, y) = (m.to_mont(&x), m.to_mont(&y));
+    // y² = x³ - 3x + b
+    let b = m.to_mont(&bignum::from_be(&hex(P256.b), n));
+    let three = f.add(&f.dbl(&x), &x);
+    if f.sq(&y) != f.add(&f.sub(&f.mul(&f.sq(&x), &x), &three), &b) {
+        return None;
+    }
+    let q = Jac { x, y, z: m.one() };
+    let mut r = [Jac { x: m.one(), y: m.one(), z: alloc::vec![0; n] }, q];
+    let k = bignum::from_be(k, n);
+    for i in (0..256).rev() {
+        let bit = bignum::bit(&k, i) as usize;
+        r[1 - bit] = f.add_pts(&r[0], &r[1]);
+        r[bit] = f.double(&r[bit]);
+    }
+    if Field::is_inf(&r[0]) {
+        return None;
+    }
+    let zi = m.inv_prime(&r[0].z);
+    let zi2 = f.sq(&zi);
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(&bignum::to_be(&m.from_mont(&f.mul(&r[0].x, &zi2)), 32));
+    out[32..].copy_from_slice(&bignum::to_be(&m.from_mont(&f.mul(&r[0].y, &f.mul(&zi2, &zi))), 32));
+    Some(out)
+}
+
 /// Verifies an ECDSA signature. `hash` is the message digest, `pubkey` the uncompressed
 /// point (0x04 || X || Y), `r`/`s` the big-endian signature integers.
 pub fn verify(curve: Curve, pubkey: &[u8], hash: &[u8], r: &[u8], s: &[u8]) -> bool {

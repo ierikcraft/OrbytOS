@@ -64,6 +64,10 @@ impl PciDevice {
 
 static PCI_DEVICES: SpinLock<Vec<PciDevice>> = SpinLock::new(Vec::new());
 
+/// The configuration space is one address port and one data port: whoever uses the pair must
+/// not be interrupted by another core (several devices start at the same time at boot).
+static CONFIG: SpinLock<()> = SpinLock::new(());
+
 /// Read a 32-bit dword from PCI configuration space.
 pub unsafe fn read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
     let addr = (1u32 << 31)
@@ -71,6 +75,7 @@ pub unsafe fn read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
         | (((slot as u32) & 0x1F) << 11)
         | (((func as u32) & 0x07) << 8)
         | ((offset as u32) & 0xFC);
+    let _one = CONFIG.lock();
     outl(PCI_CONFIG_ADDR, addr);
     inl(PCI_CONFIG_DATA)
 }
@@ -82,6 +87,7 @@ pub unsafe fn write_config(bus: u8, slot: u8, func: u8, offset: u8, value: u32) 
         | (((slot as u32) & 0x1F) << 11)
         | (((func as u32) & 0x07) << 8)
         | ((offset as u32) & 0xFC);
+    let _one = CONFIG.lock();
     outl(PCI_CONFIG_ADDR, addr);
     outl(PCI_CONFIG_DATA, value);
 }
@@ -92,6 +98,159 @@ pub fn enable_bus_master_mmio(dev: &PciDevice) {
         let cmd_status = read_config(dev.bus, dev.slot, dev.func, 0x04);
         let new_cmd = (cmd_status & 0x0000_FFFF) | 0x0006;
         write_config(dev.bus, dev.slot, dev.func, 0x04, new_cmd);
+    }
+}
+
+/// Puts a PCI function in D0 (full power) through its power-management capability.
+/// Firmware leaves devices it did not need asleep, with registers that read as ones.
+pub fn power_d0(d: &PciDevice) {
+    unsafe {
+        if (read_config(d.bus, d.slot, d.func, 0x04) >> 16) & 0x10 == 0 {
+            return;
+        }
+        let mut cap = (read_config(d.bus, d.slot, d.func, 0x34) & 0xFC) as u8;
+        for _ in 0..48 {
+            if cap < 0x40 {
+                return;
+            }
+            let hdr = read_config(d.bus, d.slot, d.func, cap);
+            if hdr & 0xFF == 0x01 {
+                let pmcsr = read_config(d.bus, d.slot, d.func, cap + 4);
+                if pmcsr & 3 != 0 {
+                    // Waking up, some forget their addresses.
+                    let plain = read_config(d.bus, d.slot, d.func, 0x0C) >> 16 & 0x7F == 0;
+                    let mut bars = [0u32; 6];
+                    for (i, b) in bars.iter_mut().enumerate() {
+                        *b = read_config(d.bus, d.slot, d.func, 0x10 + 4 * i as u8);
+                    }
+                    write_config(d.bus, d.slot, d.func, cap + 4, pmcsr & 0xFFFF & !(3 | 1 << 15));
+                    crate::timer::sleep_ms(10);
+                    for (i, &b) in bars.iter().enumerate().filter(|_| plain) {
+                        let at = 0x10 + 4 * i as u8;
+                        if read_config(d.bus, d.slot, d.func, at) != b {
+                            write_config(d.bus, d.slot, d.func, at, b);
+                        }
+                    }
+                }
+                return;
+            }
+            cap = ((hdr >> 8) & 0xFC) as u8;
+        }
+    }
+}
+
+/// Address of memory BAR `index` (0..=5), 32 or 64 bits; `None` for I/O or empty BARs.
+pub fn mem_bar(d: &PciDevice, index: u8) -> Option<u64> {
+    let off = 0x10 + index * 4;
+    let lo = unsafe { read_config(d.bus, d.slot, d.func, off) };
+    if lo & 1 != 0 {
+        return None;
+    }
+    let mut base = (lo & !0xF) as u64;
+    if lo & 6 == 4 && index < 5 {
+        base |= (unsafe { read_config(d.bus, d.slot, d.func, off + 4) } as u64) << 32;
+    }
+    (base != 0).then_some(base)
+}
+
+/// Gets a device ready for its driver: awake, memory access and DMA on, and the first `len`
+/// bytes of memory BAR `index` mapped. Returns their address.
+pub fn open(d: &PciDevice, index: u8, len: u64) -> Option<u64> {
+    power_d0(d);
+    let base = mem_bar(d, index)?;
+    enable_bus_master_mmio(d);
+    if !crate::paging::map_mmio(base, len) {
+        crate::serial_println!("[PCI] {:04x}:{:04x}: no se pudo mapear {:#x}", d.vendor_id, d.device_id, base);
+        return None;
+    }
+    // Up there the firmware may have mapped everything as if it were ordinary memory.
+    if base >= 1 << 32 {
+        crate::paging::set_uncached(base, len);
+    }
+    Some(base)
+}
+
+/// Firmware gives no address to the devices it does not use itself: on many Intel laptops the
+/// I2C controllers of the touchpad and the sound chip. Gives them one at the top of the address
+/// space of the processor, which these machines send to the chipset (Windows does the same).
+fn place_forgotten(devs: &[PciDevice]) {
+    let id = crate::io::cpuid(0x8000_0000, 0).eax;
+    let intel = crate::io::cpuid(0, 0).ebx == 0x756E_6547;
+    let virt = crate::io::cpuid(1, 0).ecx & (1 << 31) != 0;
+    if !intel || virt || id < 0x8000_0008 || crate::io::cpuid(0x8000_0008, 0).eax & 0xFF < 39 {
+        return;
+    }
+    // What is taken. How long each one is cannot be asked without stopping it: at most, what
+    // its address is a multiple of.
+    let mut taken: Vec<(u64, u64)> = Vec::new();
+    for d in devs {
+        for i in 0..if d.class_code == 6 { 2 } else { 6 } {
+            if let Some(b) = mem_bar(d, i).filter(|&b| b >= 1 << 32) {
+                taken.push((b, b + (1u64 << b.trailing_zeros()).min(32 << 30)));
+            }
+        }
+        // What a bridge lets through.
+        if d.class_code == 6 && d.subclass == 4 {
+            let (r, hi, top) = unsafe {
+                (read_config(d.bus, d.slot, d.func, 0x24), read_config(d.bus, d.slot, d.func, 0x28), read_config(d.bus, d.slot, d.func, 0x2C))
+            };
+            let from = (hi as u64) << 32 | ((r & 0xFFF0) as u64) << 16;
+            let to = (top as u64) << 32 | (r & 0xFFF0_0000) as u64 | 0xF_FFFF;
+            if from < to && to >= 1 << 32 {
+                taken.push((from, to + 1));
+            }
+        }
+    }
+    let mut next = 1u64 << 39;
+    for d in devs.iter().filter(|d| d.bus == 0 && matches!(d.class_code, 0x01 | 0x02 | 0x04 | 0x08 | 0x0C)) {
+        let mut i = 0;
+        while i < 5 {
+            let off = 0x10 + i * 4;
+            let read = |o: u8| unsafe { read_config(d.bus, d.slot, d.func, o) };
+            let write = |o: u8, v: u32| unsafe { write_config(d.bus, d.slot, d.func, o, v) };
+            let lo = read(off);
+            if lo & 7 != 4 {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            if lo & !0xF != 0 || read(off + 4) != 0 {
+                continue;
+            }
+            power_d0(d);
+            // Awake it may show the address it had.
+            if read(off) & !0xF != 0 || read(off + 4) != 0 {
+                continue;
+            }
+            let cmd = read(4) & 0xFFFF;
+            write(4, cmd & !2);
+            write(off, u32::MAX);
+            write(off + 4, u32::MAX);
+            let mask = (read(off + 4) as u64) << 32 | (read(off) & !0xF) as u64;
+            let size = (!mask).wrapping_add(1);
+            if mask == 0 || !size.is_power_of_two() || size > 64 << 20 {
+                write(off, 0);
+                write(off + 4, 0);
+                write(4, cmd);
+                continue;
+            }
+            let size = size.max(4096);
+            let mut at = (next - size) & !(size - 1);
+            while let Some(t) = taken.iter().find(|t| at < t.1 && t.0 < at + size) {
+                at = (t.0.saturating_sub(size)) & !(size - 1);
+            }
+            let ok = at >= 1 << 36;
+            write(off, if ok { at as u32 } else { 0 });
+            write(off + 4, if ok { (at >> 32) as u32 } else { 0 });
+            write(4, cmd);
+            if ok {
+                next = at;
+                crate::serial_println!(
+                    "[OK] PCI {:02x}:{:02x}.{} ({:04x}:{:04x}) estaba sin dirección: {:#x}, {} KiB",
+                    d.bus, d.slot, d.func, d.vendor_id, d.device_id, at, size >> 10
+                );
+            }
+        }
     }
 }
 
@@ -115,7 +274,15 @@ pub fn read_bar0(dev: &PciDevice) -> u64 {
 
 pub fn scan() {
     let mut found = Vec::new();
-    for bus in 0..16u8 {
+    // A real machine may have several root buses that no bridge leads to, so every bus is
+    // looked at. In a virtual machine each access is slow and bridges tell all there is.
+    let virt = crate::io::cpuid(1, 0).ecx & (1 << 31) != 0;
+    let mut wanted = [!virt; 256];
+    wanted[..16].fill(true);
+    for bus in 0..=255u8 {
+        if !wanted[bus as usize] {
+            continue;
+        }
         for slot in 0..32u8 {
             let reg0 = unsafe { read_config(bus, slot, 0, 0x00) };
             let vendor = (reg0 & 0xFFFF) as u16;
@@ -141,6 +308,12 @@ pub fn scan() {
                 let class_code = ((class_reg >> 24) & 0xFF) as u8;
                 let subclass = ((class_reg >> 16) & 0xFF) as u8;
                 let prog_if = ((class_reg >> 8) & 0xFF) as u8;
+                if class_code == 0x06 && subclass == 0x04 {
+                    let secondary = unsafe { read_config(bus, slot, func, 0x18) } >> 8 & 0xFF;
+                    if secondary > bus as u32 {
+                        wanted[secondary as usize] = true;
+                    }
+                }
 
                 found.push(PciDevice {
                     bus,
@@ -154,6 +327,9 @@ pub fn scan() {
                 });
             }
         }
+    }
+    if crate::guard::level() == 0 {
+        place_forgotten(&found);
     }
     *PCI_DEVICES.lock() = found;
 }

@@ -148,8 +148,8 @@ $baseVmArgs = @(
     # Like real PCs: an HPET in the ACPI tables (OrbytOS falls back to it if the PIT is dead).
     "--hpet", "on",
     "--paravirtprovider", "default",
-    "--memory", "3072",
-    "--cpus", "2",
+    "--memory", "8192",
+    "--cpus", "4",
     "--vram", "32",
     "--graphicscontroller", "vmsvga",
     "--mouse", "ps2",

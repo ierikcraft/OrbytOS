@@ -2,7 +2,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::memory::SpinLock;
 use crate::timer;
@@ -18,11 +18,44 @@ fn bump_gen() {
     FS_GEN.fetch_add(1, Ordering::Release);
 }
 
+/// Changes of the names inside each folder (a place for several folders: at worst one is read
+/// again for nothing) and, first, changes that may concern any folder.
+static NAMES: [AtomicU64; 257] = [const { AtomicU64::new(1) }; 257];
+
+/// The place of folder `path`; the home folder has two names and one place.
+fn names_place(path: &str) -> usize {
+    let path = match path.strip_prefix("/Users/") {
+        Some(rest) => rest.find('/').map_or("", |i| &rest[i..]),
+        None => path,
+    };
+    let h = path.trim_end_matches('/').bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    1 + ((h ^ (h >> 32)) & 255) as usize
+}
+
+/// Something appeared at or left `norm`. Folders on the way may be new too.
+fn names_changed(norm: &str) {
+    NAMES[names_place(norm)].fetch_add(1, Ordering::Release);
+    for (i, _) in norm.match_indices('/') {
+        NAMES[names_place(&norm[..i])].fetch_add(1, Ordering::Release);
+    }
+}
+
+fn all_names_changed() {
+    NAMES[0].fetch_add(1, Ordering::Release);
+}
+
+/// While this does not change, neither do the names inside folder `path` (ask before reading
+/// them). What the files hold does not count.
+pub fn names_stamp(path: &str) -> (u64, u64) {
+    (NAMES[0].load(Ordering::Acquire), NAMES[names_place(path)].load(Ordering::Acquire))
+}
+
 #[derive(Clone)]
 pub enum FsNode {
     Dir(BTreeMap<String, FsNode>),
     File {
-        content: Vec<u8>,
+        /// Shared, so taking a snapshot for saving does not copy the bytes.
+        content: alloc::sync::Arc<Vec<u8>>,
         created_ticks: u64,
         modified_ticks: u64,
     },
@@ -43,14 +76,114 @@ pub struct SearchMatch {
 }
 
 static FS_ROOT: SpinLock<Option<FsNode>> = SpinLock::new(None);
+static USER_HOME_NAME: SpinLock<Option<String>> = SpinLock::new(None);
+
+pub fn home_dir() -> String {
+    let name = USER_HOME_NAME.lock().clone().unwrap_or_else(|| String::from("orbyt"));
+    format!("/Users/{}", name)
+}
+
+/// Select the account home directory and migrate the current home tree to it.
+pub fn set_home_name(name: &str) {
+    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let safe = if safe.is_empty() { String::from("orbyt") } else { safe };
+    let old_name = USER_HOME_NAME.lock().clone().unwrap_or_else(|| String::from("orbyt"));
+    if old_name == safe {
+        return;
+    }
+    {
+        let mut guard = FS_ROOT.lock();
+        if let Some(root) = guard.as_mut() {
+            if let Some(users) = walk_dir_mut(root, &["Users"], true) {
+                if let Some(home) = users.remove(&old_name) {
+                    users.entry(safe.clone()).or_insert(home);
+                }
+            }
+        }
+    }
+    *USER_HOME_NAME.lock() = Some(safe);
+    all_names_changed();
+    bump_gen();
+}
+
+// ───────────────────────────── AppVault hook ─────────────────────────────
+
+/// Kind of access an app makes, for the sandbox hook.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FsAccess {
+    /// Reading a file's bytes.
+    Read,
+    /// Creating, writing, renaming or deleting.
+    Write,
+    /// Listing a folder's entries.
+    List,
+    /// Asking whether something exists / is a folder (`exists`, `is_dir`).
+    Stat,
+}
+
+/// Sandbox filter: returns `Err(msg)` to refuse the access.
+pub type FsGuard = fn(&str, FsAccess) -> Result<(), &'static str>;
+
+static GUARD_ON: AtomicBool = AtomicBool::new(false);
+static GUARD_THREAD: AtomicU32 = AtomicU32::new(0);
+static GUARD_FN: SpinLock<Option<FsGuard>> = SpinLock::new(None);
+
+/// Encloses the calling thread inside a sandbox (AppVault) until the returned guard
+/// is dropped. Every public file operation made by that thread goes through `guard`;
+/// other threads (persistence, network, system) are not affected.
+pub fn enter_sandbox(guard: FsGuard) -> SandboxScope {
+    let prev = *GUARD_FN.lock();
+    let prev_on = GUARD_ON.load(Ordering::Acquire);
+    let prev_thread = GUARD_THREAD.load(Ordering::Acquire);
+    *GUARD_FN.lock() = Some(guard);
+    GUARD_THREAD.store(crate::thread::current_id(), Ordering::Release);
+    GUARD_ON.store(true, Ordering::Release);
+    SandboxScope { prev, prev_on, prev_thread }
+}
+
+/// Restores the previous sandbox state when dropped.
+pub struct SandboxScope {
+    prev: Option<FsGuard>,
+    prev_on: bool,
+    prev_thread: u32,
+}
+
+impl Drop for SandboxScope {
+    fn drop(&mut self) {
+        *GUARD_FN.lock() = self.prev;
+        GUARD_THREAD.store(self.prev_thread, Ordering::Release);
+        GUARD_ON.store(self.prev_on, Ordering::Release);
+    }
+}
+
+/// True while the calling thread is inside a sandbox.
+pub fn sandboxed() -> bool {
+    GUARD_ON.load(Ordering::Acquire) && GUARD_THREAD.load(Ordering::Acquire) == crate::thread::current_id()
+}
+
+#[inline]
+fn vault_check(path: &str, access: FsAccess) -> Result<(), &'static str> {
+    if !GUARD_ON.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if GUARD_THREAD.load(Ordering::Acquire) != crate::thread::current_id() {
+        return Ok(());
+    }
+    let f = *GUARD_FN.lock();
+    match f {
+        Some(f) => f(&normalize_path("/", path), access),
+        None => Ok(()),
+    }
+}
 
 pub fn normalize_path(cwd: &str, input: &str) -> String {
+    let home = home_dir();
     let raw = if input.starts_with('/') {
         input.to_string()
     } else if input == "~" {
-        String::from("/Users/orbyt")
+        home.clone()
     } else if let Some(rest) = input.strip_prefix("~/") {
-        format!("/Users/orbyt/{}", rest)
+        format!("{}/{}", home, rest)
     } else if cwd == "/" {
         format!("/{}", input)
     } else {
@@ -67,7 +200,7 @@ pub fn normalize_path(cwd: &str, input: &str) -> String {
             other => stack.push(other),
         }
     }
-    if stack.is_empty() {
+    let normalized = if stack.is_empty() {
         String::from("/")
     } else {
         let mut out = String::new();
@@ -76,7 +209,10 @@ pub fn normalize_path(cwd: &str, input: &str) -> String {
             out.push_str(s);
         }
         out
-    }
+    };
+    if home != "/Users/orbyt" && (normalized == "/Users/orbyt" || normalized.starts_with("/Users/orbyt/")) {
+        format!("{}{}", home, &normalized["/Users/orbyt".len()..])
+    } else { normalized }
 }
 
 fn split_parent(abs_path: &str) -> Option<(Vec<&str>, &str)> {
@@ -121,6 +257,71 @@ fn walk_node<'a>(root: &'a FsNode, abs_path: &str) -> Option<&'a FsNode> {
     Some(cur)
 }
 
+/// Whether `p` is as [`normalize_path`] would leave it, but for the home folder's name.
+fn is_plain(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.first() != Some(&b'/') || (b.len() > 1 && b[b.len() - 1] == b'/') {
+        return false;
+    }
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'/' && (b[i + 1] == b'/' || (b[i + 1] == b'.' && matches!(b.get(i + 2..), Some([] | [b'/', ..] | [b'.'] | [b'.', b'/', ..])))) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Runs `f` on what is at `path`. Programs ask for thousands of paths a second: one that is
+/// already in order is looked up without making new strings.
+fn with_node<T>(path: &str, f: impl FnOnce(Option<&FsNode>) -> T) -> T {
+    if !is_plain(path) {
+        let norm = normalize_path("/", path);
+        let guard = FS_ROOT.lock();
+        return f(guard.as_ref().and_then(|r| walk_node(r, &norm)));
+    }
+    if let Some(rest) = path.strip_prefix("/Users/orbyt").filter(|r| r.is_empty() || r.starts_with('/')) {
+        let name = USER_HOME_NAME.lock();
+        let guard = FS_ROOT.lock();
+        let home = guard.as_ref().and_then(|r| walk_node(r, "/Users")).and_then(|n| match n {
+            FsNode::Dir(m) => m.get(name.as_deref().unwrap_or("orbyt")),
+            _ => None,
+        });
+        return f(home.and_then(|h| walk_node(h, rest)));
+    }
+    let guard = FS_ROOT.lock();
+    f(guard.as_ref().and_then(|r| walk_node(r, path)))
+}
+
+/// Calls `f` with each name inside folder `path`, and whether it is a folder.
+pub fn for_names(path: &str, mut f: impl FnMut(&str, bool)) {
+    if GUARD_ON.load(Ordering::Acquire) {
+        for e in list_dir(path).unwrap_or_default() {
+            f(&e.name, e.is_dir);
+        }
+        return;
+    }
+    with_node(path, |n| {
+        if let Some(FsNode::Dir(m)) = n {
+            for (name, node) in m {
+                f(name, matches!(node, FsNode::Dir(_)));
+            }
+        }
+    })
+}
+
+/// Whether there is a folder at `path` and, if it is a file, its size.
+pub fn stat(path: &str) -> Option<(bool, usize)> {
+    if vault_check(path, FsAccess::Stat).is_err() {
+        return None;
+    }
+    with_node(path, |n| n.map(|n| match n {
+        FsNode::Dir(_) => (true, 0),
+        FsNode::File { content, .. } => (false, content.len()),
+    }))
+}
+
 pub fn init() {
     let root = FsNode::Dir(BTreeMap::new());
     let mut guard = FS_ROOT.lock();
@@ -138,7 +339,12 @@ pub fn init() {
 
     let _ = write_system_file(
         "/System/Kernel/version.txt",
-        b"OrbytOS 1.0 (Aether)\nArquitectura: x86_64 bare-metal UEFI\nKernel: orbyt-kernel 0.1.0 (#[no_std] Rust)\n",
+        alloc::format!(
+            "{}\nCompilación: {}\nArquitectura: x86_64 bare-metal UEFI\nKernel: orbyt-kernel 0.1.0 (#[no_std] Rust)\n",
+            crate::version::full_name(),
+            crate::version::BUILD
+        )
+        .as_bytes(),
     );
 }
 
@@ -152,6 +358,11 @@ pub fn is_system_path(abs_path: &str) -> bool {
 const ERR_SYSTEM_READONLY: &str = "Sistema protegido: /System es de solo lectura";
 
 fn write_file_inner(abs_path: &str, data: &[u8]) -> Result<(), &'static str> {
+    write_file_arc(abs_path, alloc::sync::Arc::new(data.to_vec()))
+}
+
+/// Stores already shared contents without copying them (restoring a saved state).
+fn write_file_arc(abs_path: &str, content: alloc::sync::Arc<Vec<u8>>) -> Result<(), &'static str> {
     let norm = normalize_path("/", abs_path);
     let Some((parents, name)) = split_parent(&norm) else {
         return Err("Ruta de archivo invalida");
@@ -165,15 +376,18 @@ fn write_file_inner(abs_path: &str, data: &[u8]) -> Result<(), &'static str> {
         Some(FsNode::File { created_ticks, .. }) => *created_ticks,
         None => now,
     };
-    dir.insert(
+    let new = dir.insert(
         String::from(name),
         FsNode::File {
-            content: data.to_vec(),
+            content,
             created_ticks: created,
             modified_ticks: now,
         },
-    );
+    ).is_none();
     drop(guard);
+    if new {
+        names_changed(&norm);
+    }
     bump_gen();
     Ok(())
 }
@@ -189,28 +403,42 @@ fn mkdir_inner(abs_path: &str) -> Result<(), &'static str> {
     let root = guard.as_mut().ok_or("OrbytFS no montado")?;
     let _ = walk_dir_mut(root, &comps, true).ok_or("Ruta contiene un archivo")?;
     drop(guard);
+    names_changed(&norm);
     bump_gen();
     Ok(())
 }
 
 /// Internal OS/kernel writer allowed to populate read-only metadata inside `/System`.
 pub fn write_system_file(abs_path: &str, data: &[u8]) -> Result<(), &'static str> {
+    vault_check(abs_path, FsAccess::Write)?;
     write_file_inner(abs_path, data)
 }
 
 /// Internal OS/kernel directory creator allowed inside `/System`.
 pub fn mkdir_system(abs_path: &str) -> Result<(), &'static str> {
+    vault_check(abs_path, FsAccess::Write)?;
     mkdir_inner(abs_path)
 }
 
 pub fn write_file(abs_path: &str, data: &[u8]) -> Result<(), &'static str> {
+    vault_check(abs_path, FsAccess::Write)?;
     if is_system_path(abs_path) {
         return Err(ERR_SYSTEM_READONLY);
     }
     write_file_inner(abs_path, data)
 }
 
+/// Like `write_file`, sharing `content` instead of copying it.
+pub fn write_file_shared(abs_path: &str, content: alloc::sync::Arc<Vec<u8>>) -> Result<(), &'static str> {
+    vault_check(abs_path, FsAccess::Write)?;
+    if is_system_path(abs_path) {
+        return Err(ERR_SYSTEM_READONLY);
+    }
+    write_file_arc(abs_path, content)
+}
+
 pub fn mkdir(abs_path: &str) -> Result<(), &'static str> {
+    vault_check(abs_path, FsAccess::Write)?;
     if is_system_path(abs_path) {
         return Err(ERR_SYSTEM_READONLY);
     }
@@ -218,6 +446,7 @@ pub fn mkdir(abs_path: &str) -> Result<(), &'static str> {
 }
 
 pub fn remove(abs_path: &str) -> Result<(), &'static str> {
+    vault_check(abs_path, FsAccess::Write)?;
     let norm = normalize_path("/", abs_path);
     if is_system_path(&norm) {
         return Err(ERR_SYSTEM_READONLY);
@@ -228,16 +457,22 @@ pub fn remove(abs_path: &str) -> Result<(), &'static str> {
     let mut guard = FS_ROOT.lock();
     let root = guard.as_mut().ok_or("OrbytFS no montado")?;
     let dir = walk_dir_mut(root, &parents, false).ok_or("Ruta no encontrada")?;
-    if dir.remove(name).is_none() {
+    let Some(gone) = dir.remove(name) else {
         return Err("Archivo o carpeta no existe");
-    }
+    };
     drop(guard);
+    match gone {
+        FsNode::File { .. } => names_changed(&norm),
+        FsNode::Dir(_) => all_names_changed(),
+    }
     bump_gen();
     Ok(())
 }
 
 /// Move/rename a file or directory. Fails if `dst` exists or `dst` is inside `src`.
 pub fn rename(src: &str, dst: &str) -> Result<(), &'static str> {
+    vault_check(src, FsAccess::Write)?;
+    vault_check(dst, FsAccess::Write)?;
     let src_n = normalize_path("/", src);
     let dst_n = normalize_path("/", dst);
     if is_system_path(&src_n) || is_system_path(&dst_n) {
@@ -268,8 +503,15 @@ pub fn rename(src: &str, dst: &str) -> Result<(), &'static str> {
         sdir.remove(sname).ok_or("Archivo o carpeta no existe")?
     };
     let ddir = walk_dir_mut(root, &dp, true).ok_or("No se pudo crear ruta destino")?;
+    let folder = matches!(node, FsNode::Dir(_));
     ddir.insert(String::from(dname), node);
     drop(guard);
+    if folder {
+        all_names_changed();
+    } else {
+        names_changed(&src_n);
+        names_changed(&dst_n);
+    }
     bump_gen();
     Ok(())
 }
@@ -284,7 +526,8 @@ static TRASH_ORIGINS: SpinLock<BTreeMap<String, String>> = SpinLock::new(BTreeMa
 /// True if `abs_path` is the trash folder or something inside it.
 pub fn is_in_trash(abs_path: &str) -> bool {
     let n = normalize_path("/", abs_path);
-    n == TRASH_DIR || n.starts_with("/Users/orbyt/.Trash/")
+    let trash = format!("{}/.Trash", home_dir());
+    n == trash || n.starts_with(&format!("{}/", trash))
 }
 
 fn unique_trash_name(name: &str) -> String {
@@ -308,6 +551,7 @@ fn unique_trash_name(name: &str) -> String {
 
 /// Move a file/folder to the trash. Returns the name it got inside the trash.
 pub fn move_to_trash(abs_path: &str) -> Result<String, &'static str> {
+    vault_check(abs_path, FsAccess::Write)?;
     let norm = normalize_path("/", abs_path);
     if is_system_path(&norm) {
         return Err(ERR_SYSTEM_READONLY);
@@ -389,29 +633,84 @@ pub fn trash_count() -> usize {
 }
 
 pub fn exists(abs_path: &str) -> bool {
-    let norm = normalize_path("/", abs_path);
-    let guard = FS_ROOT.lock();
-    let Some(root) = guard.as_ref() else {
+    if vault_check(abs_path, FsAccess::Stat).is_err() {
         return false;
-    };
-    walk_node(root, &norm).is_some()
+    }
+    with_node(abs_path, |n| n.is_some())
 }
 
 pub fn is_dir(abs_path: &str) -> bool {
-    let norm = normalize_path("/", abs_path);
-    let guard = FS_ROOT.lock();
-    let Some(root) = guard.as_ref() else {
+    if vault_check(abs_path, FsAccess::Stat).is_err() {
         return false;
-    };
-    matches!(walk_node(root, &norm), Some(FsNode::Dir(_)))
+    }
+    with_node(abs_path, |n| matches!(n, Some(FsNode::Dir(_))))
 }
 
 pub fn read_file(abs_path: &str) -> Result<Vec<u8>, &'static str> {
+    vault_check(abs_path, FsAccess::Read)?;
     let norm = normalize_path("/", abs_path);
     let guard = FS_ROOT.lock();
     let root = guard.as_ref().ok_or("OrbytFS no montado")?;
     match walk_node(root, &norm) {
+        Some(FsNode::File { content, .. }) => Ok(content.to_vec()),
+        Some(FsNode::Dir(_)) => Err("Es un directorio"),
+        None => Err("Archivo no encontrado"),
+    }
+}
+
+/// Like [`read_file`], sharing the content instead of copying it.
+pub fn read_shared(abs_path: &str) -> Result<alloc::sync::Arc<Vec<u8>>, &'static str> {
+    vault_check(abs_path, FsAccess::Read)?;
+    with_node(abs_path, |n| match n {
         Some(FsNode::File { content, .. }) => Ok(content.clone()),
+        Some(FsNode::Dir(_)) => Err("Es un directorio"),
+        None => Err("Archivo no encontrado"),
+    })
+}
+
+/// Size of a file in bytes, without copying it.
+pub fn file_size(abs_path: &str) -> Option<usize> {
+    if vault_check(abs_path, FsAccess::Stat).is_err() {
+        return None;
+    }
+    with_node(abs_path, |n| match n {
+        Some(FsNode::File { content, .. }) => Some(content.len()),
+        _ => None,
+    })
+}
+
+/// Cheap version stamp of a file (changes whenever it is rewritten), without
+/// copying it: lets apps keep decoded caches instead of re-reading everything
+/// each time `generation()` moves.
+pub fn file_stamp(abs_path: &str) -> Option<u64> {
+    if vault_check(abs_path, FsAccess::Stat).is_err() {
+        return None;
+    }
+    let norm = normalize_path("/", abs_path);
+    let guard = FS_ROOT.lock();
+    match walk_node(guard.as_ref()?, &norm) {
+        Some(FsNode::File { content, modified_ticks, .. }) => {
+            let p = alloc::sync::Arc::as_ptr(content) as u64;
+            Some(p.rotate_left(17) ^ (content.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ modified_ticks.rotate_left(41))
+        }
+        _ => None,
+    }
+}
+
+/// Like [`read_file`], but running out of memory is an error instead of a panic
+/// (for large files read on behalf of programs).
+pub fn try_read_file(abs_path: &str) -> Result<Vec<u8>, &'static str> {
+    vault_check(abs_path, FsAccess::Read)?;
+    let norm = normalize_path("/", abs_path);
+    let guard = FS_ROOT.lock();
+    let root = guard.as_ref().ok_or("OrbytFS no montado")?;
+    match walk_node(root, &norm) {
+        Some(FsNode::File { content, .. }) => {
+            let mut v = Vec::new();
+            v.try_reserve_exact(content.len()).map_err(|_| "No hay memoria suficiente")?;
+            v.extend_from_slice(content);
+            Ok(v)
+        }
         Some(FsNode::Dir(_)) => Err("Es un directorio"),
         None => Err("Archivo no encontrado"),
     }
@@ -423,6 +722,7 @@ pub fn read_to_string(abs_path: &str) -> Result<String, &'static str> {
 }
 
 pub fn list_dir(abs_path: &str) -> Result<Vec<DirEntry>, &'static str> {
+    vault_check(abs_path, FsAccess::List)?;
     let norm = normalize_path("/", abs_path);
     let guard = FS_ROOT.lock();
     let root = guard.as_ref().ok_or("OrbytFS no montado")?;
@@ -443,6 +743,11 @@ pub fn list_dir(abs_path: &str) -> Result<Vec<DirEntry>, &'static str> {
                 size: content.len(),
             }),
         }
+    }
+    drop(guard);
+    if GUARD_ON.load(Ordering::Acquire) {
+        let base = if norm == "/" { String::new() } else { norm.clone() };
+        out.retain(|e| vault_check(&format!("{}/{}", base, e.name), FsAccess::Stat).is_ok());
     }
     // Directories first, then files alphabetically
     out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
@@ -493,10 +798,15 @@ pub fn search(query: &str, max_results: usize) -> Vec<SearchMatch> {
         }
     }
     visit(root, "", "", &q, &mut results, max_results);
+    drop(guard);
+    if GUARD_ON.load(Ordering::Acquire) {
+        results.retain(|m| vault_check(&m.path, FsAccess::Stat).is_ok());
+    }
     results
 }
 
 pub fn tree_lines(abs_path: &str) -> Result<Vec<String>, &'static str> {
+    vault_check(abs_path, FsAccess::List)?;
     let norm = normalize_path("/", abs_path);
     let guard = FS_ROOT.lock();
     let root = guard.as_ref().ok_or("OrbytFS no montado")?;
@@ -526,7 +836,7 @@ pub fn tree_lines(abs_path: &str) -> Result<Vec<String>, &'static str> {
     Ok(lines)
 }
 
-pub type SnapshotEntry = (String, bool, Vec<u8>);
+pub type SnapshotEntry = (String, bool, alloc::sync::Arc<Vec<u8>>);
 
 fn collect_tree(node: &FsNode, cur_path: &str, out: &mut Vec<SnapshotEntry>) {
     let FsNode::Dir(map) = node else { return };
@@ -534,7 +844,7 @@ fn collect_tree(node: &FsNode, cur_path: &str, out: &mut Vec<SnapshotEntry>) {
         let p = format!("{}/{}", cur_path, name);
         match child {
             FsNode::Dir(_) => {
-                out.push((p.clone(), true, Vec::new()));
+                out.push((p.clone(), true, alloc::sync::Arc::new(Vec::new())));
                 collect_tree(child, &p, out);
             }
             FsNode::File { content, .. } => {
@@ -547,11 +857,12 @@ fn collect_tree(node: &FsNode, cur_path: &str, out: &mut Vec<SnapshotEntry>) {
 /// Snapshot `/Users/orbyt`, `/Applications`, and Trash origin paths for disk persistence.
 pub fn snapshot_user_tree() -> (Vec<SnapshotEntry>, Vec<(String, String)>) {
     let mut entries = Vec::new();
+    let home = home_dir();
     {
         let guard = FS_ROOT.lock();
         if let Some(root) = guard.as_ref() {
-            if let Some(user_dir) = walk_node(root, "/Users/orbyt") {
-                collect_tree(user_dir, "/Users/orbyt", &mut entries);
+            if let Some(user_dir) = walk_node(root, &home) {
+                collect_tree(user_dir, &home, &mut entries);
             }
             if let Some(apps_dir) = walk_node(root, "/Applications") {
                 collect_tree(apps_dir, "/Applications", &mut entries);
@@ -568,10 +879,12 @@ pub fn snapshot_user_tree() -> (Vec<SnapshotEntry>, Vec<(String, String)>) {
 
 /// Restore saved `/Users/orbyt`, `/Applications`, and Trash origin paths from disk.
 pub fn restore_user_tree(entries: &[SnapshotEntry], origins: &[(String, String)]) {
+    let home = home_dir();
+    let home_name = home.trim_start_matches("/Users/");
     {
         let mut guard = FS_ROOT.lock();
         if let Some(root) = guard.as_mut() {
-            if let Some(dir) = walk_dir_mut(root, &["Users", "orbyt"], true) {
+            if let Some(dir) = walk_dir_mut(root, &["Users", home_name], true) {
                 dir.clear();
             }
             if let Some(dir) = walk_dir_mut(root, &["Applications"], true) {
@@ -581,21 +894,22 @@ pub fn restore_user_tree(entries: &[SnapshotEntry], origins: &[(String, String)]
     }
 
     let _ = mkdir("/Applications");
-    let _ = mkdir("/Users/orbyt/Desktop");
-    let _ = mkdir("/Users/orbyt/Documents");
-    let _ = mkdir("/Users/orbyt/Downloads");
-    let _ = mkdir("/Users/orbyt/Notes");
-    let _ = mkdir("/Users/orbyt/Projects");
+    let _ = mkdir(&format!("{}/Desktop", home));
+    let _ = mkdir(&format!("{}/Documents", home));
+    let _ = mkdir(&format!("{}/Downloads", home));
+    let _ = mkdir(&format!("{}/Notes", home));
+    let _ = mkdir(&format!("{}/Projects", home));
     let _ = mkdir(TRASH_DIR);
 
     for (path, is_dir, data) in entries {
-        if !(path.starts_with("/Users/orbyt/") || path.starts_with("/Applications/")) {
+        if !(path.starts_with("/Users/orbyt/") || path.starts_with(&format!("{}/", home)) || path.starts_with("/Applications/")) {
             continue;
         }
         if *is_dir {
             let _ = mkdir(path);
         } else {
-            let _ = write_file(path, data);
+            // Shared with the loaded state: no second copy of every file at boot.
+            let _ = write_file_shared(path, data.clone());
         }
     }
 
@@ -605,6 +919,7 @@ pub fn restore_user_tree(entries: &[SnapshotEntry], origins: &[(String, String)]
         tlock.insert(k.clone(), v.clone());
     }
     drop(tlock);
+    all_names_changed();
     bump_gen();
 }
 
@@ -642,5 +957,6 @@ impl FsVolume {
 /// the previous one. Does not bump [`generation`]: no file changed, only which disk is mounted.
 pub fn swap_volume(vol: &mut FsVolume) {
     core::mem::swap(&mut *FS_ROOT.lock(), &mut vol.root);
+    all_names_changed();
     core::mem::swap(&mut *TRASH_ORIGINS.lock(), &mut vol.trash);
 }

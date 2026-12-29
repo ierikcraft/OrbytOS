@@ -28,4 +28,22 @@ version = "0.1.0"
 dependencies = [
  "orbyt-gfx",
  "orbyt-kernel",
+ "soli",
+ "wsoli",
+]
+
+[[package]]
+name = "soli"
+version = "0.1.0"
+dependencies = [
+ "orbyt-gfx",
+ "orbyt-kernel",
+]
+
+[[package]]
+name = "wsoli"
+version = "0.1.0"
+dependencies = [
+ "orbyt-kernel",
+ "soli",
 ]

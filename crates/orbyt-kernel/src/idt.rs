@@ -79,7 +79,7 @@ pub struct InterruptFrame {
 }
 
 extern "C" {
-    static isr_stub_table: [u64; 51];
+    static isr_stub_table: [u64; 52];
 }
 
 global_asm!(
@@ -151,10 +151,13 @@ ISR_NOERR 47
 ISR_NOERR 48
 ISR_NOERR 49
 ISR_NOERR 50
+ISR_NOERR 51
 
 isr_common:
     push rax
     push rcx
+.global orbyt_isr_pushed2
+orbyt_isr_pushed2:
     push rdx
     push rbx
     push rbp
@@ -171,19 +174,44 @@ isr_common:
 
     mov rdi, rsp
     mov rbp, rsp
-    sub rsp, 512
-    and rsp, -16
+    sub rsp, 896
+    and rsp, -64
+    cmp dword ptr [rip + ORBYT_XSAVE], 0
+    je 2f
+    xor eax, eax
+    mov [rsp + 512], rax
+    mov [rsp + 520], rax
+    mov [rsp + 528], rax
+    xor edx, edx
+    mov eax, 7
+    xsave [rsp]
+    jmp 3f
+2:
     fxsave [rsp]
+3:
     cld
     call isr_dispatch
     // isr_dispatch returns the frame to resume: the same one, or another thread's
-    // (context switch). Each frame has its FPU/SSE state saved right below it.
+    // (context switch). Each frame has its FPU/SSE/AVX state saved right below it.
     mov rbp, rax
-    lea rsp, [rbp - 512]
-    and rsp, -16
+    lea rsp, [rbp - 896]
+    and rsp, -64
+    cmp dword ptr [rip + ORBYT_XSAVE], 0
+    je 2f
+    xor edx, edx
+    mov eax, 7
+    xrstor [rsp]
+    jmp 3f
+2:
     fxrstor [rsp]
+3:
     mov rsp, rbp
-
+    // Back to a program with its own address space (see space.rs).
+    test byte ptr [rsp + 144], 3
+    jz 4f
+    cmp qword ptr [rip + ORBYT_SP_ON], 0
+    jne orbyt_sp_leave
+4:
     pop r15
     pop r14
     pop r13
@@ -218,7 +246,7 @@ isr_stub_table:
     .quad isr_stub_36, isr_stub_37, isr_stub_38, isr_stub_39
     .quad isr_stub_40, isr_stub_41, isr_stub_42, isr_stub_43
     .quad isr_stub_44, isr_stub_45, isr_stub_46, isr_stub_47
-    .quad isr_stub_48, isr_stub_49, isr_stub_50
+    .quad isr_stub_48, isr_stub_49, isr_stub_50, isr_stub_51
 "#
 );
 
@@ -268,14 +296,31 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut InterruptFrame) -> u64 {
     match f.vector {
         32 => {
             timer::on_irq0();
-            unsafe { pic::send_eoi(0) };
+            crate::smp::end_tick();
             crate::usermode::on_timer(f.cs & 3 == 3);
+            crate::usermode::sample(f.rip, f.cs & 3 == 3, 0);
+            crate::thread::wake_due();
             return crate::thread::schedule(frame as u64, true);
         }
         // `int 48`: a thread gives up the CPU (yield, sleep, exit).
         48 => return crate::thread::schedule(frame as u64, false),
-        // Wake-up IPI for an idle secondary CPU.
-        49 => crate::smp::lapic_eoi(),
+        // Wake-up IPI for an idle secondary CPU: it may have a thread to run now.
+        49 => {
+            crate::smp::lapic_eoi();
+            // A thread of the program on another core needs this one (see space/crew.rs).
+            if f.cs & 3 == 3 && crate::space::crew::pending() {
+                crate::space::tick();
+            }
+            return crate::thread::schedule(frame as u64, false);
+        }
+        // Local APIC timer of a secondary CPU: time slice for its threads.
+        51 => {
+            crate::smp::lapic_eoi();
+            crate::smp::tick_came(crate::smp::cpu_index());
+            crate::usermode::sample(f.rip, f.cs & 3 == 3, 1);
+            crate::usermode::on_timer(f.cs & 3 == 3);
+            return crate::thread::schedule(frame as u64, true);
+        }
         // Spurious local APIC interrupt: no EOI.
         50 => {}
         33 => {
@@ -292,11 +337,64 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut InterruptFrame) -> u64 {
         }
         vec @ 0..=31 => {
             let cr2 = read_cr2();
+            // The kernel touched program memory that has no page yet.
+            if vec == 14 && f.cs & 3 == 0 && crate::space::kernel_fault(cr2, f.error_code) {
+                return frame as u64;
+            }
             if f.cs & 3 == 3 {
+                // A page of demand-zero memory touched for the first time: give it memory.
+                if vec == 14 && f.error_code & 1 == 0 && crate::usermode::demand_page(cr2) {
+                    return frame as u64;
+                }
                 // A user program faulted: end it, the system keeps running.
+                crate::serial_println!(
+                    "[USER] registros: rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rbp {:#x} rsp {:#x}",
+                    f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.rsp
+                );
+                // The instruction that faulted, and the error code: enough to tell a
+                // non-canonical address from a privileged or protected instruction.
+                if crate::paging::is_mapped(f.rip) && crate::paging::is_mapped(f.rip + 15) {
+                    let code = unsafe { core::slice::from_raw_parts(f.rip as *const u8, 16) };
+                    crate::serial_println!("[USER] código {:02x?} error {:#x}", code, f.error_code);
+                }
+                // Return addresses along the frame-pointer chain.
+                let mut bp = f.rbp;
+                let mut chain = alloc::string::String::new();
+                for _ in 0..12 {
+                    if bp & 7 != 0 || !crate::paging::is_mapped(bp) || !crate::paging::is_mapped(bp + 15) {
+                        break;
+                    }
+                    let (next, ret) = unsafe { (*(bp as *const u64), *((bp + 8) as *const u64)) };
+                    chain.push_str(&alloc::format!(" {:#x}", ret));
+                    if next <= bp {
+                        break;
+                    }
+                    bp = next;
+                }
+                crate::serial_println!("[USER] pila:{}", chain);
+                // Texts the code around the fault and its callers points at (file names,
+                // messages): they say which check stopped the program.
+                user_strings_near(f.rip);
+                for w in chain.split_whitespace().take(4) {
+                    if let Ok(r) = u64::from_str_radix(w.trim_start_matches("0x"), 16) {
+                        user_strings_near(r);
+                    }
+                }
                 crate::usermode::on_user_fault(vec, f.rip, cr2);
             }
             let name = exception_name(vec);
+            if vec != 8 && crate::thread::is_worker_thread() {
+                let reason = match crate::paging::describe_fault(cr2) {
+                    Some(what) if vec == 14 => {
+                        alloc::format!("Excepción #{} ({}): {} ({:#x})", vec, name, what, cr2)
+                    }
+                    _ => alloc::format!("Excepción #{} ({}) en RIP={:#x}", vec, name, f.rip),
+                };
+                serial_println!("[APP-FAULT] {}", reason);
+                if let Some(next_frame) = crate::thread::kill_current_on_fault(reason) {
+                    return next_frame;
+                }
+            }
             serial_println!("\n[PANIC] CPU EXCEPTION {} ({})", vec, name);
             serial_println!(
                 "  RIP={:#018x} RSP={:#018x} CS={:#06x} RFLAGS={:#018x}",
@@ -350,6 +448,7 @@ pub extern "sysv64" fn isr_dispatch(frame: *mut InterruptFrame) -> u64 {
                 location: None,
                 regs: &regs,
             });
+            crate::persist::write_last_words();
             loop {
                 unsafe {
                     cli();
@@ -372,7 +471,7 @@ pub unsafe fn load() {
 }
 
 pub unsafe fn init() {
-    for i in 0..51 {
+    for i in 0..52 {
         let ist = match i {
             8 => 1,
             14 => 2,
@@ -386,4 +485,41 @@ pub unsafe fn init() {
         base: &raw const IDT as u64,
     };
     asm!("lidt [{}]", in(reg) &idtr, options(nostack, preserves_flags));
+}
+
+/// Prints the printable C strings that `lea reg, [rip+disp]` instructions up to 384 bytes
+/// before `at` (and 64 after) refer to, for crash reports of user programs.
+fn user_strings_near(at: u64) {
+    use crate::paging::is_mapped;
+    let start = at.saturating_sub(384);
+    let end = at + 64;
+    if !is_mapped(start) || !is_mapped(end) {
+        return;
+    }
+    let code = unsafe { core::slice::from_raw_parts(start as *const u8, (end - start) as usize) };
+    let mut out = alloc::string::String::new();
+    let mut seen = 0;
+    for i in 0..code.len().saturating_sub(7) {
+        let (rex, op, modrm) = (code[i], code[i + 1], code[i + 2]);
+        if !(rex == 0x48 || rex == 0x4c) || op != 0x8d || modrm & 0xc7 != 0x05 {
+            continue;
+        }
+        let disp = i32::from_le_bytes([code[i + 3], code[i + 4], code[i + 5], code[i + 6]]) as i64;
+        let target = (start + i as u64 + 7).wrapping_add(disp as u64);
+        if !is_mapped(target) || !is_mapped(target + 95) {
+            continue;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(target as *const u8, 96) };
+        let n = bytes.iter().position(|&c| c == 0).unwrap_or(96);
+        if n < 4 || !bytes[..n].iter().all(|&c| (0x20..0x7f).contains(&c)) {
+            continue;
+        }
+        out.push_str(" | ");
+        out.push_str(core::str::from_utf8(&bytes[..n]).unwrap_or(""));
+        seen += 1;
+        if seen >= 8 {
+            break;
+        }
+    }
+    crate::serial_println!("[USER] textos cerca de {:#x}:{}", at, out);
 }

@@ -130,18 +130,42 @@ fn ascii(b: &[u8]) -> String {
     String::from_utf8_lossy(b).trim().into()
 }
 
-/// Finds the first NVMe controller and sets it up.
+/// A controller: its registers and its place on the PCI bus.
+pub(crate) type Place = (u64, (u8, u8, u8));
+
+pub(crate) fn places() -> alloc::vec::Vec<Place> {
+    let mut devs: alloc::vec::Vec<Place> = pci::devices()
+        .iter()
+        .filter(|d| d.class_code == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02)
+        .filter_map(|d| Some((pci::open(d, 0, 0x4000)?, (d.bus, d.slot, d.func))))
+        .collect();
+    devs.extend(crate::vmd::disks());
+    devs
+}
+
+/// Sets up the NVMe disk: the one that holds OrbytOS if there are several, else the first.
 pub fn init() -> bool {
-    let Some(dev) = pci::devices().into_iter().find(|d| d.class_code == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02) else {
-        return false;
-    };
-    pci::enable_bus_master_mmio(&dev);
-    let mmio = pci::read_bar0(&dev) & !0xF;
-    if mmio == 0 || !crate::paging::is_mapped(mmio) {
-        crate::serial_println!("[NVMe] BAR0 {:#x} no está mapeado", mmio);
-        return false;
+    let devs = places();
+    let mut good = None;
+    for (i, d) in devs.iter().enumerate() {
+        if start(d) {
+            if devs.len() == 1 || crate::persist::on_nvme() {
+                return true;
+            }
+            good = good.or(Some(i));
+        }
     }
-    match setup(mmio, (dev.bus, dev.slot, dev.func)) {
+    match good {
+        Some(i) if i + 1 == devs.len() => true,
+        Some(i) => start(&devs[i]),
+        None => false,
+    }
+}
+
+/// Uses this disk from now on.
+pub(crate) fn start(&(mmio, place): &Place) -> bool {
+    READY.store(false, Ordering::Release);
+    match setup(mmio, place) {
         Ok(c) => {
             crate::serial_println!(
                 "[OK] NVMe: {} ({} MiB, sectores de {} bytes)",
@@ -164,8 +188,8 @@ fn setup(mmio: u64, pci_addr: (u8, u8, u8)) -> Result<Ctrl, &'static str> {
     let cap = rd64(mmio, 0x00);
     let stride = 4u64 << ((cap >> 32) & 0xF);
     let timeout_ms = (((cap >> 24) & 0xFF) * 500).clamp(500, 30_000);
-    let mqes = (cap & 0xFFFF) as u16 + 1;
-    if mqes < QUEUE_ENTRIES {
+    let mqes = (cap & 0xFFFF) as u32 + 1;
+    if mqes < QUEUE_ENTRIES as u32 {
         return Err("las colas del controlador son demasiado pequeñas");
     }
     if (cap >> 37) & 1 == 0 {

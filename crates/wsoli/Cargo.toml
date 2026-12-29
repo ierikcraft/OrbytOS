@@ -1,0 +1,9 @@
+[package]
+name = "wsoli"
+version = "0.1.0"
+edition = "2021"
+description = "WSoli (Soli for Windows): runs Windows programs (.exe) on OrbytOS with Wine on top of Soli, kept outside the kernel"
+
+[dependencies]
+orbyt-kernel = { path = "../orbyt-kernel" }
+soli = { path = "../soli" }

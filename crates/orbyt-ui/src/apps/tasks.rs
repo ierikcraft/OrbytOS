@@ -2,7 +2,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use orbyt_gfx::font::{draw_text, draw_text_clipped, measure_text, FontStyle};
-use orbyt_gfx::shapes::{draw_line_aa, fill_circle_aa, fill_rounded_rect, stroke_rounded_rect};
+use orbyt_gfx::shapes::{draw_line_aa, fill_circle_aa, fill_rounded_rect};
 use orbyt_gfx::{Canvas, Color, Rect};
 use orbyt_kernel::fs;
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
@@ -125,9 +125,8 @@ impl TasksApp {
         let main_x = rect.x + side_w;
         let main_w = (rect.w - side_w).max(200);
 
-        canvas.fill_rect(rect.x, rect.y, side_w, rect.h, theme.sidebar_bg);
         canvas.fill_rect(main_x, rect.y, main_w, rect.h, theme.window_bg);
-        canvas.fill_rect(main_x, rect.y, 1, rect.h, theme.divider);
+        crate::widgets::draw_vibrant_sidebar(canvas, Rect::new(rect.x, rect.y, side_w, rect.h), theme);
 
         draw_text(canvas, rect.x + 14, rect.y + 14, "Listas", FontStyle::Ui12, theme.text_muted);
 
@@ -142,34 +141,8 @@ impl TasksApp {
         for &(f, lbl, dot_c) in &cats {
             let active = self.filter == f;
             let row_r = Rect::new(rect.x + 8, cy, side_w - 16, 32);
-            if active {
-                fill_rounded_rect(canvas, row_r.x, row_r.y, row_r.w, row_r.h, 7, theme.accent);
-            }
-            fill_circle_aa(
-                canvas,
-                row_r.x + 14,
-                row_r.y + 16,
-                5,
-                if active { Color::WHITE } else { dot_c },
-            );
-            draw_text(
-                canvas,
-                row_r.x + 26,
-                row_r.y + 8,
-                lbl,
-                FontStyle::Ui14,
-                if active { Color::WHITE } else { theme.text_primary },
-            );
             let cnt = format!("{}", self.count_for(f));
-            let (cw, _) = measure_text(&cnt, FontStyle::Ui12);
-            draw_text(
-                canvas,
-                row_r.right() - cw - 10,
-                row_r.y + 9,
-                &cnt,
-                FontStyle::Ui12,
-                if active { Color::rgba(255, 255, 255, 220) } else { theme.text_muted },
-            );
+            crate::widgets::draw_sidebar_item(canvas, row_r, lbl, Some(&cnt), Some(dot_c), active, theme);
             cy += 38;
         }
 
@@ -201,8 +174,7 @@ impl TasksApp {
                 } else {
                     Color::rgb(244, 246, 250)
                 };
-                fill_rounded_rect(canvas, row_r.x, row_r.y, row_r.w, row_r.h, 8, row_bg);
-                stroke_rounded_rect(canvas, row_r.x, row_r.y, row_r.w, row_r.h, 8, theme.divider);
+                crate::widgets::draw_card(canvas, row_r, 8, theme);
 
                 // Checkbox circle
                 let cbx = row_r.x + 18;
@@ -256,30 +228,25 @@ impl TasksApp {
         let add_w = 78;
         let in_x = main_x + 18;
         let in_w = main_w - 36 - add_w - 8;
-        fill_rounded_rect(canvas, in_x, bar_y, in_w, 30, 8, theme.surface_elevated);
-        stroke_rounded_rect(
+        crate::widgets::draw_input(
             canvas,
-            in_x,
-            bar_y,
-            in_w,
-            30,
-            8,
-            if self.input_focused { theme.accent } else { theme.divider },
+            Rect::new(in_x, bar_y, in_w, 30),
+            &self.input,
+            "Escribir nueva tarea y pulsar Enter...",
+            self.input_focused,
+            ctx.cursor_blink_on,
+            false,
+            theme,
         );
-        if self.input.is_empty() {
-            draw_text_clipped(canvas, in_x + 10, bar_y + 7, in_w - 20, "Escribir nueva tarea y pulsar Enter...", FontStyle::Ui12, theme.text_muted);
-        } else {
-            draw_text_clipped(canvas, in_x + 10, bar_y + 7, in_w - 20, &self.input, FontStyle::Ui14, theme.text_primary);
-        }
-        if self.input_focused && ctx.cursor_blink_on {
-            let cw = measure_text(&self.input, FontStyle::Ui14).0.min(in_w - 20);
-            canvas.fill_rect(in_x + 10 + cw + 1, bar_y + 6, 2, 18, theme.accent);
-        }
-
         let btn_x = in_x + in_w + 8;
-        fill_rounded_rect(canvas, btn_x, bar_y, add_w, 30, 8, theme.accent);
-        let (aw, _) = measure_text("+ Añadir", FontStyle::Ui12);
-        draw_text(canvas, btn_x + (add_w - aw) / 2, bar_y + 8, "+ Añadir", FontStyle::Ui12, Color::WHITE);
+        crate::widgets::draw_button(
+            canvas,
+            Rect::new(btn_x, bar_y, add_w, 30),
+            "+ Añadir",
+            crate::widgets::ButtonStyle::Primary,
+            false,
+            theme,
+        );
     }
 
     pub fn on_mouse_down(&mut self, rect: Rect, mx: i32, my: i32) -> AppAction {

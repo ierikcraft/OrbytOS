@@ -10,9 +10,12 @@ use crate::{serial_println, timer};
 
 const CC_SUCCESS: u8 = 1;
 const CC_SHORT_PACKET: u8 = 13;
+const REFUSED: &str = "el dispositivo rechazó el comando SCSI";
 const MAX_XFER: usize = 64 * 1024;
 
 pub struct Storage {
+    /// Number that names this disk while it is connected (never 0).
+    pub id: u32,
     pub hc: usize,
     pub dev: UsbDevice,
     iface: u8,
@@ -20,6 +23,8 @@ pub struct Storage {
     dci_out: u8,
     buf: DmaBuf,
     tag: u32,
+    /// The last transfer was refused (STALL): normal for a command it does not know.
+    stalled: bool,
     pub vendor: String,
     pub product: String,
     pub blocks: u64,
@@ -89,6 +94,7 @@ pub fn start(hc: &mut Xhci, h: usize, mut dev: UsbDevice, b: BotIf) -> Result<St
         return Err((dev, "sin memoria"));
     };
     let mut s = Storage {
+        id: 0,
         hc: h,
         dev,
         iface: b.iface,
@@ -96,6 +102,7 @@ pub fn start(hc: &mut Xhci, h: usize, mut dev: UsbDevice, b: BotIf) -> Result<St
         dci_out,
         buf,
         tag: 1,
+        stalled: false,
         vendor: String::new(),
         product: String::new(),
         blocks: 0,
@@ -130,6 +137,15 @@ pub fn start(hc: &mut Xhci, h: usize, mut dev: UsbDevice, b: BotIf) -> Result<St
     }
     s.blocks = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64 + 1;
     s.block_size = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]);
+    if s.blocks > u32::MAX as u64 {
+        // Over 2 TB: READ CAPACITY(16).
+        let mut c = [0u8; 32];
+        let cb = [0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0];
+        if s.scsi_in(hc, &cb, &mut c).is_ok() {
+            s.blocks = u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).saturating_add(1);
+            s.block_size = u32::from_be_bytes([c[8], c[9], c[10], c[11]]);
+        }
+    }
     if !(512..=4096).contains(&s.block_size) {
         return Err((s.dev, "tamaño de bloque no admitido"));
     }
@@ -140,13 +156,13 @@ pub fn start(hc: &mut Xhci, h: usize, mut dev: UsbDevice, b: BotIf) -> Result<St
         s.blocks * s.block_size as u64 / (1024 * 1024),
         s.block_size
     );
-    let _ = s.iface;
     Ok(s)
 }
 
 impl Storage {
     /// One bulk transfer of `len` bytes through the DMA buffer. Returns bytes moved.
     fn bulk(&mut self, hc: &mut Xhci, dci: u8, len: usize) -> Result<usize, &'static str> {
+        self.stalled = false;
         let p = self.buf.phys();
         let (dw2, dw3) = Xhci::trb_normal(len as u32);
         let trb = match self.dev.rings[dci as usize].as_mut() {
@@ -163,11 +179,17 @@ impl Storage {
                     break if c == CC_SUCCESS || c == CC_SHORT_PACKET {
                         Ok(len.saturating_sub(e.residual() as usize))
                     } else {
-                        serial_println!("[USB] almacenamiento: transferencia con código {}", c);
+                        self.stalled = c == super::xhci::CC_STALL;
+                        if !self.stalled {
+                            serial_println!("[USB] almacenamiento: transferencia con código {}", c);
+                        }
                         Err("error en la transferencia USB")
                     };
                 }
-                others.push(e);
+                // What is left of an older transfer of this disk is of no use to anyone.
+                if e.slot() != self.dev.slot && !hc.serve_guest(&e) {
+                    others.push(e);
+                }
                 continue;
             }
             if timer::uptime_ms() > start + 5000 {
@@ -178,22 +200,39 @@ impl Storage {
         for e in others {
             hc.backlog.push_back(e);
         }
+        if result.is_err() {
+            hc.recover_endpoint(&mut self.dev, dci);
+        }
         result
     }
 
-    /// Runs a SCSI command: CBW, optional data stage, CSW.
+    /// Runs a SCSI command. When the conversation breaks (not when the disk says no), the
+    /// device is reset, so that the next command starts clean.
     fn scsi(&mut self, hc: &mut Xhci, cb: &[u8], data_in: Option<&mut [u8]>, data_out: Option<&[u8]>) -> Result<(), &'static str> {
+        let r = self.transact(hc, cb, data_in, data_out);
+        if r.is_err_and(|e| e != REFUSED) {
+            let _ = hc.control_out(&mut self.dev, 0x21, 0xFF, 0, self.iface as u16, &[]);
+            hc.recover_endpoint(&mut self.dev, self.dci_in);
+            hc.recover_endpoint(&mut self.dev, self.dci_out);
+        }
+        r
+    }
+
+    /// CBW, optional data stage, CSW.
+    fn transact(&mut self, hc: &mut Xhci, cb: &[u8], data_in: Option<&mut [u8]>, data_out: Option<&[u8]>) -> Result<(), &'static str> {
         let len = data_in.as_ref().map(|d| d.len()).or(data_out.map(|d| d.len())).unwrap_or(0);
         if len > MAX_XFER {
             return Err("transferencia demasiado grande");
         }
+        // A read that brought less than asked for is only fine when the caller says so.
+        let mut whole = true;
         let tag = self.tag;
         self.tag = self.tag.wrapping_add(1);
         let mut cbw = [0u8; 31];
         cbw[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
         cbw[4..8].copy_from_slice(&tag.to_le_bytes());
         cbw[8..12].copy_from_slice(&(len as u32).to_le_bytes());
-        cbw[12] = if data_in.is_some() { 0x80 } else { 0 };
+        cbw[12] = if data_in.is_some() && len > 0 { 0x80 } else { 0 };
         cbw[14] = cb.len() as u8;
         cbw[15..15 + cb.len()].copy_from_slice(cb);
         self.buf.slice_mut(0, 31).copy_from_slice(&cbw);
@@ -201,16 +240,28 @@ impl Storage {
 
         if let Some(d) = data_out {
             self.buf.slice_mut(0, d.len()).copy_from_slice(d);
-            self.bulk(hc, self.dci_out, d.len())?;
+            if let Err(e) = self.bulk(hc, self.dci_out, d.len()) {
+                if !self.stalled {
+                    return Err(e);
+                }
+            }
         }
         if let Some(d) = data_in {
             if !d.is_empty() {
-                let got = self.bulk(hc, self.dci_in, d.len())?;
+                let got = match self.bulk(hc, self.dci_in, d.len()) {
+                    Ok(n) => n,
+                    Err(_) if self.stalled => 0, // the status comes all the same
+                    Err(e) => return Err(e),
+                };
                 let n = got.min(d.len());
+                whole = n == d.len();
                 d[..n].copy_from_slice(self.buf.slice(0, n));
             }
         }
-        let got = self.bulk(hc, self.dci_in, 13)?;
+        let got = match self.bulk(hc, self.dci_in, 13) {
+            Err(_) if self.stalled => self.bulk(hc, self.dci_in, 13)?,
+            r => r?,
+        };
         let csw = self.buf.slice(0, 13);
         if got < 13 || u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]) != 0x5342_5355 {
             return Err("respuesta SCSI no válida");
@@ -219,8 +270,9 @@ impl Storage {
             return Err("respuesta SCSI de otro comando");
         }
         match csw[12] {
+            0 if !whole && matches!(cb[0], 0x28 | 0x88) => Err("lectura incompleta"),
             0 => Ok(()),
-            1 => Err("el dispositivo rechazó el comando SCSI"),
+            1 => Err(REFUSED),
             _ => Err("error de fase SCSI"),
         }
     }
@@ -229,15 +281,44 @@ impl Storage {
         self.scsi(hc, cb, Some(out), None)
     }
 
-    fn rw10(op: u8, lba: u64, n: u32) -> [u8; 10] {
-        let l = (lba as u32).to_be_bytes();
-        let c = (n as u16).to_be_bytes();
-        [op, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0]
+    /// READ or WRITE: the 10-byte form, or the 16-byte one (`op` + 0x60) beyond 2^32 blocks.
+    fn rw(op: u8, lba: u64, n: u32) -> ([u8; 16], usize) {
+        let mut b = [0u8; 16];
+        if lba + n as u64 <= u32::MAX as u64 {
+            b[0] = op;
+            b[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
+            b[7..9].copy_from_slice(&(n as u16).to_be_bytes());
+            return (b, 10);
+        }
+        b[0] = op + 0x60;
+        b[2..10].copy_from_slice(&lba.to_be_bytes());
+        b[10..14].copy_from_slice(&n.to_be_bytes());
+        (b, 16)
+    }
+
+    /// A read or a write, tried again when it fails: after a reset or a change of power, disks
+    /// refuse the first command to tell about it.
+    fn insist(&mut self, hc: &mut Xhci, cb: &[u8], mut data_in: Option<&mut [u8]>, data_out: Option<&[u8]>) -> Result<(), &'static str> {
+        let mut r = Ok(());
+        for _ in 0..3 {
+            r = self.scsi(hc, cb, data_in.as_deref_mut(), data_out);
+            match r {
+                Ok(()) => break,
+                Err(REFUSED) => {
+                    let mut sense = [0u8; 18];
+                    let _ = self.scsi_in(hc, &[0x03, 0, 0, 0, 18, 0], &mut sense);
+                }
+                // Nobody there any more.
+                Err(_) if !hc.port_connected(self.dev.place.port) => break,
+                Err(_) => {}
+            }
+        }
+        r
     }
 
     pub fn read(&mut self, hc: &mut Xhci, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), &'static str> {
         let bs = self.block_size as usize;
-        if buf.len() < count as usize * bs || lba + count as u64 > self.blocks || lba + count as u64 > u32::MAX as u64 {
+        if buf.len() < count as usize * bs || lba + count as u64 > self.blocks {
             return Err("lectura fuera de rango");
         }
         let per = (MAX_XFER / bs) as u32;
@@ -245,8 +326,8 @@ impl Storage {
         while done < count {
             let n = (count - done).min(per);
             let off = done as usize * bs;
-            let cb = Self::rw10(0x28, lba + done as u64, n);
-            self.scsi(hc, &cb, Some(&mut buf[off..off + n as usize * bs]), None)?;
+            let (cb, l) = Self::rw(0x28, lba + done as u64, n);
+            self.insist(hc, &cb[..l], Some(&mut buf[off..off + n as usize * bs]), None)?;
             done += n;
         }
         Ok(())
@@ -254,7 +335,7 @@ impl Storage {
 
     pub fn write(&mut self, hc: &mut Xhci, lba: u64, count: u32, data: &[u8]) -> Result<(), &'static str> {
         let bs = self.block_size as usize;
-        if data.len() < count as usize * bs || lba + count as u64 > self.blocks || lba + count as u64 > u32::MAX as u64 {
+        if data.len() < count as usize * bs || lba + count as u64 > self.blocks {
             return Err("escritura fuera de rango");
         }
         let per = (MAX_XFER / bs) as u32;
@@ -262,8 +343,15 @@ impl Storage {
         while done < count {
             let n = (count - done).min(per);
             let off = done as usize * bs;
-            let cb = Self::rw10(0x2A, lba + done as u64, n);
-            self.scsi(hc, &cb, None, Some(&data[off..off + n as usize * bs]))?;
+            let (cb, l) = Self::rw(0x2A, lba + done as u64, n);
+            self.insist(hc, &cb[..l], None, Some(&data[off..off + n as usize * bs]))?;
+            // Test builds only: a slow stick, like the cheap ones.
+            if option_env!("ORBYT_SLOW_USB").is_some() {
+                let t = timer::uptime_ms();
+                while timer::uptime_ms() < t + 150 {
+                    core::hint::spin_loop();
+                }
+            }
             done += n;
         }
         Ok(())

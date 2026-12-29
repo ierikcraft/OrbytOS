@@ -59,6 +59,15 @@ pub struct OrpPackage {
     pub entry: String,
     pub native: bool,
     pub icon_png: String,
+    pub ks_cert: Option<String>,
+    pub ks_account: Option<String>,
+    pub ks_issuer: Option<String>,
+    pub ks_fp: Option<String>,
+    pub ks_hash: Option<String>,
+    pub ks_sig: Option<String>,
+    pub ks_os: Option<String>,
+    pub store_only: bool,
+    pub store_app_id: Option<String>,
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
@@ -74,26 +83,64 @@ impl OrpPackage {
             entry: String::from("main.orb"),
             native: false,
             icon_png: String::from("assets/icon.png"),
+            ks_cert: None,
+            ks_account: None,
+            ks_issuer: None,
+            ks_fp: None,
+            ks_hash: None,
+            ks_sig: None,
+            ks_os: None,
+            store_only: false,
+            store_app_id: None,
             files: BTreeMap::new(),
         }
     }
 }
 
+fn sanitize_header_val(v: &str) -> String {
+    v.replace(['\n', '\r'], " ")
+}
+
 pub fn encode_orp(pkg: &OrpPackage) -> Vec<u8> {
     let mut out = Vec::new();
-    let header = format!(
-        "ORBPKG1\nid={}\nname={}\nversion={}\nauthor={}\ncategory={}\ndescription={}\nentry={}\nnative={}\nicon={}\nFILES={}\n",
+    let mut header = format!(
+        "ORBPKG1\nid={}\nname={}\nversion={}\nauthor={}\ncategory={}\ndescription={}\nentry={}\nnative={}\nicon={}\n",
         sanitize_id(&pkg.id),
-        pkg.name.replace('\n', " "),
-        pkg.version.replace('\n', " "),
-        pkg.author.replace('\n', " "),
-        pkg.category.replace('\n', " "),
-        pkg.description.replace('\n', " "),
-        pkg.entry.replace('\n', " "),
+        sanitize_header_val(&pkg.name),
+        sanitize_header_val(&pkg.version),
+        sanitize_header_val(&pkg.author),
+        sanitize_header_val(&pkg.category),
+        sanitize_header_val(&pkg.description),
+        sanitize_header_val(&pkg.entry),
         if pkg.native { "true" } else { "false" },
-        pkg.icon_png.replace('\n', " "),
-        pkg.files.len()
+        sanitize_header_val(&pkg.icon_png),
     );
+    for (k, opt) in [
+        ("ks_cert", &pkg.ks_cert),
+        ("ks_account", &pkg.ks_account),
+        ("ks_issuer", &pkg.ks_issuer),
+        ("ks_fp", &pkg.ks_fp),
+        ("ks_hash", &pkg.ks_hash),
+        ("ks_sig", &pkg.ks_sig),
+        ("ks_os", &pkg.ks_os),
+    ] {
+        if let Some(val) = opt {
+            let clean = sanitize_header_val(val);
+            if !clean.is_empty() {
+                header.push_str(&format!("{}={}\n", k, clean));
+            }
+        }
+    }
+    if pkg.store_only {
+        header.push_str("store_only=true\n");
+    }
+    if let Some(ref sid) = pkg.store_app_id {
+        let clean = sanitize_header_val(sid);
+        if !clean.is_empty() {
+            header.push_str(&format!("store_app_id={}\n", clean));
+        }
+    }
+    header.push_str(&format!("FILES={}\n", pkg.files.len()));
     out.extend_from_slice(header.as_bytes());
     for (path, bytes) in &pkg.files {
         let fh = format!("FILE {} {}\n", path, bytes.len());
@@ -139,6 +186,15 @@ pub fn decode_orp(data: &[u8]) -> Result<OrpPackage, &'static str> {
                 "entry" => pkg.entry = String::from(v),
                 "native" => pkg.native = v.eq_ignore_ascii_case("true"),
                 "icon" => pkg.icon_png = String::from(v),
+                "ks_cert" if !v.is_empty() => pkg.ks_cert = Some(String::from(v)),
+                "ks_account" if !v.is_empty() => pkg.ks_account = Some(String::from(v)),
+                "ks_issuer" if !v.is_empty() => pkg.ks_issuer = Some(String::from(v)),
+                "ks_fp" if !v.is_empty() => pkg.ks_fp = Some(String::from(v)),
+                "ks_hash" if !v.is_empty() => pkg.ks_hash = Some(String::from(v)),
+                "ks_sig" if !v.is_empty() => pkg.ks_sig = Some(String::from(v)),
+                "ks_os" if !v.is_empty() => pkg.ks_os = Some(String::from(v)),
+                "store_only" => pkg.store_only = v.eq_ignore_ascii_case("true"),
+                "store_app_id" if !v.is_empty() => pkg.store_app_id = Some(String::from(v)),
                 _ => {}
             }
         }
@@ -176,6 +232,8 @@ pub struct InstalledOrp {
     pub version: String,
     pub category: String,
     pub pkg_path: String,
+    pub store_only: bool,
+    pub store_app_id: Option<String>,
     pub icon_24: Option<Vec<u8>>,
     pub icon_48: Option<Vec<u8>>,
     pub icon_64: Option<Vec<u8>>,
@@ -242,6 +300,8 @@ pub fn rescan_applications() {
             version: pkg.version,
             category: pkg.category,
             pkg_path: full,
+            store_only: pkg.store_only,
+            store_app_id: pkg.store_app_id,
             icon_24: i24,
             icon_48: i48,
             icon_64: i64,
@@ -303,9 +363,24 @@ pub fn draw_installed_icon(canvas: &mut Canvas, slot: u32, x: i32, y: i32, size:
 }
 
 /// Validates and installs raw `.orp` / `.orbytpackage` bytes into `/Applications/<id>.orp`.
+/// Packages marked `store_only=true` can only be installed through Dolphin Store.
 /// Returns `(installed_path, pkg, is_native_dolphin)`.
 pub fn install_orp_bytes(bytes: &[u8]) -> Result<(String, OrpPackage, bool), &'static str> {
     let pkg = decode_orp(bytes)?;
+    if pkg.store_only {
+        return Err("Esta app es exclusiva de Dolphin Store. Instálala desde Dolphin Store.");
+    }
+    install_decoded_orp(bytes, pkg)
+}
+
+/// Installs an `.orp` / `.orbytpackage` downloaded from Dolphin Store (PocketBase),
+/// allowing `store_only=true` packages.
+pub fn install_orp_bytes_from_store(bytes: &[u8]) -> Result<(String, OrpPackage, bool), &'static str> {
+    let pkg = decode_orp(bytes)?;
+    install_decoded_orp(bytes, pkg)
+}
+
+fn install_decoded_orp(bytes: &[u8], pkg: OrpPackage) -> Result<(String, OrpPackage, bool), &'static str> {
     let _ = fs::mkdir(APPS_DIR);
     let dest = format!("{}/{}.orp", APPS_DIR, pkg.id);
     fs::write_file(&dest, bytes)?;
@@ -327,13 +402,51 @@ pub fn install_orp_file(path: &str) -> Result<(String, OrpPackage, bool), &'stat
 /// Version of the built-in Cámara app; older installed copies are upgraded on boot.
 pub const CAMERA_APP_VERSION: &str = "2.0.1";
 
-/// Replaces outdated copies of official apps (e.g. the low-res Cámara 1.x) with the current build.
+/// Replaces outdated or unsigned copies of official apps (e.g. Cámara) with the current signed build.
 pub fn upgrade_official_apps() {
-    let outdated = REGISTRY
+    let cam_pkg_path = REGISTRY
         .lock()
         .iter()
-        .any(|a| a.id == "camera" && a.version != CAMERA_APP_VERSION);
-    if outdated {
+        .find(|a| a.id == "camera")
+        .map(|a| (a.version.clone(), a.pkg_path.clone()));
+    // Copias de otra versión que dicen ser oficiales pero ya no coinciden con la del sistema.
+    // Se mira la carpeta: Dolphin, Craft y Oreo no están en REGISTRY.
+    for e in fs::list_dir(APPS_DIR).unwrap_or_default() {
+        if e.is_dir || !is_orp_filename(&e.name) || e.name == "camera.orp" {
+            continue;
+        }
+        let mut id = String::new();
+        let stale = crate::keysign::verify_orp_file(&format!("{}/{}", APPS_DIR, e.name))
+            .map(|(p, st)| {
+                let claims = p.ks_cert.as_deref() == Some(crate::keysign::OFFICIAL_CERT_ID);
+                id = p.id;
+                claims && !st.is_verified()
+            })
+            .unwrap_or(false);
+        if !stale {
+            continue;
+        }
+        if let Some((pkg, bytes)) = build_official_orp(&id) {
+            if pkg.id == id && install_orp_bytes(&bytes).is_ok() {
+                persist::mark_dirty();
+            }
+        }
+    }
+    let needs_upgrade = match cam_pkg_path {
+        Some((ver, pkg_path)) => {
+            ver != CAMERA_APP_VERSION
+                || !crate::keysign::verify_orp_file(&pkg_path)
+                    .map(|(_, st)| st.is_verified())
+                    .unwrap_or(false)
+        }
+        None => {
+            fs::exists("/Applications/camera.orp")
+                && !crate::keysign::verify_orp_file("/Applications/camera.orp")
+                    .map(|(_, st)| st.is_verified())
+                    .unwrap_or(false)
+        }
+    };
+    if needs_upgrade {
         if let Some((_, bytes)) = build_official_orp("camera") {
             if install_orp_bytes(&bytes).is_ok() {
                 persist::mark_dirty();
@@ -448,6 +561,7 @@ pub fn build_dolphin_orp_bytes() -> Vec<u8> {
         String::from("manifest.txt"),
         b"OrbytOS Native Application (.orp)\nId: dolphin\nName: Dolphin\nDownloads: /Users/orbyt/Downloads\n".to_vec(),
     );
+    crate::keysign::sign_official_package(&mut pkg);
     encode_orp(&pkg)
 }
 
@@ -461,6 +575,7 @@ pub fn build_craft_orp_bytes() -> Vec<u8> {
         String::from("manifest.txt"),
         b"OrbytOS Native Application (.orp)\nId: craft\nName: Craft\nLanguage: OrbytScript (.orb)\n".to_vec(),
     );
+    crate::keysign::sign_official_package(&mut pkg);
     encode_orp(&pkg)
 }
 
@@ -478,6 +593,7 @@ Name: Oreo (Orbyt Recursive Emulator for OrbytOS)
 VMs: /Users/orbyt/Oreo
 ".to_vec(),
     );
+    crate::keysign::sign_official_package(&mut pkg);
     encode_orp(&pkg)
 }
 
@@ -715,6 +831,7 @@ ui {
     }
     pkg.files.insert(String::from("main.orb"), code.as_bytes().to_vec());
     pkg.files.insert(String::from("assets/icon.png"), icon_png);
+    crate::keysign::sign_official_package(&mut pkg);
     let bytes = encode_orp(&pkg);
     Some((pkg, bytes))
 }
@@ -786,11 +903,15 @@ pub struct AppInstallModal {
     pub pkg: OrpPackage,
     pub bytes: Vec<u8>,
     pub source: String,
+    pub verify: crate::keysign::VerifyStatus,
+    pub check: crate::appcheck::AppCheckReport,
     icon_48: Option<Vec<u8>>,
 }
 
 impl AppInstallModal {
     pub fn new(pkg: OrpPackage, bytes: Vec<u8>, source: String) -> Self {
+        let verify = crate::keysign::verify_package_online(&pkg);
+        let check = crate::appcheck::inspect_package(&pkg);
         let icon_48 = pkg.files.get(&pkg.icon_png).and_then(|raw| {
             let dec = decode_png(raw).ok()?;
             Some(orbyt_gfx::image::resize_rgba_smart(&dec.rgba, dec.width, dec.height, 48, 48))
@@ -799,13 +920,15 @@ impl AppInstallModal {
             pkg,
             bytes,
             source,
+            verify,
+            check,
             icon_48,
         }
     }
 
     fn rects(rect: Rect) -> (Rect, Rect, Rect) {
-        let mw = (rect.w - 24).clamp(250, 404);
-        let mh = 236;
+        let mw = (rect.w - 24).clamp(250, 444);
+        let mh = 324;
         let mx = rect.x + (rect.w - mw) / 2;
         let my = rect.y + (rect.h - mh) / 2;
         let modal = Rect::new(mx, my, mw, mh);
@@ -898,17 +1021,124 @@ impl AppInstallModal {
             theme.text_muted,
         );
 
+        let ks_box = Rect::new(m.x + 16, m.y + 186, m.w - 32, 36);
+        let verified = self.verify.is_verified();
+        let (ks_bg, ks_border, ks_title, ks_fg, ks_sub) = if verified {
+            (
+                Color::rgba(34, 197, 94, 30),
+                Color::rgba(34, 197, 94, 120),
+                "KeySign: Verificado",
+                Color::rgb(74, 222, 128),
+                self.verify.detail_line(),
+            )
+        } else if self.verify.is_blocked() {
+            (
+                Color::rgba(239, 68, 68, 42),
+                Color::rgba(239, 68, 68, 150),
+                "KeySign: Certificado bloqueado por malware",
+                Color::rgb(248, 113, 113),
+                self.verify.detail_line(),
+            )
+        } else if matches!(self.verify, crate::keysign::VerifyStatus::IndependentDeveloper { .. }) {
+            (
+                Color::rgba(56, 189, 248, 30),
+                Color::rgba(56, 189, 248, 125),
+                "¿Instalar app de desarrollador independiente?",
+                Color::rgb(56, 189, 248),
+                self.verify.detail_line(),
+            )
+        } else if matches!(self.verify, crate::keysign::VerifyStatus::InvalidSignature { .. }) {
+            (
+                Color::rgba(239, 68, 68, 36),
+                Color::rgba(239, 68, 68, 130),
+                "Advertencia KeySign: Firma inválida",
+                Color::rgb(248, 113, 113),
+                self.verify.detail_line(),
+            )
+        } else {
+            (
+                Color::rgba(245, 158, 11, 36),
+                Color::rgba(245, 158, 11, 130),
+                "Advertencia KeySign: Programa no firmado",
+                Color::rgb(251, 191, 36),
+                String::from("No figura en ninguna lista oficial (.ks)"),
+            )
+        };
+        fill_rounded_rect(canvas, ks_box.x, ks_box.y, ks_box.w, ks_box.h, 8, ks_bg);
+        stroke_rounded_rect(canvas, ks_box.x, ks_box.y, ks_box.w, ks_box.h, 8, ks_border);
+        draw_text_clipped(canvas, ks_box.x + 10, ks_box.y + 4, ks_box.w - 20, ks_title, FontStyle::Ui12, ks_fg);
+        draw_text_clipped(canvas, ks_box.x + 10, ks_box.y + 19, ks_box.w - 20, &ks_sub, FontStyle::Ui12, theme.text_secondary);
+
+        let ac_box = Rect::new(m.x + 16, m.y + 228, m.w - 32, 42);
+        let is_malware = self.check.verdict == crate::appcheck::Verdict::Malware;
+        let is_susp = self.check.verdict == crate::appcheck::Verdict::Suspicious;
+        let (ac_bg, ac_border, ac_fg) = if is_malware {
+            (Color::rgba(239, 68, 68, 40), Color::rgba(239, 68, 68, 150), Color::rgb(248, 113, 113))
+        } else if is_susp {
+            (Color::rgba(249, 115, 22, 36), Color::rgba(249, 115, 22, 135), Color::rgb(251, 146, 60))
+        } else if self.check.verdict == crate::appcheck::Verdict::Trusted {
+            (Color::rgba(34, 197, 94, 30), Color::rgba(34, 197, 94, 120), Color::rgb(74, 222, 128))
+        } else {
+            (Color::rgba(56, 189, 248, 28), Color::rgba(56, 189, 248, 110), Color::rgb(56, 189, 248))
+        };
+        let ac_title = format!(
+            "AppCheck IA: Riesgo {}/100 • {} • {}",
+            self.check.malware_score,
+            self.check.verdict.short_label(),
+            self.check.threat_family.short_label()
+        );
+        let ac_sub = self
+            .check
+            .findings
+            .first()
+            .map(|f| format!("{}: {}", f.title, f.detail))
+            .unwrap_or_else(|| String::from("Sin hallazgos críticos en el análisis estático"));
+        fill_rounded_rect(canvas, ac_box.x, ac_box.y, ac_box.w, ac_box.h, 8, ac_bg);
+        stroke_rounded_rect(canvas, ac_box.x, ac_box.y, ac_box.w, ac_box.h, 8, ac_border);
+        draw_text_clipped(canvas, ac_box.x + 10, ac_box.y + 5, ac_box.w - 20, &ac_title, FontStyle::Ui12, ac_fg);
+        draw_text_clipped(canvas, ac_box.x + 10, ac_box.y + 22, ac_box.w - 20, &ac_sub, FontStyle::Ui12, theme.text_secondary);
+
         fill_rounded_rect(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, 7, theme.surface_elevated);
         stroke_rounded_rect(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, 7, theme.divider);
         let cw = measure_text("Cancelar", FontStyle::Ui12).0;
         draw_text(canvas, cancel_r.x + (cancel_r.w - cw) / 2, cancel_r.y + 7, "Cancelar", FontStyle::Ui12, theme.text_primary);
 
-        fill_rounded_rect(canvas, install_r.x, install_r.y, install_r.w, install_r.h, 7, theme.accent);
-        let iw = measure_text("Instalar", FontStyle::Ui12).0;
-        draw_text(canvas, install_r.x + (install_r.w - iw) / 2, install_r.y + 7, "Instalar", FontStyle::Ui12, Color::WHITE);
+        let (inst_bg, inst_lbl) = if is_malware || self.verify.is_blocked() {
+            (Color::rgb(220, 38, 38), "Bloqueado")
+        } else if self.verify.is_verified() && self.check.verdict == crate::appcheck::Verdict::Trusted {
+            (theme.accent, "Instalar")
+        } else if matches!(self.verify, crate::keysign::VerifyStatus::IndependentDeveloper { .. })
+            && self.check.verdict != crate::appcheck::Verdict::Suspicious
+        {
+            (theme.accent, "Sí, instalar")
+        } else {
+            (Color::rgb(217, 119, 6), "Instalar igualmente")
+        };
+        fill_rounded_rect(canvas, install_r.x, install_r.y, install_r.w, install_r.h, 7, inst_bg);
+        let iw = measure_text(inst_lbl, FontStyle::Ui12).0;
+        draw_text(canvas, install_r.x + (install_r.w - iw) / 2, install_r.y + 7, inst_lbl, FontStyle::Ui12, Color::WHITE);
     }
 
     pub fn perform_install(&self) -> InstallModalResult {
+        if self.verify.is_blocked() {
+            return InstallModalResult::Error(format!(
+                "KeySign bloqueó '{}': {}",
+                self.pkg.name,
+                self.verify.detail_line()
+            ));
+        }
+        if self.check.verdict == crate::appcheck::Verdict::Malware {
+            return InstallModalResult::Error(format!(
+                "AppCheck bloqueó la instalación de '{}' ({}, riesgo {}/100)",
+                self.pkg.name,
+                self.check.threat_family.label(),
+                self.check.malware_score
+            ));
+        }
+        if let crate::keysign::VerifyStatus::IndependentDeveloper { cert_id, .. } = &self.verify {
+            let hash_hex = crate::keysign::canonical_package_hash_hex(&self.pkg);
+            let _ = crate::keysign::accept_independent_app(&self.pkg.id, cert_id, &hash_hex);
+        }
         let _ = fs::mkdir(dolphin::DOWNLOADS_DIR);
         let dl_path = format!("{}/{}.orp", dolphin::DOWNLOADS_DIR, self.pkg.id);
         let _ = fs::write_file(&dl_path, &self.bytes);
@@ -967,7 +1197,9 @@ impl AppInstallModal {
         }
         match key.code {
             KeyCode::Escape => InstallModalResult::Cancelled,
-            KeyCode::Enter => self.perform_install(),
+            KeyCode::Enter if self.verify.is_verified() && self.check.verdict == crate::appcheck::Verdict::Trusted => {
+                self.perform_install()
+            }
             _ => InstallModalResult::Open,
         }
     }

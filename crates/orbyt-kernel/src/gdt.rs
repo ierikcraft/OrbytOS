@@ -44,7 +44,7 @@ static mut TSS: Tss = Tss {
 
 #[repr(C, align(16))]
 struct GdtTable {
-    entries: [u64; 7],
+    entries: [u64; 8],
 }
 
 /// User-mode selectors (RPL 3). Their order (data, then code) is what SYSRET expects:
@@ -62,6 +62,7 @@ static mut GDT: GdtTable = GdtTable {
         0x0000_0000_0000_0000, // 0x20: TSS high
         0x00CF_F200_0000_FFFF, // 0x28: User Data (DPL 3)
         0x00AF_FA00_0000_FFFF, // 0x30: 64-bit User Code (DPL 3)
+        0x0040_9200_0000_0000, // 0x38: its limit is the CPU number (see cpu_number)
     ],
 };
 
@@ -80,7 +81,8 @@ pub unsafe fn init() {
 
 /// Gives a secondary CPU its own GDT and TSS (a TSS can be active on one CPU only) with
 /// its own double-fault and page-fault stacks, and loads them.
-pub unsafe fn init_ap() {
+/// `cpu`: its number (1.. for secondary CPUs), read back with [`cpu_number`].
+pub unsafe fn init_ap(cpu: usize) {
     use alloc::boxed::Box;
     let stack = |bytes: usize| -> u64 {
         let v: alloc::vec::Vec<u8> = alloc::vec![0u8; bytes];
@@ -100,8 +102,19 @@ pub unsafe fn init_ap() {
     tss.ist[0] = stack(16384);
     tss.ist[1] = stack(65536);
     tss.rsp[0] = stack(65536);
-    let gdt = Box::new(GdtTable { entries: (*(&raw const GDT)).entries });
+    let mut gdt = Box::new(GdtTable { entries: (*(&raw const GDT)).entries });
+    gdt.entries[7] |= cpu as u64 & 0xFFFF;
     load(Box::into_raw(gdt), Box::into_raw(tss));
+}
+
+/// Number of the CPU running this code, from its own GDT. CPUID also tells, but in a virtual
+/// machine every CPUID leaves the guest (tens of microseconds), and this is asked for on
+/// each clock read and each thread switch.
+#[inline]
+pub fn cpu_number() -> usize {
+    let n: u32;
+    unsafe { asm!("lsl {n:e}, {s:e}", n = out(reg) n, s = in(reg) 0x38u32, options(nomem, nostack)) };
+    n as usize
 }
 
 unsafe fn load(gdt: *mut GdtTable, tss: *const Tss) {

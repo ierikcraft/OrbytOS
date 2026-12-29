@@ -40,8 +40,12 @@ fn in_rrect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
     if px < x || py < y || px > x + w || py > y + h {
         return false;
     }
-    let cx = px.clamp(x + r, x + w - r);
-    let cy = py.clamp(y + r, y + h - r);
+    // `f32::clamp` panics when min > max, which float rounding causes whenever
+    // r is (almost) half the width or height (pills, the ⟳ ring): cap r and use
+    // max/min so the bounds can never cross.
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let cx = px.max(x + r).min((x + w - r).max(x + r));
+    let cy = py.max(y + r).min((y + h - r).max(y + r));
     let (dx, dy) = (px - cx, py - cy);
     dx * dx + dy * dy <= r * r
 }

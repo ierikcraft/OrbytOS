@@ -1,7 +1,7 @@
 //! JavaKit — `#![no_std]` JavaScript runtime for Craft / OrbytScript and Orbit Browser.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -3010,6 +3010,7 @@ impl JsErr {
 pub struct JsEngine {
     globals: BTreeMap<String, JsVal>,
     listeners: BTreeMap<String, Vec<JsVal>>,
+    listener_types: BTreeSet<String>,
     ready_listeners: Vec<JsVal>,
     storage: BTreeMap<String, String>,
     logs: Vec<String>,
@@ -3033,6 +3034,7 @@ impl JsEngine {
         Self {
             globals: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            listener_types: BTreeSet::new(),
             ready_listeners: Vec::new(),
             storage: BTreeMap::new(),
             logs: Vec::new(),
@@ -3067,6 +3069,7 @@ impl JsEngine {
     pub fn reset(&mut self) {
         self.globals.clear();
         self.listeners.clear();
+        self.listener_types.clear();
         self.ready_listeners.clear();
         self.logs.clear();
         self.alerts.clear();
@@ -3951,7 +3954,7 @@ impl JsEngine {
                         } else {
                             let i = n as isize;
                             let res = if i < 0 { len + i } else { i };
-                            res.clamp(0, len)
+                            res.clamp(0, (len).max(0))
                         }
                     };
                     let start = args.first().map(|v| norm_idx(v.to_num(), 0)).unwrap_or(0) as usize;
@@ -4068,7 +4071,7 @@ impl JsEngine {
                         } else {
                             let i = n as isize;
                             let r = if i < 0 { len + i } else { i };
-                            r.clamp(0, len)
+                            r.clamp(0, (len).max(0))
                         }
                     };
                     let start = args.first().map(|v| norm_idx(v.to_num(), 0)).unwrap_or(0) as usize;
@@ -8199,6 +8202,11 @@ impl JsEngine {
             return;
         }
         let key = format!("{}|{}", target, ty);
+        if add {
+            // Event dispatch is on the keyboard hot path. Keep a compact index
+            // so checking whether an event is used does not scan every listener.
+            self.listener_types.insert(String::from(ty));
+        }
         let list = self.listeners.entry(key).or_default();
         if add {
             if !list.iter().any(|x| x.strict_eq(&cb)) && list.len() < 64 {
@@ -8279,7 +8287,7 @@ impl JsEngine {
 
     fn dispatch_event_impl(&mut self, chain: &[String], ty: &str, extra: &[(&str, JsVal)], dom: &mut dyn JsDomHost) -> bool {
         let Some(target) = chain.first() else { return false };
-        let has_any = self.listeners.keys().any(|k| k.ends_with(&format!("|{}", ty)))
+        let has_any = self.listener_types.contains(ty)
             || chain.iter().any(|id| self.expandos.get(id).map(|m| m.borrow().contains_key(&format!("on{}", ty))).unwrap_or(false));
         if !has_any {
             return false;

@@ -20,7 +20,7 @@ use orbyt_gfx::shapes::{
 use orbyt_gfx::{Canvas, Color, Rect};
 use orbyt_kernel::fs::{self, DirEntry, TRASH_DIR};
 use orbyt_kernel::ps2::{KeyCode, KeyEvent};
-use orbyt_kernel::timer;
+use orbyt_kernel::{fat32, persist, timer};
 
 use crate::apps::{AppAction, AppId};
 use crate::i18n::{self, Language};
@@ -36,6 +36,15 @@ const CELL_W: i32 = 104;
 const CELL_H: i32 = 98;
 const ICON: i32 = 48;
 const HOME: &str = "/Users/orbyt";
+const USB_MOUNT: &str = "/Volumes/USB";
+
+fn is_usb_path(p: &str) -> bool {
+    p == USB_MOUNT || p.starts_with("/Volumes/USB/")
+}
+
+fn usb_rel(p: &str) -> &str {
+    p.strip_prefix(USB_MOUNT).unwrap_or("").trim_start_matches('/')
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Glyph {
@@ -139,6 +148,22 @@ struct Thumb {
     h: i32,
 }
 
+struct FileInfoModal {
+    name: String,
+    path: String,
+    kind: String,
+    size_bytes: usize,
+    is_dir: bool,
+    read_only: bool,
+}
+
+struct RenameModal {
+    old_name: String,
+    input: String,
+    select_all: bool,
+    error: Option<&'static str>,
+}
+
 pub struct ExplorerApp {
     cwd: String,
     history: Vec<String>,
@@ -153,6 +178,9 @@ pub struct ExplorerApp {
     status_msg: Option<String>,
     system_unlocked: bool,
     auth_modal: Option<SystemAuthModal>,
+    info_modal: Option<FileInfoModal>,
+    rename_modal: Option<RenameModal>,
+    show_hidden: bool,
     view: View,
     sort: SortKey,
     sort_asc: bool,
@@ -164,6 +192,9 @@ pub struct ExplorerApp {
     visible_lines: Cell<usize>,
     grid_cols: Cell<usize>,
     thumbs: RefCell<Vec<Thumb>>,
+    drag_candidate: Option<(String, i32, i32)>,
+    dragging_path: Option<String>,
+    last_usb_poll_ms: u64,
 }
 
 // ───────────────────────────── helpers ─────────────────────────────
@@ -176,7 +207,7 @@ fn ext_of(name: &str) -> String {
 }
 
 fn is_code_ext(e: &str) -> bool {
-    matches!(e, "rs" | "orb" | "conf" | "md" | "html" | "htm" | "css" | "js" | "json" | "py" | "sh" | "toml")
+    matches!(e, "rs" | "orb" | "ks" | "conf" | "md" | "html" | "htm" | "css" | "js" | "json" | "py" | "sh" | "toml")
 }
 
 fn is_orp_ext(e: &str) -> bool {
@@ -190,12 +221,14 @@ fn kind_label(ent: &DirEntry, lang: Language) -> String {
     let e = ext_of(&ent.name);
     let s = match e.as_str() {
         "orp" | "orbytpackage" => i18n::tr(lang, "Paquete Orbyt", "Orbyt Package", "Paquet Orbyt"),
+        "ks" => "KeySign (.ks)",
         "orb" => "OrbytScript",
         "html" | "htm" => i18n::tr(lang, "Página web", "Web Page", "Pàgina web"),
         "txt" => i18n::tr(lang, "Documento de texto", "Plain Text", "Document de text"),
         "md" => "Markdown",
         "rs" => i18n::tr(lang, "Código Rust", "Rust Source", "Codi Rust"),
         "json" => "JSON",
+        "zip" => i18n::tr(lang, "Archivo ZIP", "ZIP Archive", "Arxiu ZIP"),
         "conf" | "toml" => i18n::tr(lang, "Configuración", "Configuration", "Configuració"),
         "png" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "webp" => {
             return format!("{} {}", i18n::tr(lang, "Imagen", "Image", "Imatge"), e.to_ascii_uppercase());
@@ -322,7 +355,7 @@ fn center_text(canvas: &mut Canvas, cx: i32, y: i32, max_w: i32, s: &str, style:
 impl ExplorerApp {
     pub fn new() -> Self {
         let mut app = Self {
-            cwd: String::from(HOME),
+            cwd: fs::home_dir(),
             history: Vec::new(),
             forward: Vec::new(),
             entries: Vec::new(),
@@ -335,6 +368,9 @@ impl ExplorerApp {
             status_msg: None,
             system_unlocked: false,
             auth_modal: None,
+            info_modal: None,
+            rename_modal: None,
+            show_hidden: false,
             view: View::List,
             sort: SortKey::Name,
             sort_asc: true,
@@ -345,20 +381,47 @@ impl ExplorerApp {
             visible_lines: Cell::new(1),
             grid_cols: Cell::new(1),
             thumbs: RefCell::new(Vec::new()),
+            last_usb_poll_ms: 0,
+            drag_candidate: None,
+            dragging_path: None,
         };
         app.refresh();
         app
     }
 
     fn in_trash(&self) -> bool {
-        self.cwd == TRASH_DIR
+        self.cwd == fs::normalize_path("/", TRASH_DIR)
+    }
+
+    /// Periodic re-list for what does not report changes: OrbytFS folders are
+    /// refreshed by the desktop on every write (`AppCmd::Refresh`), so only a
+    /// USB volume is polled, and at most every 2 s. Returns whether the listing
+    /// changed.
+    pub fn poll_external(&mut self) -> bool {
+        if !is_usb_path(&self.cwd) {
+            return false;
+        }
+        let now = orbyt_kernel::timer::uptime_ms();
+        if now.saturating_sub(self.last_usb_poll_ms) < 2000 {
+            return false;
+        }
+        self.last_usb_poll_ms = now;
+        let before: Vec<(String, usize)> = self.entries.iter().map(|e| (e.name.clone(), e.size)).collect();
+        self.refresh();
+        before.len() != self.entries.len() || before.iter().zip(self.entries.iter()).any(|(a, b)| a.0 != b.name || a.1 != b.size)
     }
 
     pub fn refresh(&mut self) {
         let keep = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.name.clone());
-        let mut entries = fs::list_dir(&self.cwd).unwrap_or_default();
-        // Hide dot-entries (e.g. .Trash) like Finder does
-        entries.retain(|e| !e.name.starts_with('.'));
+        let mut entries = if is_usb_path(&self.cwd) {
+            fat32::list_dir(usb_rel(&self.cwd)).unwrap_or_default()
+        } else {
+            fs::list_dir(&self.cwd).unwrap_or_default()
+        };
+        if !self.show_hidden {
+            // Hide dot-entries (e.g. .Trash) like Finder does unless Ctrl+H toggled them visible
+            entries.retain(|e| !e.name.starts_with('.'));
+        }
         if !self.query.is_empty() {
             let q = self.query.to_lowercase();
             entries.retain(|e| e.name.to_lowercase().contains(&q));
@@ -390,7 +453,7 @@ impl ExplorerApp {
 
     pub fn navigate_to(&mut self, path: &str, record_history: bool) {
         let norm = fs::normalize_path(&self.cwd, path);
-        if norm == TRASH_DIR {
+        if norm == fs::normalize_path("/", TRASH_DIR) {
             let _ = fs::mkdir(TRASH_DIR);
         }
         if fs::is_system_path(&norm) && (!self.system_unlocked || !prefs::has_password()) {
@@ -404,7 +467,7 @@ impl ExplorerApp {
             });
             return;
         }
-        if fs::is_dir(&norm) {
+        if fs::is_dir(&norm) || (is_usb_path(&norm) && fat32::is_mounted() && fat32::is_dir(usb_rel(&norm))) {
             if record_history && norm != self.cwd {
                 self.history.push(self.cwd.clone());
                 self.forward.clear();
@@ -473,7 +536,7 @@ impl ExplorerApp {
     }
 
     pub fn on_scroll(&mut self, delta: i32) {
-        if self.auth_modal.is_some() {
+        if self.auth_modal.is_some() || self.info_modal.is_some() {
             return;
         }
         let step = if self.view == View::Grid { 1 } else { 3 };
@@ -489,7 +552,7 @@ impl ExplorerApp {
         if self.cwd == "/" {
             return;
         }
-        let parent = if self.in_trash() {
+        let parent = if self.in_trash() || self.cwd == USB_MOUNT {
             String::from(HOME)
         } else {
             fs::normalize_path(&self.cwd, "..")
@@ -523,7 +586,7 @@ impl ExplorerApp {
     }
 
     fn btn_enabled(&self, b: ToolBtn) -> bool {
-        if fs::is_system_path(&self.cwd) {
+        if fs::is_system_path(&self.cwd) || is_usb_path(&self.cwd) {
             return false;
         }
         match b {
@@ -538,8 +601,8 @@ impl ExplorerApp {
             return;
         };
         let full = self.entry_full_path(&ent.name);
-        if cut && fs::is_system_path(&full) {
-            self.status_msg = Some(String::from("Solo lectura: /System no se puede mover"));
+        if cut && (fs::is_system_path(&full) || is_usb_path(&full)) {
+            self.status_msg = Some(String::from("Solo lectura: no se puede mover"));
             return;
         }
         crate::clipboard::set_file(&full, cut);
@@ -548,7 +611,7 @@ impl ExplorerApp {
     }
 
     pub fn paste_from_clipboard(&mut self) {
-        if fs::is_system_path(&self.cwd) || self.in_trash() {
+        if fs::is_system_path(&self.cwd) || is_usb_path(&self.cwd) || self.in_trash() {
             self.status_msg = Some(String::from("No se puede pegar en esta carpeta"));
             return;
         }
@@ -576,6 +639,18 @@ impl ExplorerApp {
         }
         let res = if cut {
             fs::rename(&src, &dst)
+        } else if is_usb_path(&src) {
+            if fat32::is_dir(usb_rel(&src)) {
+                fs::mkdir(&dst)
+            } else {
+                fat32::read_file(usb_rel(&src), 16 * 1024 * 1024).and_then(|bytes| {
+                    let r = fs::write_file(&dst, &bytes);
+                    if r.is_ok() {
+                        persist::mark_dirty();
+                    }
+                    r
+                })
+            }
         } else if fs::is_dir(&src) {
             fs::mkdir(&dst)
         } else {
@@ -611,14 +686,92 @@ impl ExplorerApp {
 
     /// Empty parts of the toolbar move the window (it has no separate title bar).
     pub fn is_drag_region(&self, rect: Rect, mx: i32, my: i32) -> bool {
-        if self.auth_modal.is_some() || my < rect.y || my >= rect.y + TOOLBAR_H {
+        if self.auth_modal.is_some() || self.info_modal.is_some() || self.rename_modal.is_some() || my < rect.y || my >= rect.y + TOOLBAR_H {
             return false;
         }
         self.hit_at(rect, mx, my).is_none()
     }
 
+    pub fn toolbar_hit_rects(&self) -> (bool, Vec<Rect>) {
+        let modal = self.auth_modal.is_some() || self.info_modal.is_some() || self.rename_modal.is_some();
+        let rects = self
+            .hits
+            .borrow()
+            .iter()
+            .filter(|(r, _)| r.y < TOOLBAR_H)
+            .map(|(r, _)| *r)
+            .collect();
+        (modal, rects)
+    }
+
     pub fn has_selection(&self) -> bool {
         self.selected.is_some()
+    }
+
+    pub fn can_rename_selected(&self) -> bool {
+        self.selected_entry().is_some()
+            && !fs::is_system_path(&self.cwd)
+            && !is_usb_path(&self.cwd)
+            && !self.in_trash()
+    }
+
+    fn open_rename_modal(&mut self) {
+        if !self.can_rename_selected() {
+            return;
+        }
+        if let Some(ent) = self.selected_entry() {
+            self.rename_modal = Some(RenameModal {
+                old_name: ent.name.clone(),
+                input: ent.name,
+                select_all: true,
+                error: None,
+            });
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let Some(modal) = self.rename_modal.as_ref() else { return };
+        let old_name = modal.old_name.clone();
+        let new_name = String::from(modal.input.trim());
+        if new_name.is_empty() || new_name == "." || new_name == ".." {
+            if let Some(m) = self.rename_modal.as_mut() { m.error = Some("Escribe un nombre válido"); }
+            return;
+        }
+        if new_name.len() > 120 || new_name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+            if let Some(m) = self.rename_modal.as_mut() { m.error = Some("El nombre contiene caracteres no válidos"); }
+            return;
+        }
+        if new_name == old_name {
+            self.rename_modal = None;
+            return;
+        }
+        let src = self.entry_full_path(&old_name);
+        let dst = self.entry_full_path(&new_name);
+        match fs::rename(&src, &dst) {
+            Ok(()) => {
+                self.rename_modal = None;
+                self.refresh();
+                self.selected = self.entries.iter().position(|e| e.name == new_name);
+                self.status_msg = Some(format!("Nombre cambiado a «{}»", new_name));
+            }
+            Err(e) => if let Some(m) = self.rename_modal.as_mut() { m.error = Some(e); },
+        }
+    }
+
+    fn rename_modal_rects(rect: Rect) -> (Rect, Rect, Rect, Rect) {
+        let mw = (rect.w - 40).clamp(280, 400);
+        let mh = 176;
+        let mx = rect.x + (rect.w - mw) / 2;
+        let my = rect.y + (rect.h - mh) / 2;
+        let modal = Rect::new(mx, my, mw, mh);
+        let input = Rect::new(mx + 18, my + 58, mw - 36, 30);
+        let cancel = Rect::new(mx + mw - 190, my + mh - 38, 78, 26);
+        let ok = Rect::new(mx + mw - 102, my + mh - 38, 84, 26);
+        (modal, input, cancel, ok)
+    }
+
+    pub fn ctx_rename_selected(&mut self) {
+        self.open_rename_modal();
     }
 
     pub fn in_system(&self) -> bool {
@@ -632,6 +785,26 @@ impl ExplorerApp {
             return None;
         }
         Some(self.entry_full_path(&ent.name))
+    }
+
+    /// Path of the selected file (not folders), e.g. to send it with OrbytDrop.
+    pub fn selected_file_path(&self) -> Option<String> {
+        let ent = self.entries.get(self.selected?)?;
+        if ent.is_dir {
+            return None;
+        }
+        Some(self.entry_full_path(&ent.name))
+    }
+
+    /// Path of the selected file or folder when it can go into a ZIP.
+    pub fn selected_compressible(&self) -> Option<String> {
+        let full = self.entry_full_path(&self.selected_entry()?.name);
+        (!self.in_trash() && !is_usb_path(&full)).then_some(full)
+    }
+
+    /// Path of the selected ZIP.
+    pub fn selected_zip(&self) -> Option<String> {
+        self.selected_file_path().filter(|p| crate::zipkit::is_zip_filename(p) && !self.in_trash() && !is_usb_path(p))
     }
 
     pub fn ctx_open_selected(&mut self) -> AppAction {
@@ -754,6 +927,7 @@ impl ExplorerApp {
                     return;
                 }
                 let n = fs::empty_trash();
+                prefs::play_alert_sound(prefs::AlertTone::Trash);
                 self.confirm_empty = false;
                 self.selected = None;
                 self.status_msg = Some(format!(
@@ -781,18 +955,31 @@ impl ExplorerApp {
         let lower = ent.name.to_ascii_lowercase();
         if ent.is_dir {
             self.navigate_to(&full, true);
-            AppAction::None
-        } else if lower.ends_with(".orp") || lower.ends_with(".orbytpackage") {
-            AppAction::OpenOrpFile(full)
-        } else if orbyt_gfx::image::is_image_filename(&lower) {
-            AppAction::OpenImageFile(full)
-        } else if crate::apps::audiox::is_audio_filename(&lower) {
-            AppAction::OpenAudioFile(full)
-        } else if lower.ends_with(".html") || lower.ends_with(".htm") {
-            AppAction::OpenUrl(format!("file://{}", full))
-        } else {
-            AppAction::OpenNoteFile(full)
+            return AppAction::None;
         }
+        let open_path = if is_usb_path(&full) {
+            match fat32::read_file(usb_rel(&full), 16 * 1024 * 1024) {
+                Ok(bytes) => {
+                    let _ = fs::mkdir("/Users/orbyt/Downloads");
+                    let local = format!("/Users/orbyt/Downloads/{}", ent.name);
+                    if fs::write_file(&local, &bytes).is_ok() {
+                        persist::mark_dirty();
+                        local
+                    } else {
+                        self.status_msg = Some(String::from("No se pudo copiar desde USB a Descargas"));
+                        return AppAction::None;
+                    }
+                }
+                Err(e) => {
+                    self.status_msg = Some(String::from(e));
+                    return AppAction::None;
+                }
+            }
+        } else {
+            full
+        };
+        let _ = lower;
+        action_for_file(open_path)
     }
 
     fn ensure_visible(&mut self, idx: usize) {
@@ -806,6 +993,9 @@ impl ExplorerApp {
     }
 
     fn folder_title(&self, lang: Language) -> String {
+        if self.cwd == USB_MOUNT {
+            return String::from("USB (FAT32)");
+        }
         if let Some(p) = FAVORITES.iter().chain(LOCATIONS.iter()).find(|p| p.path == self.cwd) {
             return String::from(place_label(p, lang));
         }
@@ -831,8 +1021,12 @@ impl ExplorerApp {
         let lang = prefs::language();
         let mut hits: Vec<(Rect, Hit)> = Vec::new();
         let mut tooltip: Option<(i32, i32, &'static str)> = None;
-        // Hover is ignored while the password sheet is up.
-        let (mx, my) = if self.auth_modal.is_some() { (-10_000, -10_000) } else { (mx, my) };
+        // Hover is ignored while any modal sheet is up.
+        let (mx, my) = if self.auth_modal.is_some() || self.info_modal.is_some() || self.rename_modal.is_some() {
+            (-10_000, -10_000)
+        } else {
+            (mx, my)
+        };
 
         let sb = self.sidebar_w(rect);
         canvas.fill_rect(rect.x, rect.y, sb, rect.h, theme.sidebar_bg);
@@ -871,6 +1065,12 @@ impl ExplorerApp {
 
         if self.auth_modal.is_some() {
             self.render_auth_modal(canvas, rect, theme);
+        }
+        if self.info_modal.is_some() {
+            self.render_info_modal(canvas, rect, theme);
+        }
+        if self.rename_modal.is_some() {
+            self.render_rename_modal(canvas, rect, theme);
         }
 
         // Store hit areas relative to the window, so the open animation's off-screen
@@ -915,7 +1115,7 @@ impl ExplorerApp {
                 let r = Rect::new(rect.x + 8, y, sb - 16, 26);
                 let active = self.cwd == p.path;
                 if active {
-                    fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 7, soft_fill(theme, true));
+                    crate::liquidkit::select(canvas, "explorer.places", crate::liquidkit::id_of(p.path), orbyt_gfx::Rect::new(r.x, r.y, r.w, r.h), 7, soft_fill(theme, true));
                 } else if r.contains(mx, my) {
                     fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 7, soft_fill(theme, false));
                 }
@@ -923,6 +1123,25 @@ impl ExplorerApp {
                 draw_glyph(canvas, p.glyph, r.x + 15, r.y + 13, gc);
                 draw_text_clipped(canvas, r.x + 32, r.y + 5, r.w - 38, place_label(p, lang), FontStyle::Ui14, theme.text_primary);
                 hits.push((r, Hit::Place(p.path)));
+                y += 28;
+            }
+            if *title == i18n::tr(lang, "Ubicaciones", "Locations", "Ubicacions")
+                && fat32::is_mounted()
+                && y + 26 <= rect.bottom() - 4
+            {
+                let r = Rect::new(rect.x + 8, y, sb - 16, 26);
+                let active = is_usb_path(&self.cwd);
+                if active {
+                    crate::liquidkit::select(canvas, "explorer.places", crate::liquidkit::id_of("__usb"), orbyt_gfx::Rect::new(r.x, r.y, r.w, r.h), 7, soft_fill(theme, true));
+                } else if r.contains(mx, my) {
+                    fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 7, soft_fill(theme, false));
+                }
+                draw_glyph(canvas, Glyph::Drive, r.x + 15, r.y + 13, Color::rgb(56, 189, 248));
+                let usb_lbl = fat32::volume_label()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| String::from("USB (FAT32)"));
+                draw_text_clipped(canvas, r.x + 32, r.y + 5, r.w - 38, &usb_lbl, FontStyle::Ui14, theme.text_primary);
+                hits.push((r, Hit::Place(USB_MOUNT)));
                 y += 28;
             }
             y += 12;
@@ -1176,7 +1395,7 @@ impl ExplorerApp {
             let row = Rect::new(content.x + 8, ry, content.w - 16, ROW_H - 2);
             let sel = self.selected == Some(i);
             if sel {
-                fill_rounded_rect(canvas, row.x, row.y, row.w, row.h, 6, theme.accent);
+                crate::liquidkit::select(canvas, "explorer.list", i as u64, orbyt_gfx::Rect::new(row.x, row.y, row.w, row.h), 6, theme.accent);
             } else if row.contains(mx, my) {
                 fill_rounded_rect(canvas, row.x, row.y, row.w, row.h, 6, soft_fill(theme, false));
             } else if i % 2 == 1 {
@@ -1275,7 +1494,7 @@ impl ExplorerApp {
             let ny = icon_box.bottom() + 5;
             let ncx = cell.x + cell.w / 2;
             if sel {
-                fill_rounded_rect(canvas, ncx - nw / 2 - 6, ny - 2, nw + 12, 19, 5, theme.accent);
+                crate::liquidkit::select(canvas, "explorer.grid", i as u64, orbyt_gfx::Rect::new(ncx - nw / 2 - 6, ny - 2, nw + 12, 19), 5, theme.accent);
             }
             center_text(canvas, ncx, ny, max_w, &name, FontStyle::Ui12, if sel { Color::WHITE } else { theme.text_primary });
             hits.push((cell, Hit::Item(i)));
@@ -1390,7 +1609,7 @@ impl ExplorerApp {
         let n = self.entries.len();
         let status = if let Some(msg) = &self.status_msg {
             msg.clone()
-        } else if fs::is_system_path(&self.cwd) {
+        } else if fs::is_system_path(&self.cwd) || is_usb_path(&self.cwd) {
             format!("{} {} · {}", n, i18n::tr(lang, "elementos", "items", "elements"), i18n::tr(lang, "Solo lectura", "Read only", "Només lectura"))
         } else if self.selected.is_some() {
             format!("1 {} {} {}", i18n::tr(lang, "de", "of", "de"), n, i18n::tr(lang, "seleccionado", "selected", "seleccionat"))
@@ -1405,6 +1624,14 @@ impl ExplorerApp {
         let mut segs: Vec<(String, String)> = Vec::new();
         if self.in_trash() {
             segs.push((String::from(i18n::tr(lang, "Papelera", "Trash", "Paperera")), String::from(TRASH_DIR)));
+        } else if is_usb_path(&self.cwd) {
+            segs.push((String::from("USB (FAT32)"), String::from(USB_MOUNT)));
+            let mut acc = String::from(USB_MOUNT);
+            for part in usb_rel(&self.cwd).split('/').filter(|p| !p.is_empty()) {
+                acc.push('/');
+                acc.push_str(part);
+                segs.push((String::from(part), acc.clone()));
+            }
         } else {
             segs.push((String::from("Orbyt HD"), String::from("/")));
             let mut acc = String::new();
@@ -1512,9 +1739,128 @@ impl ExplorerApp {
         }
     }
 
+    fn info_modal_rects(rect: Rect) -> (Rect, Rect) {
+        let mw = (rect.w - 40).clamp(270, 410);
+        let mh = 228;
+        let mx = rect.x + (rect.w - mw) / 2;
+        let my = rect.y + (rect.h - mh) / 2;
+        let close_r = Rect::new(mx + mw - 102, my + mh - 38, 86, 26);
+        (Rect::new(mx, my, mw, mh), close_r)
+    }
+
+    fn open_info_modal(&mut self) {
+        let lang = prefs::language();
+        let modal = if let Some(ent) = self.selected_entry() {
+            let path = self.entry_full_path(&ent.name);
+            let ro = fs::is_system_path(&path) || is_usb_path(&path);
+            FileInfoModal {
+                name: ent.name.clone(),
+                path,
+                kind: kind_label(&ent, lang),
+                size_bytes: ent.size,
+                is_dir: ent.is_dir,
+                read_only: ro,
+            }
+        } else {
+            let path = self.cwd.clone();
+            let ro = fs::is_system_path(&path) || is_usb_path(&path);
+            let name = self.folder_title(lang);
+            FileInfoModal {
+                name,
+                path,
+                kind: String::from(i18n::tr(lang, "Carpeta", "Folder", "Carpeta")),
+                size_bytes: self.entries.len(),
+                is_dir: true,
+                read_only: ro,
+            }
+        };
+        self.info_modal = Some(modal);
+    }
+
+    fn render_info_modal(&self, canvas: &mut Canvas, rect: Rect, theme: &Theme) {
+        let Some(ref info) = self.info_modal else { return };
+        canvas.fill_rect_alpha(rect.x, rect.y, rect.w, rect.h, Color::rgba(4, 6, 12, 130));
+        let (m, close_r) = Self::info_modal_rects(rect);
+        draw_soft_shadow(canvas, m.x, m.y, m.w, m.h, 13, 18, 120);
+        fill_rounded_rect(canvas, m.x, m.y, m.w, m.h, 13, theme.window_bg);
+        stroke_rounded_rect(canvas, m.x, m.y, m.w, m.h, 13, theme.window_border);
+
+        draw_text_clipped(canvas, m.x + 18, m.y + 14, m.w - 36, &format!("Propiedades: {}", info.name), FontStyle::Ui14Bold, theme.text_primary);
+        canvas.fill_rect(m.x + 1, m.y + 42, m.w - 2, 1, theme.divider);
+
+        let size_s = if info.is_dir {
+            format!("{} elemento(s)", info.size_bytes)
+        } else {
+            format!("{} ({} bytes)", fmt_size(info.size_bytes), info.size_bytes)
+        };
+        let access_s = if info.read_only { "Solo lectura" } else { "Lectura y escritura" };
+        let rows = [
+            ("Nombre", info.name.as_str()),
+            ("Ruta", info.path.as_str()),
+            ("Tipo", info.kind.as_str()),
+            ("Tamaño", size_s.as_str()),
+            ("Acceso", access_s),
+        ];
+        for (i, (k, v)) in rows.iter().enumerate() {
+            let ry = m.y + 54 + i as i32 * 26;
+            draw_text(canvas, m.x + 18, ry, k, FontStyle::Ui12, theme.text_secondary);
+            draw_text_clipped(canvas, m.x + 98, ry, m.w - 114, v, FontStyle::Ui12, theme.text_primary);
+        }
+
+        fill_rounded_rect(canvas, close_r.x, close_r.y, close_r.w, close_r.h, 7, theme.accent);
+        let cw = measure_text("Cerrar", FontStyle::Ui12).0;
+        draw_text(canvas, close_r.x + (close_r.w - cw) / 2, close_r.y + 6, "Cerrar", FontStyle::Ui12, Color::WHITE);
+    }
+
+    fn render_rename_modal(&self, canvas: &mut Canvas, rect: Rect, theme: &Theme) {
+        let Some(modal) = self.rename_modal.as_ref() else { return };
+        canvas.fill_rect_alpha(rect.x, rect.y, rect.w, rect.h, Color::rgba(4, 6, 12, 145));
+        let (m, input_r, cancel_r, ok_r) = Self::rename_modal_rects(rect);
+        draw_soft_shadow(canvas, m.x, m.y, m.w, m.h, 13, 18, 120);
+        fill_rounded_rect(canvas, m.x, m.y, m.w, m.h, 13, theme.window_bg);
+        stroke_rounded_rect(canvas, m.x, m.y, m.w, m.h, 13, theme.window_border);
+        draw_text(canvas, m.x + 18, m.y + 16, "Renombrar", FontStyle::Ui14Bold, theme.text_primary);
+        draw_text_clipped(canvas, m.x + 18, m.y + 38, m.w - 36, &modal.old_name, FontStyle::Ui12, theme.text_secondary);
+        fill_rounded_rect(canvas, input_r.x, input_r.y, input_r.w, input_r.h, 6, theme.surface_elevated);
+        stroke_rounded_rect(canvas, input_r.x, input_r.y, input_r.w, input_r.h, 6, theme.accent);
+        if modal.select_all && !modal.input.is_empty() {
+            let sw = measure_text(&modal.input, FontStyle::Ui12).0.min(input_r.w - 12);
+            fill_rounded_rect(canvas, input_r.x + 5, input_r.y + 5, sw, 19, 3, theme.accent.with_alpha(80));
+        }
+        draw_text_clipped(canvas, input_r.x + 7, input_r.y + 7, input_r.w - 14, &modal.input, FontStyle::Ui12, theme.text_primary);
+        if let Some(err) = modal.error {
+            draw_text_clipped(canvas, m.x + 18, m.y + 94, m.w - 36, err, FontStyle::Ui12, Color::rgb(220, 65, 65));
+        } else {
+            draw_text(canvas, m.x + 18, m.y + 94, "Intro para guardar · Esc para cancelar", FontStyle::Ui12, theme.text_muted);
+        }
+        fill_rounded_rect(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, 7, theme.surface_elevated);
+        stroke_rounded_rect(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, 7, theme.divider);
+        draw_text(canvas, cancel_r.x + 15, cancel_r.y + 6, "Cancelar", FontStyle::Ui12, theme.text_primary);
+        fill_rounded_rect(canvas, ok_r.x, ok_r.y, ok_r.w, ok_r.h, 7, theme.accent);
+        draw_text(canvas, ok_r.x + 23, ok_r.y + 6, "Guardar", FontStyle::Ui12, Color::WHITE);
+    }
+
     // ───────────────────────────── input ─────────────────────────────
 
     pub fn on_mouse_down(&mut self, rect: Rect, mx: i32, my: i32) -> AppAction {
+        if self.rename_modal.is_some() {
+            let (m, input_r, cancel_r, ok_r) = Self::rename_modal_rects(rect);
+            if !m.contains(mx, my) || cancel_r.contains(mx, my) {
+                self.rename_modal = None;
+            } else if ok_r.contains(mx, my) {
+                self.commit_rename();
+            } else if input_r.contains(mx, my) {
+                if let Some(modal) = self.rename_modal.as_mut() { modal.select_all = false; }
+            }
+            return AppAction::None;
+        }
+        if self.info_modal.is_some() {
+            let (m, close_r) = Self::info_modal_rects(rect);
+            if !m.contains(mx, my) || close_r.contains(mx, my) {
+                self.info_modal = None;
+            }
+            return AppAction::None;
+        }
         if self.auth_modal.is_some() {
             let (m, _input_r, cancel_r, ok_r) = Self::auth_modal_rects(rect);
             let no_pass = self.auth_modal.as_ref().is_some_and(|md| md.no_password);
@@ -1531,6 +1877,9 @@ impl ExplorerApp {
             }
             return AppAction::None;
         }
+
+        self.drag_candidate = None;
+        self.dragging_path = None;
 
         let hit = self.hit_at(rect, mx, my);
         if !matches!(hit, Some(Hit::Search) | Some(Hit::SearchClear)) {
@@ -1577,11 +1926,16 @@ impl ExplorerApp {
                 let now = timer::uptime_ms();
                 let is_double = self.last_click_idx == Some(idx) && now.saturating_sub(self.last_click_ms) < 550;
                 self.selected = Some(idx);
+                let full = self.entry_full_path(&self.entries[idx].name);
+                if !fs::is_system_path(&full) && !is_usb_path(&full) && !self.in_trash() {
+                    self.drag_candidate = Some((full, mx, my));
+                }
                 self.last_click_idx = Some(idx);
                 self.last_click_ms = now;
                 self.status_msg = None;
                 if is_double && !self.in_trash() {
                     self.last_click_idx = None;
+                    self.drag_candidate = None;
                     return self.activate_selected();
                 }
             }
@@ -1596,6 +1950,44 @@ impl ExplorerApp {
         AppAction::None
     }
 
+    pub fn on_mouse_drag(&mut self, mx: i32, my: i32) -> bool {
+        if self.dragging_path.is_some() {
+            return true;
+        }
+        if let Some((path, sx, sy)) = self.drag_candidate.as_ref() {
+            let dx = mx - *sx;
+            let dy = my - *sy;
+            if dx * dx + dy * dy > 64 {
+                self.dragging_path = Some(path.clone());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn drop_drag_on_trash(&mut self) -> bool {
+        let Some(path) = self.dragging_path.take() else { return false };
+        self.drag_candidate = None;
+        if fs::is_system_path(&path) || is_usb_path(&path) {
+            self.status_msg = Some(String::from("No se puede eliminar este elemento"));
+            return true;
+        }
+        match fs::move_to_trash(&path) {
+            Ok(_) => {
+                self.status_msg = Some(format!("Movido a la Papelera: {}", path.rsplit('/').next().unwrap_or("archivo")));
+                self.selected = None;
+                self.refresh();
+            }
+            Err(e) => self.status_msg = Some(String::from(e)),
+        }
+        true
+    }
+
+    pub fn on_mouse_up(&mut self) {
+        self.drag_candidate = None;
+        self.dragging_path = None;
+    }
+
     fn move_selection(&mut self, delta: isize) {
         let n = self.entries.len();
         if n == 0 {
@@ -1603,7 +1995,7 @@ impl ExplorerApp {
         }
         let next = match self.selected {
             None => 0,
-            Some(s) => (s as isize + delta).clamp(0, n as isize - 1) as usize,
+            Some(s) => (s as isize + delta).clamp(0, (n as isize - 1).max(0)) as usize,
         };
         self.selected = Some(next);
         self.ensure_visible(next);
@@ -1611,6 +2003,41 @@ impl ExplorerApp {
 
     pub fn on_key(&mut self, key: KeyEvent) -> AppAction {
         if !key.pressed {
+            return AppAction::None;
+        }
+        if self.rename_modal.is_some() {
+            match key.code {
+                KeyCode::Escape => self.rename_modal = None,
+                KeyCode::Enter => self.commit_rename(),
+                KeyCode::Char('a') | KeyCode::Char('A') if key.ctrl => {
+                    if let Some(modal) = self.rename_modal.as_mut() { modal.select_all = true; }
+                }
+                KeyCode::Backspace => {
+                    if let Some(modal) = self.rename_modal.as_mut() {
+                        if modal.select_all { modal.input.clear(); modal.select_all = false; }
+                        else { modal.input.pop(); }
+                        modal.error = None;
+                    }
+                }
+                KeyCode::Char(c) if !key.ctrl && !key.alt && !c.is_control() => {
+                    if let Some(modal) = self.rename_modal.as_mut() {
+                        if modal.input.chars().count() < 120 {
+                            if modal.select_all { modal.input.clear(); modal.select_all = false; }
+                            modal.input.push(c);
+                            modal.error = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return AppAction::None;
+        }
+        if self.info_modal.is_some() {
+            if matches!(key.code, KeyCode::Escape | KeyCode::Enter)
+                || (key.ctrl && matches!(key.code, KeyCode::Char('i') | KeyCode::Char('I')))
+            {
+                self.info_modal = None;
+            }
             return AppAction::None;
         }
         if let Some(ref mut modal) = self.auth_modal {
@@ -1689,6 +2116,8 @@ impl ExplorerApp {
             KeyCode::Delete => {
                 if fs::is_system_path(&self.cwd) {
                     self.status_msg = Some(String::from("Solo lectura: /System no se puede modificar"));
+                } else if is_usb_path(&self.cwd) {
+                    self.status_msg = Some(String::from("Solo lectura: USB FAT32"));
                 } else if self.in_trash() {
                     self.run_tool(ToolBtn::DeleteForever);
                 } else {
@@ -1700,6 +2129,17 @@ impl ExplorerApp {
             KeyCode::Char('x') | KeyCode::Char('X') if key.ctrl => self.copy_selected(true),
             KeyCode::Char('v') | KeyCode::Char('V') if key.ctrl => self.paste_from_clipboard(),
             KeyCode::Char('f') | KeyCode::Char('F') if key.ctrl => self.search_focus = true,
+            KeyCode::Char('h') | KeyCode::Char('H') if key.ctrl => {
+                self.show_hidden = !self.show_hidden;
+                self.status_msg = Some(String::from(if self.show_hidden {
+                    "Archivos ocultos visibles"
+                } else {
+                    "Archivos ocultos ocultados"
+                }));
+                self.refresh();
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') if key.ctrl => self.open_info_modal(),
+            KeyCode::F2 => self.open_rename_modal(),
             KeyCode::Char('n') | KeyCode::Char('N') if key.ctrl && key.shift => {
                 if self.btn_enabled(ToolBtn::NewFolder) {
                     self.run_tool(ToolBtn::NewFolder);
@@ -1723,5 +2163,29 @@ impl ExplorerApp {
             _ => {}
         }
         AppAction::None
+    }
+}
+
+/// The app that opens a file of OrbytFS, by its name.
+pub fn action_for_file(open_path: String) -> AppAction {
+    let lower = open_path.to_ascii_lowercase();
+    if crate::keysign::is_ks_source(&lower) {
+        AppAction::OpenKsFile(open_path)
+    } else if lower.ends_with(".orp") || lower.ends_with(".orbytpackage") {
+        AppAction::OpenOrpFile(open_path)
+    } else if orbyt_gfx::image::is_image_filename(&lower) || lower.ends_with(".avi") {
+        AppAction::OpenImageFile(open_path)
+    } else if crate::apps::pdfer::is_pdf_filename(&lower) {
+        AppAction::OpenPdfFile(open_path)
+    } else if crate::zipkit::is_zip_filename(&lower) {
+        AppAction::OpenZipFile(open_path)
+    } else if crate::apps::audiox::is_audio_filename(&lower) {
+        AppAction::OpenAudioFile(open_path)
+    } else if wsoli::is_windows_filename(&lower) {
+        AppAction::OpenExeFile(open_path)
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        AppAction::OpenUrl(format!("file://{}", open_path))
+    } else {
+        AppAction::OpenNoteFile(open_path)
     }
 }

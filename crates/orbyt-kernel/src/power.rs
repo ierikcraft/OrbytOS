@@ -1,10 +1,30 @@
+#[cfg(not(target_arch = "wasm32"))]
 use core::arch::asm;
 
 use crate::io::{cli, hlt, inb, outb, outw};
 use crate::serial_println;
 
+#[cfg(target_arch = "wasm32")]
+pub fn shutdown() -> ! {
+    serial_println!("[POWER] Apagando el equipo en la nube...");
+    crate::render_poweroff_banner();
+    crate::web::power(0)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn reboot() -> ! {
+    serial_println!("[POWER] Reiniciando el equipo en la nube...");
+    crate::web::power(1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn shutdown() -> ! {
     serial_println!("[POWER] Initiating ACPI power off...");
+    // Switched off on purpose: it did not hang.
+    if crate::io::interrupts_enabled() {
+        crate::guard::passed();
+        let _ = crate::save_diagnostics();
+    }
     unsafe { cli() };
     // Real machines (and VMs): S5 through the FADT PM1 control registers.
     crate::acpi::power_off();
@@ -24,14 +44,20 @@ pub fn shutdown() -> ! {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn spin(n: u32) {
     for _ in 0..n {
         core::hint::spin_loop();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn reboot() -> ! {
     serial_println!("[POWER] Initiating system reboot...");
+    if crate::io::interrupts_enabled() {
+        crate::guard::passed();
+        let _ = crate::save_diagnostics();
+    }
     unsafe { cli() };
     // 1. ACPI reset register (what modern firmware expects).
     crate::acpi::reset();

@@ -1,9 +1,8 @@
 //! Real network hardware detection (PCI scan), so the UI only shows what the machine actually has.
 //!
-//! Wired Ethernet (Intel e1000, VirtualBox / QEMU) has a working driver. Wireless chips are
-//! identified by their PCI ids; there is no Wi-Fi driver yet, so they are reported as
-//! "detected, no driver". Bluetooth on PCs is almost always a USB device (e.g. Intel 8087:0026 on
-//! the AX201), and OrbytOS has no USB stack yet, so Bluetooth can only be reported as unavailable.
+//! Wired Ethernet (Intel, Realtek, and USB adapters or phones) has working kernel drivers.
+//! Most Intel, Realtek, MediaTek and Qualcomm Wi-Fi cards have a driver too; the other wireless
+//! chips are identified by their PCI IDs and reported as "detected, no driver".
 
 use alloc::format;
 use alloc::string::String;
@@ -41,6 +40,7 @@ fn wireless_name(vendor: u16, device: u16) -> Option<&'static str> {
         (0x10EC, 0xB852) => "Realtek RTL8852BE",
         (0x10EC, 0x8852) => "Realtek RTL8852AE",
         (0x10EC, 0xC821) => "Realtek RTL8821CE",
+        (0x10EC, 0xD723) => "Realtek RTL8723DE",
         (0x14C3, 0x7961) => "MediaTek MT7921 (Wi-Fi 6)",
         (0x14C3, 0x0608) => "MediaTek MT7921K (Wi-Fi 6E)",
         (0x14C3, 0x0616) => "MediaTek MT7922 (Wi-Fi 6E)",
@@ -55,8 +55,12 @@ fn ethernet_name(vendor: u16, device: u16) -> String {
     match (vendor, device) {
         (0x8086, 0x100E) => String::from("Intel PRO/1000 MT (e1000)"),
         (0x8086, 0x100F) | (0x8086, 0x1004) => String::from("Intel PRO/1000 (e1000)"),
-        (0x10EC, 0x8168) => String::from("Realtek RTL8111/8168"),
-        (0x10EC, 0x2600) => String::from("Killer E2600 Gigabit"),
+        (0x8086, _) => format!("Intel Ethernet ({:04x})", device),
+        (0x10EC, 0x8168) | (0x10EC, 0x8161) | (0x10EC, 0x8162) => String::from("Realtek RTL8111/8168"),
+        (0x10EC, 0x8169) | (0x10EC, 0x8167) => String::from("Realtek RTL8169 Gigabit"),
+        (0x10EC, 0x8136) => String::from("Realtek RTL810xE Fast Ethernet"),
+        (0x10EC, 0x2502) | (0x10EC, 0x2600) => String::from("Killer E2500/E2600 Gigabit"),
+        (0x10EC, 0x8125) | (0x10EC, 0x3000) => String::from("Realtek RTL8125 2.5GbE"),
         (0x10EC, 0x8139) => String::from("Realtek RTL8139"),
         (0x1AF4, 0x1000) | (0x1AF4, 0x1041) => String::from("VirtIO Network"),
         _ => format!("Ethernet {:04x}:{:04x}", vendor, device),
@@ -65,20 +69,30 @@ fn ethernet_name(vendor: u16, device: u16) -> String {
 
 /// Every network adapter on the PCI bus, with whether OrbytOS can drive it.
 pub fn adapters() -> Vec<Adapter> {
-    let e1000_ready = net::e1000::is_ready();
-    let e1000_link = net::e1000::link_up();
+    // OrbytOS Web: the cloud PC's only adapter is its connection through OreoCloud.
+    #[cfg(target_arch = "wasm32")]
+    if net::is_ready() {
+        return alloc::vec![Adapter {
+            kind: AdapterKind::Ethernet,
+            name: String::from("Red de OreoCloud"),
+            pci_id: (0, 0),
+            driver: true,
+            link_up: true,
+        }];
+    }
     let mut out = Vec::new();
     for d in pci::devices() {
         if d.class_code != 0x02 {
             continue;
         }
         if let Some(name) = wireless_name(d.vendor_id, d.device_id) {
+            let driver = net::wifi::known(d.vendor_id, d.device_id);
             out.push(Adapter {
                 kind: AdapterKind::Wireless,
                 name: String::from(name),
                 pci_id: (d.vendor_id, d.device_id),
-                driver: false,
-                link_up: false,
+                driver,
+                link_up: driver && net::wifi::link_up(),
             });
         } else if d.subclass == 0x80 {
             // "Other network controller": on PCs this is almost always Wi-Fi.
@@ -90,15 +104,33 @@ pub fn adapters() -> Vec<Adapter> {
                 link_up: false,
             });
         } else {
-            let is_e1000 = d.vendor_id == 0x8086 && matches!(d.device_id, 0x100E | 0x100F | 0x1004);
+            let link = net::e1000::wired(d.vendor_id, d.device_id);
             out.push(Adapter {
                 kind: AdapterKind::Ethernet,
                 name: ethernet_name(d.vendor_id, d.device_id),
                 pci_id: (d.vendor_id, d.device_id),
-                driver: is_e1000 && e1000_ready,
-                link_up: is_e1000 && e1000_link,
+                driver: link.is_some(),
+                link_up: link == Some(true),
             });
         }
+    }
+    if net::other::is_ready() {
+        let id = net::other::ids();
+        if let Some(a) = out.iter_mut().find(|a| a.pci_id == id) {
+            a.name = String::from(net::other::chip_name());
+            a.driver = true;
+            a.link_up = net::other::link_up();
+        }
+    }
+    if orbyt_kernel::usb::net::is_ready() {
+        let id = orbyt_kernel::usb::net::ids();
+        out.insert(0, Adapter {
+            kind: AdapterKind::Ethernet,
+            name: String::from(orbyt_kernel::usb::net::kind_name()),
+            pci_id: id,
+            driver: true,
+            link_up: orbyt_kernel::usb::net::link_up(),
+        });
     }
     out
 }

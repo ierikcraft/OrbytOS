@@ -1,0 +1,27 @@
+﻿[package]
+name = "orbyt-web"
+version = "0.1.0"
+edition = "2021"
+description = "OrbytOS Web: the OrbytOS kernel and desktop built for WebAssembly (OreoCloud's cloud PCs)"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+orbyt-gfx = { path = "../orbyt-gfx" }
+orbyt-kernel = { path = "../orbyt-kernel" }
+orbyt-ui = { path = "../orbyt-ui" }
+
+# Its own workspace: the main workspace builds for UEFI, this one only for wasm32.
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

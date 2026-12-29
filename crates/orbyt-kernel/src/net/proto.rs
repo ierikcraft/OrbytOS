@@ -1,9 +1,10 @@
 use alloc::string::String;
 use alloc::vec;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::io;
-use crate::memory::SpinLock;
+use crate::memory::{SpinLock, YieldMutex};
 use crate::net::e1000;
 use crate::timer;
 
@@ -48,6 +49,9 @@ static NET_CONFIG: SpinLock<NetConfig> = SpinLock::new(NetConfig::default_nat())
 static ARP_CACHE: SpinLock<Vec<([u8; 4], [u8; 6])>> = SpinLock::new(Vec::new());
 static DNS_CACHE: SpinLock<Vec<(String, [u8; 4])>> = SpinLock::new(Vec::new());
 static IP_IDENT: SpinLock<u16> = SpinLock::new(1);
+/// Serializes protocols that poll the shared NIC receive ring (DNS, TCP and NTP)
+/// without disabling interrupts so PIT ticks, mouse/keyboard IRQs, and other threads stay responsive.
+pub static RX_TRANSACTION_LOCK: YieldMutex<()> = YieldMutex::new(());
 
 pub fn net_config() -> NetConfig {
     *NET_CONFIG.lock()
@@ -71,6 +75,11 @@ pub fn dns_ip() -> [u8; 4] {
 
 pub fn dhcp_acquired() -> bool {
     NET_CONFIG.lock().via_dhcp
+}
+
+/// The address came from another network: a new one has to be asked for.
+pub fn forget_dhcp() {
+    NET_CONFIG.lock().via_dhcp = false;
 }
 
 pub fn set_config(cfg: NetConfig) {
@@ -246,7 +255,163 @@ pub fn next_hop_for(dst_ip: [u8; 4]) -> [u8; 4] {
 /// Specifically, when returning `Some((src_eth, src_ip, proto, ip_hdr_len, total_ip_len))`,
 /// the IPv4 packet occupies `buf[14 .. 14 + total_ip_len]`.
 pub fn poll_rx_ipv4_with_mac(buf: &mut [u8]) -> Option<([u8; 6], [u8; 4], u8, usize, usize)> {
+    // Segments for an open outgoing TCP connection belong to that connection: keep them for
+    // it instead of handing them to (and having them dropped by) whoever polls the NIC.
+    for _ in 0..256 {
+        let r = read_frame(buf)?;
+        match frame_key(buf, r.2, r.3, r.4) {
+            Some(key) => match owner(key) {
+                Some(o) => stash_frame(o, buf, r.4),
+                None => return Some(r),
+            },
+            None => return Some(r),
+        }
+    }
+    None
+}
+
+/// (IP protocol, local port, who sends: address and port) of an open connection or query: an
+/// outgoing TCP connection (`tcp::TcpStream`) or a DNS query waiting for its answer. Zeros:
+/// whoever sends. A server's connections all have its port, and each its sender.
+pub type PortKey = (u8, u16, [u8; 4], u16);
+/// Keys with an owner: frames for them are kept for that owner whoever polls the NIC.
+static OPEN_PORTS: SpinLock<Vec<PortKey>> = SpinLock::new(Vec::new());
+/// Received frames waiting for the owner of their key.
+static RX_STASH: SpinLock<VecDeque<(PortKey, Vec<u8>)>> = SpinLock::new(VecDeque::new());
+/// Bound on stashed frames (~3 MiB), so a connection nobody reads cannot eat the heap.
+const RX_STASH_MAX: usize = 2048;
+
+pub fn port_register(key: PortKey) {
+    let mut ports = OPEN_PORTS.lock();
+    if !ports.contains(&key) {
+        ports.push(key);
+    }
+}
+
+pub fn port_unregister(key: PortKey) {
+    OPEN_PORTS.lock().retain(|&k| k != key);
+    RX_STASH.lock().retain(|(k, _)| *k != key);
+}
+
+fn port_open(key: PortKey) -> bool {
+    OPEN_PORTS.lock().contains(&key)
+}
+
+/// Whose a frame is: the connection with its sender, or else the port.
+fn owner(key: PortKey) -> Option<PortKey> {
+    let any = (key.0, key.1, [0; 4], 0);
+    let ports = OPEN_PORTS.lock();
+    if ports.contains(&key) {
+        Some(key)
+    } else {
+        ports.contains(&any).then_some(any)
+    }
+}
+
+pub fn tcp_port_register(port: u16) {
+    port_register((IP_PROTO_TCP, port, [0; 4], 0));
+}
+
+pub fn tcp_port_unregister(port: u16) {
+    port_unregister((IP_PROTO_TCP, port, [0; 4], 0));
+}
+
+pub fn tcp_port_open(port: u16) -> bool {
+    port_open((IP_PROTO_TCP, port, [0; 4], 0))
+}
+
+pub fn udp_port_open(port: u16) -> bool {
+    port_open((IP_PROTO_UDP, port, [0; 4], 0))
+}
+
+/// A local UDP port waiting for answers: they are kept for it whoever polls the NIC (downloads
+/// on other threads do all the time). Closed when dropped.
+pub struct UdpPort(u16);
+
+impl UdpPort {
+    pub fn open(port: u16) -> UdpPort {
+        port_register((IP_PROTO_UDP, port, [0; 4], 0));
+        UdpPort(port)
+    }
+
+    /// Next frame for the port, or one of nobody's, which the caller ignores.
+    pub fn poll(&self, buf: &mut [u8]) -> Option<([u8; 4], u8, usize, usize)> {
+        poll_rx_key(buf, (IP_PROTO_UDP, self.0, [0; 4], 0))
+    }
+}
+
+impl Drop for UdpPort {
+    fn drop(&mut self) {
+        port_unregister((IP_PROTO_UDP, self.0, [0; 4], 0));
+    }
+}
+
+/// (protocol, destination port) of a TCP or UDP frame in `buf`.
+fn frame_key(buf: &[u8], proto: u8, ihl: usize, total_len: usize) -> Option<PortKey> {
+    let min = match proto {
+        IP_PROTO_TCP => 20,
+        IP_PROTO_UDP => 8,
+        _ => return None,
+    };
+    if total_len < ihl + min {
+        return None;
+    }
+    let o = 14 + ihl;
+    let port = |i: usize| u16::from_be_bytes([buf[i], buf[i + 1]]);
+    Some((proto, port(o + 2), [buf[26], buf[27], buf[28], buf[29]], port(o)))
+}
+
+fn stash_frame(key: PortKey, buf: &[u8], total_len: usize) {
+    let mut stash = RX_STASH.lock();
+    if stash.len() >= RX_STASH_MAX {
+        stash.pop_front();
+    }
+    stash.push_back((key, buf[..14 + total_len].to_vec()));
+}
+
+/// Next frame for the owner of `key`: first the ones other pollers set aside for it, then
+/// fresh frames from the NIC (frames of other owners are set aside for them; anything else
+/// is returned as is, and the caller ignores it).
+pub fn poll_rx_key(buf: &mut [u8], key: PortKey) -> Option<([u8; 4], u8, usize, usize)> {
+    let stashed = {
+        let mut stash = RX_STASH.lock();
+        stash.iter().position(|(k, _)| *k == key).and_then(|i| stash.remove(i))
+    };
+    if let Some((_, frame)) = stashed {
+        buf[..frame.len()].copy_from_slice(&frame);
+        let ihl = ((buf[14] & 0x0F) as usize) * 4;
+        let total_len = u16::from_be_bytes([buf[16], buf[17]]) as usize;
+        let src_ip = [buf[26], buf[27], buf[28], buf[29]];
+        return Some((src_ip, key.0, ihl, total_len));
+    }
+    for _ in 0..256 {
+        let (_, src_ip, proto, ihl, total_len) = read_frame(buf)?;
+        match frame_key(buf, proto, ihl, total_len) {
+            Some(k) => match owner(k) {
+                Some(o) if o != key => stash_frame(o, buf, total_len),
+                _ => return Some((src_ip, proto, ihl, total_len)),
+            },
+            None => return Some((src_ip, proto, ihl, total_len)),
+        }
+    }
+    None
+}
+
+/// Next TCP segment for the connection on local `port` (see `poll_rx_key`).
+pub fn poll_rx_tcp(buf: &mut [u8], port: u16) -> Option<([u8; 4], u8, usize, usize)> {
+    poll_rx_key(buf, (IP_PROTO_TCP, port, [0; 4], 0))
+}
+
+static LAST_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Data is coming in these moments: whoever waits for more should look often.
+pub fn flowing() -> bool {
+    timer::uptime_ms().saturating_sub(LAST_FRAME.load(core::sync::atomic::Ordering::Relaxed)) < 50
+}
+
+fn read_frame(buf: &mut [u8]) -> Option<([u8; 6], [u8; 4], u8, usize, usize)> {
     let len = e1000::recv_frame(buf)?;
+    LAST_FRAME.store(timer::uptime_ms(), core::sync::atomic::Ordering::Relaxed);
     if len < 14 {
         return None;
     }
@@ -331,7 +496,11 @@ pub fn poll_rx_ipv4(buf: &mut [u8]) -> Option<([u8; 4], u8, usize, usize)> {
 #[inline]
 fn wait_tick() {
     if io::interrupts_enabled() {
-        unsafe { io::hlt() };
+        if crate::thread::current_id() != 0 {
+            crate::thread::yield_now();
+        } else {
+            unsafe { io::hlt() };
+        }
     } else {
         core::hint::spin_loop();
     }
@@ -593,6 +762,22 @@ fn parse_dns_a_response(msg: &[u8], expected_id: u16) -> Option<[u8; 4]> {
 
 /// Resolve a hostname (or IPv4 literal) to an IPv4 address using the configured DNS server.
 pub fn dns_resolve(domain: &str) -> Result<[u8; 4], &'static str> {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(ip) = parse_ipv4(domain) {
+        return Ok(ip);
+    } else {
+        return crate::web::dns_resolve(domain.trim().trim_end_matches('.'));
+    }
+    // Just started: whoever asks from a thread waits for the router to give an address.
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::thread::is_worker_thread() {
+        let t0 = timer::uptime_ms();
+        while crate::boot_tasks::running(crate::boot_tasks::NETWORK) && timer::uptime_ms() < t0 + 10_000 {
+            crate::thread::sleep_ms(20);
+        }
+    }
+    // No global receive lock: the query's UDP port is registered, so its answer is kept
+    // for it even while downloads on other threads poll the NIC.
     let host = domain.trim().trim_end_matches('.');
     if host.is_empty() {
         return Err("DNS: dominio vacío");
@@ -614,8 +799,49 @@ pub fn dns_resolve(domain: &str) -> Result<[u8; 4], &'static str> {
     if !e1000::is_ready() {
         return Err("DNS: interfaz de red no inicializada");
     }
+    // Without a cable or a network there is nobody to ask: do not make anybody wait.
+    if !e1000::link_up() {
+        return Err("Sin conexión a Internet");
+    }
 
-    let primary_dns = dns_ip();
+    // A page's resources often share a host: one thread asks, the others wait for its
+    // answer instead of sending the same query each.
+    let owner = {
+        let mut inflight = DNS_INFLIGHT.lock();
+        if inflight.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            false
+        } else {
+            inflight.push(String::from(host));
+            true
+        }
+    };
+    if !owner {
+        let deadline = timer::uptime_ms() + 12_000;
+        while timer::uptime_ms() < deadline {
+            if let Some((_, ip)) = DNS_CACHE.lock().iter().find(|(d, _)| d.eq_ignore_ascii_case(host)).cloned() {
+                return Ok(ip);
+            }
+            if !DNS_INFLIGHT.lock().iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                break;
+            }
+            wait_tick();
+        }
+        if let Some((_, ip)) = DNS_CACHE.lock().iter().find(|(d, _)| d.eq_ignore_ascii_case(host)).cloned() {
+            return Ok(ip);
+        }
+        return Err("DNS: sin respuesta (timeout)");
+    }
+    let r = dns_resolve_owned(host);
+    DNS_INFLIGHT.lock().retain(|h| !h.eq_ignore_ascii_case(host));
+    r
+}
+
+/// Hosts being resolved right now (see `dns_resolve`).
+static DNS_INFLIGHT: SpinLock<Vec<String>> = SpinLock::new(Vec::new());
+
+fn dns_resolve_owned(host: &str) -> Result<[u8; 4], &'static str> {
+    let cfg = net_config();
+    let primary_dns = cfg.dns;
 
     // Encode DNS query packet
     let tx_id: u16 = 0x4F00 ^ ((timer::ticks() as u16) & 0x00FF);
@@ -638,34 +864,62 @@ pub fn dns_resolve(domain: &str) -> Result<[u8; 4], &'static str> {
     query.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
     query.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
 
-    let src_port: u16 = 50000 + ((timer::ticks() as u16) & 0x0FFF);
+    let mut src_port: u16 = 50000 + (crate::random::u16() & 0x0FFF);
+    while port_open((IP_PROTO_UDP, src_port, [0; 4], 0)) {
+        src_port = 50000 + (crate::random::u16() & 0x0FFF);
+    }
+    port_register((IP_PROTO_UDP, src_port, [0; 4], 0));
+    let result = dns_query(host, &query, tx_id, src_port, primary_dns, cfg.gateway);
+    port_unregister((IP_PROTO_UDP, src_port, [0; 4], 0));
+    result
+}
+
+fn dns_query(host: &str, query: &[u8], tx_id: u16, src_port: u16, primary_dns: [u8; 4], gateway: [u8; 4]) -> Result<[u8; 4], &'static str> {
     let mut rx_buf = vec![0u8; 2048];
 
-    for attempt in 0..2 {
-        let dns_target = if attempt == 1 && primary_dns != [1, 1, 1, 1] {
-            [1, 1, 1, 1]
-        } else {
-            primary_dns
-        };
-        let _ = arp_resolve(next_hop_for(dns_target));
-        if !send_udp(dns_target, src_port, 53, &query) {
+    // Try the DHCP-provided resolver, the local gateway (many routers proxy DNS),
+    // then public resolvers. Keep the list unique to avoid spending time repeating
+    // a resolver that DHCP already supplied.
+    let mut resolvers = Vec::from([primary_dns, gateway, [1, 1, 1, 1], [8, 8, 8, 8]]);
+    resolvers.dedup();
+    // Who did not answer: the next ones usually go through the same router.
+    let mut silent: Option<[u8; 4]> = None;
+    for dns_target in resolvers {
+        let hop = next_hop_for(dns_target);
+        if silent == Some(hop) {
             continue;
         }
-        let deadline = timer::uptime_ms() + 1500;
+        crate::serial_println!("[DNS] consultando {} para {}", format_ip(dns_target), host);
+        if arp_resolve(hop).is_none() {
+            crate::serial_println!("[DNS] no se resolvió ARP para {}", format_ip(dns_target));
+            silent = Some(hop);
+            continue;
+        }
+        if !send_udp(dns_target, src_port, 53, query) {
+            crate::serial_println!("[DNS] no se pudo enviar la consulta a {}", format_ip(dns_target));
+            continue;
+        }
+        let deadline = timer::uptime_ms() + 2500;
         while timer::uptime_ms() < deadline {
-            while let Some((_src_ip, proto, ihl, total_len)) = poll_rx_ipv4(&mut rx_buf) {
-                if proto == IP_PROTO_UDP && total_len >= ihl + 8 {
+            while let Some((src_ip, proto, ihl, total_len)) = poll_rx_key(&mut rx_buf, (IP_PROTO_UDP, src_port, [0; 4], 0)) {
+                if src_ip == dns_target && proto == IP_PROTO_UDP && total_len >= ihl + 8 {
                     let udp = &rx_buf[14 + ihl..14 + total_len];
                     let sport = u16::from_be_bytes([udp[0], udp[1]]);
                     let dport = u16::from_be_bytes([udp[2], udp[3]]);
                     let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
                     if sport == 53 && dport == src_port && ulen >= 8 && ulen <= udp.len() {
                         if let Some(ip) = parse_dns_a_response(&udp[8..ulen], tx_id) {
-                            let mut cache = DNS_CACHE.lock();
-                            if cache.len() >= 32 {
-                                cache.remove(0);
+                            let name = String::from(host);
+                            {
+                                let mut cache = DNS_CACHE.lock();
+                                if !cache.iter().any(|(d, _)| d.eq_ignore_ascii_case(host)) {
+                                    if cache.len() >= 64 {
+                                        cache.remove(0);
+                                    }
+                                    cache.push((name, ip));
+                                }
                             }
-                            cache.push((String::from(host), ip));
+                            crate::serial_println!("[DNS] {} -> {} via {}", host, format_ip(ip), format_ip(dns_target));
                             return Ok(ip);
                         }
                     }
@@ -675,5 +929,6 @@ pub fn dns_resolve(domain: &str) -> Result<[u8; 4], &'static str> {
         }
     }
 
+    crate::serial_println!("[DNS] sin respuesta para {}", host);
     Err("DNS: sin respuesta (timeout)")
 }

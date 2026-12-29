@@ -46,18 +46,18 @@ pub fn tr(lang: Language, es: &'static str, en: &'static str, ca: &'static str) 
     }
 }
 
-pub fn adjust_datetime(mut dt: DateTime, tz_offset_hours: i8) -> DateTime {
-    let total_h = dt.hour as i32 + tz_offset_hours as i32;
-    if total_h < 0 {
-        dt.hour = (total_h + 24) as u8;
-        dt.weekday = if dt.weekday <= 1 { 7 } else { dt.weekday - 1 };
-    } else if total_h >= 24 {
-        dt.hour = (total_h - 24) as u8;
-        dt.weekday = if dt.weekday >= 7 { 1 } else { dt.weekday + 1 };
-    } else {
-        dt.hour = total_h as u8;
+pub fn adjust_datetime(dt: DateTime, tz_offset_hours: i8) -> DateTime {
+    if tz_offset_hours == 0 {
+        return dt;
     }
-    dt
+    let ts = orbyt_kernel::rtc::datetime_to_unix(dt);
+    orbyt_kernel::rtc::unix_to_datetime(ts + (tz_offset_hours as i64) * 3600)
+}
+
+/// Puts today's date on the Calendar icon (Dock, Launchpad, Spotlight…).
+pub fn update_calendar_icon(lang: Language, tz_offset_hours: i8) {
+    let dt = adjust_datetime(orbyt_kernel::rtc::read_datetime(), tz_offset_hours);
+    orbyt_gfx::icons::set_calendar_date(dt.month, dt.day, lang as u8);
 }
 
 pub fn weekday_short(weekday: u8, lang: Language) -> &'static str {
@@ -213,7 +213,19 @@ pub fn format_time(hour24: u8, minute: u8, clock_24h: bool) -> String {
 
 pub fn format_clock(dt: DateTime, lang: Language, clock_24h: bool, tz_offset_hours: i8) -> String {
     let adj = adjust_datetime(dt, tz_offset_hours);
-    let time_s = format_time(adj.hour, adj.minute, clock_24h);
+    let mut time_s = format_time(adj.hour, adj.minute, clock_24h);
+    // Ajustes → Fecha y hora: segundos y fecha en la barra de menús.
+    let extra = crate::prefs::a11y();
+    if extra.show_seconds {
+        let secs = format!(":{:02}", adj.second % 60);
+        match time_s.find(' ') {
+            Some(sp) => time_s.insert_str(sp, &secs),
+            None => time_s.push_str(&secs),
+        }
+    }
+    if !extra.show_date {
+        return time_s;
+    }
     format!(
         "{} {} {}  {}",
         weekday_short(adj.weekday, lang),

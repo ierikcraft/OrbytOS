@@ -6,3 +6,5 @@ edition = "2021"
 [dependencies]
 orbyt-gfx = { path = "../orbyt-gfx" }
 orbyt-kernel = { path = "../orbyt-kernel" }
+soli = { path = "../soli" }
+wsoli = { path = "../wsoli" }

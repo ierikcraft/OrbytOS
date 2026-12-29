@@ -1,4 +1,13 @@
-use core::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+/// Diagnostics: bytes from the PS/2 mouse port, and moves injected by USB/I2C mice.
+static AUX_BYTES: AtomicU64 = AtomicU64::new(0);
+static INJECTED: AtomicU64 = AtomicU64::new(0);
+
+/// (PS/2 mouse bytes, USB/I2C mouse reports) since boot.
+pub fn mouse_stats() -> (u64, u64) {
+    (AUX_BYTES.load(Ordering::Relaxed), INJECTED.load(Ordering::Relaxed))
+}
 
 use crate::io::{inb, outb};
 
@@ -218,6 +227,18 @@ unsafe fn send_mouse_cmd(cmd: u8) -> Option<u8> {
     read_data_timeout()
 }
 
+/// OrbytOS Web: no 8042 controller; only the screen size for the pointer.
+pub fn init_virtual(screen_w: usize, screen_h: usize) {
+    let w = (screen_w as i32).max(1);
+    let h = (screen_h as i32).max(1);
+    SCREEN_W.store(w, Ordering::Relaxed);
+    SCREEN_H.store(h, Ordering::Relaxed);
+    unsafe {
+        CUR_MOUSE_X = w / 2;
+        CUR_MOUSE_Y = h / 2;
+    }
+}
+
 pub unsafe fn init(screen_w: usize, screen_h: usize) {
     let w = (screen_w as i32).max(1);
     let h = (screen_h as i32).max(1);
@@ -255,14 +276,128 @@ pub unsafe fn init(screen_w: usize, screen_h: usize) {
     let _ = read_data_timeout();
 
     // 5. Reset PS/2 mouse (0xFF), set defaults (0xF6), negotiate IntelliMouse wheel, enable (0xF4)
-    send_cmd(0xD4);
-    send_data(0xFF);
-    for _ in 0..3 {
-        let _ = read_data_timeout();
+    // A touchpad may need most of a second for its own check before it says AA 00; nobody
+    // there says nothing, or FE.
+    if send_mouse_cmd(0xFF) == Some(0xFA) {
+        for _ in 0..12 {
+            if read_data_timeout() == Some(0xAA) {
+                let _ = read_data_timeout();
+                break;
+            }
+        }
+        flush_output();
+        start_pointer();
+    } else {
+        flush_output();
+        start_mouse();
     }
-    flush_output();
+}
 
-    let _ = send_mouse_cmd(0xF6);
+/// The line to a touchpad, for `ps2pad`.
+struct Aux;
+
+impl crate::ps2pad::Port for Aux {
+    fn write(&mut self, b: u8) -> bool {
+        // FE: say it again.
+        (0..3).any(|_| unsafe { send_mouse_cmd(b) } == Some(0xFA))
+    }
+
+    fn read(&mut self) -> Option<u8> {
+        unsafe { read_data_timeout() }
+    }
+}
+
+/// The touchpad, if it is one of those that tell where the fingers are.
+#[cfg(not(target_arch = "wasm32"))]
+static PAD: crate::memory::SpinLock<Option<crate::ps2pad::Device>> = crate::memory::SpinLock::new(None);
+static HAS_PAD: AtomicBool = AtomicBool::new(false);
+/// The same pad also talks over I2C, and does so better.
+static REPLACED: AtomicBool = AtomicBool::new(false);
+
+/// A touchpad of this laptop works over I2C: what it says here too would count twice.
+pub fn pad_replaced() {
+    REPLACED.store(true, Ordering::Relaxed);
+}
+
+/// The pointer that has just been reset: as a touchpad if it is one, or else as a mouse.
+unsafe fn start_pointer() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::guard::level() == 0 {
+        let d = crate::ps2pad::Device::find(&mut Aux);
+        flush_output();
+        HAS_PAD.store(d.is_some(), Ordering::Relaxed);
+        if let Some(d) = &d {
+            crate::serial_println!("[OK] Touchpad PS/2 {} ({:06x})", d.name, d.version);
+        }
+        let found = d.is_some();
+        *PAD.lock() = d;
+        if found {
+            crate::timer::set_tick_hook(tick_pad);
+            return;
+        }
+    }
+    start_mouse();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn tick_pad() {
+    with_pad(|d, out| d.tick(crate::timer::uptime_ms(), out));
+}
+
+/// Runs something on the pad, and moves the pointer after letting go of it: whoever moves the
+/// pointer takes another lock, in which the pad may be being set up.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_pad(f: impl FnOnce(&mut crate::ps2pad::Device, &mut dyn FnMut(crate::touchpad::Out))) {
+    let mut outs = [crate::touchpad::Out::default(); 4];
+    let mut n = 0;
+    if let Some(d) = PAD.lock().as_mut() {
+        f(d, &mut |o| {
+            if let Some(at) = outs.get_mut(n) {
+                *at = o;
+                n += 1;
+            }
+        });
+    }
+    outs[..n].iter().copied().for_each(from_pad);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn from_pad(o: crate::touchpad::Out) {
+    if !REPLACED.load(Ordering::Relaxed) {
+        inject_pointer(o.dx, o.dy, o.buttons, o.scroll, o.scroll_x);
+    }
+}
+
+/// A byte of the touchpad.
+#[cfg(not(target_arch = "wasm32"))]
+fn handle_pad_byte(b: u8) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    /// It restarted by itself: AA 00.
+    static AA: AtomicBool = AtomicBool::new(false);
+    let now = crate::timer::uptime_ms();
+    let quiet = now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) > 100;
+    with_pad(|d, out| {
+        if quiet {
+            d.restart();
+        }
+        // Checking itself takes it longer than that.
+        let first = quiet && d.at_start();
+        let aa = AA.swap(b == 0xAA && first, Ordering::Relaxed);
+        d.byte(now, b, out);
+        // The AA was no start of a packet: it has been thrown away.
+        if aa && b == 0 {
+            MOUSE_CAME.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Sets up a PS/2 mouse that has just been reset: wheel, and start sending.
+unsafe fn start_mouse() {
+    // Nobody there. One plugged in later says AA 00.
+    if send_mouse_cmd(0xF6).is_none() && send_mouse_cmd(0xF6).is_none() {
+        crate::serial_println!("[INFO] Sin raton PS/2");
+        return;
+    }
 
     for &rate in &[200u8, 100, 80] {
         let _ = send_mouse_cmd(0xF3);
@@ -326,7 +461,42 @@ pub fn pop_key() -> Option<KeyEvent> {
     Some(ev)
 }
 
-fn push_mouse_locked(ev: MouseEvent) {
+// ── Pointer options (Ajustes → Ratón y Teclado / Accesibilidad) ──
+static MOUSE_SPEED_PCT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(100);
+static MOUSE_SWAP_BUTTONS: AtomicBool = AtomicBool::new(false);
+static MOUSE_NATURAL_SCROLL: AtomicBool = AtomicBool::new(false);
+static MOUSE_REM_X: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+static MOUSE_REM_Y: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// Pointer speed (percent of the raw relative motion, 25–300), left/right button swap and
+/// natural (inverted) wheel scrolling. Absolute pointers (VirtualBox integration) keep their
+/// position; only relative mice are scaled.
+pub fn set_mouse_options(speed_pct: i32, swap_buttons: bool, natural_scroll: bool) {
+    MOUSE_SPEED_PCT.store(speed_pct.clamp(25, 300), Ordering::Relaxed);
+    MOUSE_SWAP_BUTTONS.store(swap_buttons, Ordering::Relaxed);
+    MOUSE_NATURAL_SCROLL.store(natural_scroll, Ordering::Relaxed);
+}
+
+/// Scales a relative motion by the pointer speed, keeping the sub-pixel remainder.
+fn scale_motion(d: i32, rem: &core::sync::atomic::AtomicI32) -> i32 {
+    let pct = MOUSE_SPEED_PCT.load(Ordering::Relaxed);
+    if pct == 100 || d == 0 {
+        return d;
+    }
+    let total = d * pct + rem.load(Ordering::Relaxed);
+    let out = total / 100;
+    rem.store(total - out * 100, Ordering::Relaxed);
+    out
+}
+
+fn push_mouse_locked(mut ev: MouseEvent) {
+    if MOUSE_SWAP_BUTTONS.load(Ordering::Relaxed) {
+        core::mem::swap(&mut ev.left, &mut ev.right);
+    }
+    if MOUSE_NATURAL_SCROLL.load(Ordering::Relaxed) {
+        ev.scroll = -ev.scroll;
+        ev.scroll_x = -ev.scroll_x;
+    }
     let head = MOUSE_HEAD.load(Ordering::Relaxed);
     let next = (head + 1) % MOUSE_CAP;
     if next == MOUSE_TAIL.load(Ordering::Acquire) {
@@ -336,9 +506,19 @@ fn push_mouse_locked(ev: MouseEvent) {
     MOUSE_HEAD.store(next, Ordering::Release);
 }
 
+/// A PS/2 mouse said AA 00: it has just been plugged in, or it restarted by itself.
+static MOUSE_CAME: AtomicBool = AtomicBool::new(false);
+
 pub fn pop_mouse() -> Option<MouseEvent> {
     {
         let _guard = PS2_LOCK.lock();
+        if MOUSE_CAME.swap(false, Ordering::Relaxed) {
+            unsafe {
+                flush_output();
+                start_pointer();
+                MOUSE_IDX = 0;
+            }
+        }
         let tail = MOUSE_TAIL.load(Ordering::Relaxed);
         if tail != MOUSE_HEAD.load(Ordering::Acquire) {
             let ev = unsafe { MOUSE_RING[tail] };
@@ -352,8 +532,8 @@ pub fn pop_mouse() -> Option<MouseEvent> {
     if let Some((ax, ay)) = crate::vbox_mouse::poll_absolute(w, h) {
         let _guard = PS2_LOCK.lock();
         unsafe {
-            CUR_MOUSE_X = ax.clamp(0, w - 1);
-            CUR_MOUSE_Y = ay.clamp(0, h - 1);
+            CUR_MOUSE_X = ax.clamp(0, (w - 1).max(0));
+            CUR_MOUSE_Y = ay.clamp(0, (h - 1).max(0));
             let buttons = LAST_BUTTONS;
             return Some(MouseEvent {
                 x: CUR_MOUSE_X,
@@ -377,8 +557,8 @@ pub fn tick_poll_absolute() {
     if let Some((ax, ay)) = crate::vbox_mouse::poll_absolute(w, h) {
         let _guard = PS2_LOCK.lock();
         unsafe {
-            CUR_MOUSE_X = ax.clamp(0, w - 1);
-            CUR_MOUSE_Y = ay.clamp(0, h - 1);
+            CUR_MOUSE_X = ax.clamp(0, (w - 1).max(0));
+            CUR_MOUSE_Y = ay.clamp(0, (h - 1).max(0));
             let buttons = LAST_BUTTONS;
             push_mouse_locked(MouseEvent {
                 x: CUR_MOUSE_X,
@@ -668,6 +848,7 @@ unsafe fn drain_8042() {
         }
         let data = inb(0x60);
         if (status & 0x20) != 0 {
+            AUX_BYTES.fetch_add(1, Ordering::Relaxed);
             handle_mouse_byte(data);
         } else {
             handle_keyboard_byte(data);
@@ -688,12 +869,53 @@ pub fn inject_set1(bytes: &[u8]) {
 /// Relative pointer motion from another mouse (USB). `dy` grows downwards; `wheel` is
 /// positive when scrolling up (USB HID convention).
 pub fn inject_mouse(dx: i32, dy: i32, buttons: u8, wheel: i32) {
+    let (dx, dy) = faster(dx, dy);
+    inject_pointer(dx, dy, buttons, -wheel, 0);
+}
+
+/// Slow motion of a mouse is taken as it is; fast motion goes further, up to twice as far, as
+/// in the other systems. The speed is measured over 8 ms, whatever the rate of the mouse.
+pub fn faster(dx: i32, dy: i32) -> (i32, i32) {
+    static STATE: crate::memory::SpinLock<Speed> = crate::memory::SpinLock::new(Speed { since: 0, far: 0, gain: 256, rest: (0, 0) });
+    STATE.lock().apply(crate::timer::uptime_ms(), dx, dy)
+}
+
+struct Speed {
+    since: u64,
+    far: i32,
+    /// In 1/256.
+    gain: i32,
+    rest: (i32, i32),
+}
+
+impl Speed {
+    fn apply(&mut self, now: u64, dx: i32, dy: i32) -> (i32, i32) {
+        let t = now.saturating_sub(self.since);
+        if t > 60 {
+            (self.since, self.far, self.gain, self.rest) = (now, 0, 256, (0, 0));
+        } else if t >= 8 {
+            // From 1 step per ms up to 5.
+            let v = self.far.saturating_mul(256) / t as i32;
+            self.gain = 256 + ((v - 256) / 4).clamp(0, 256);
+            (self.since, self.far) = (now, 0);
+        }
+        self.far = self.far.saturating_add(dx.abs().max(dy.abs()));
+        let (x, y) = (dx * self.gain + self.rest.0, dy * self.gain + self.rest.1);
+        let out = (x / 256, y / 256);
+        self.rest = (x - out.0 * 256, y - out.1 * 256);
+        out
+    }
+}
+
+/// The same with both scrolling directions: positive is down, and to the right.
+pub fn inject_pointer(dx: i32, dy: i32, buttons: u8, scroll: i32, scroll_x: i32) {
+    INJECTED.fetch_add(1, Ordering::Relaxed);
     let w = SCREEN_W.load(Ordering::Relaxed).max(1);
     let h = SCREEN_H.load(Ordering::Relaxed).max(1);
     let _guard = PS2_LOCK.lock();
     unsafe {
-        CUR_MOUSE_X = (CUR_MOUSE_X + dx).clamp(0, w - 1);
-        CUR_MOUSE_Y = (CUR_MOUSE_Y + dy).clamp(0, h - 1);
+        CUR_MOUSE_X = (CUR_MOUSE_X + scale_motion(dx, &MOUSE_REM_X)).clamp(0, (w - 1).max(0));
+        CUR_MOUSE_Y = (CUR_MOUSE_Y + scale_motion(dy, &MOUSE_REM_Y)).clamp(0, (h - 1).max(0));
         LAST_BUTTONS = buttons & 0x07;
         push_mouse_locked(MouseEvent {
             x: CUR_MOUSE_X,
@@ -701,9 +923,59 @@ pub fn inject_mouse(dx: i32, dy: i32, buttons: u8, wheel: i32) {
             left: buttons & 1 != 0,
             right: buttons & 2 != 0,
             middle: buttons & 4 != 0,
-            scroll: -wheel,
-            scroll_x: 0,
+            scroll,
+            scroll_x,
         });
+    }
+}
+
+pub fn screen_size() -> (i32, i32) {
+    (SCREEN_W.load(Ordering::Relaxed).max(1), SCREEN_H.load(Ordering::Relaxed).max(1))
+}
+
+/// Absolute pointer position from a tablet-like source (OrbytOS Web: the browser's mouse).
+/// `scroll` is positive when scrolling down, `scroll_x` positive to the right.
+pub fn inject_mouse_abs(x: i32, y: i32, buttons: u8, scroll: i32, scroll_x: i32) {
+    INJECTED.fetch_add(1, Ordering::Relaxed);
+    let w = SCREEN_W.load(Ordering::Relaxed).max(1);
+    let h = SCREEN_H.load(Ordering::Relaxed).max(1);
+    let _guard = PS2_LOCK.lock();
+    unsafe {
+        CUR_MOUSE_X = x.clamp(0, (w - 1).max(0));
+        CUR_MOUSE_Y = y.clamp(0, (h - 1).max(0));
+        LAST_BUTTONS = buttons & 0x07;
+        push_mouse_locked(MouseEvent {
+            x: CUR_MOUSE_X,
+            y: CUR_MOUSE_Y,
+            left: buttons & 1 != 0,
+            right: buttons & 2 != 0,
+            middle: buttons & 4 != 0,
+            scroll,
+            scroll_x,
+        });
+    }
+}
+
+/// Buttons currently held (bit 0 left, 1 right, 2 middle).
+pub fn mouse_buttons() -> u8 {
+    unsafe { LAST_BUTTONS & 0x07 }
+}
+
+/// Last special key without a use.
+static UNKNOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+pub fn take_unknown() -> Option<u8> {
+    Some(UNKNOWN.swap(0, Ordering::Relaxed)).filter(|&c| c != 0)
+}
+
+/// Takes what the keyboard and the touchpad have left, on machines whose interrupts do not come.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn poll() {
+    static HAS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    match HAS.load(Ordering::Relaxed) {
+        0 => HAS.store(if unsafe { inb(0x64) } == 0xFF { 2 } else { 1 }, Ordering::Relaxed),
+        1 => unsafe { drain_8042() },
+        _ => {}
     }
 }
 
@@ -775,6 +1047,30 @@ fn handle_keyboard_byte(sc: u8) {
         let alt = ALT_DOWN;
         let altgr = ALTGR_DOWN || (ctrl && alt);
 
+        if ext {
+            use crate::laptop::Special;
+            let acer = matches!(code, 0x4E | 0x6F) && crate::acpi::info().oem.starts_with(b"ACR");
+            let special = match code {
+                0x20 => Some(Special::Mute),
+                0x2E => Some(Special::VolumeDown),
+                0x30 => Some(Special::VolumeUp),
+                0x5E => Some(Special::Power),
+                0x4E if acer => Some(Special::BrightnessUp),
+                0x6F if acer => Some(Special::BrightnessDown),
+                _ => None,
+            };
+            if let Some(s) = special {
+                if pressed {
+                    crate::laptop::press(s);
+                }
+                return;
+            }
+            let known = [0x48, 0x50, 0x4B, 0x4D, 0x47, 0x4F, 0x49, 0x51, 0x52, 0x53, 0x1C, 0x35, 0x37, 0x46, 0x5B, 0x5C, 0x5D, 0x2A, 0x36];
+            if pressed && !known.contains(&code) {
+                UNKNOWN.store(code, Ordering::Relaxed);
+            }
+        }
+
         let key = if ext {
             match code {
                 0x48 => Some(KeyCode::Up),
@@ -817,6 +1113,18 @@ fn handle_keyboard_byte(sc: u8) {
             }
         };
 
+        // AltGr arrives as Ctrl+Alt on many keyboards (and from Windows hosts). When it
+        // produced a character of its own (@, #, €, …), that is typed text, not a shortcut:
+        // report it without Ctrl/Alt so text fields (passwords!) do not drop it.
+        let (ctrl, alt) = match key {
+            Some(KeyCode::Char(c))
+                if !ext && altgr && map_set1_char(code, shift, CAPS_LOCK, false) != Some(c) =>
+            {
+                (false, false)
+            }
+            _ => (ctrl, alt),
+        };
+
         if let Some(k) = key {
             push_key(KeyEvent {
                 code: k,
@@ -834,6 +1142,10 @@ pub fn on_irq12_mouse() {
 }
 
 fn handle_mouse_byte(b: u8) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if HAS_PAD.load(Ordering::Relaxed) {
+        return handle_pad_byte(b);
+    }
     unsafe {
         let now = crate::timer::ticks();
         if MOUSE_IDX != 0 && now.saturating_sub(LAST_MOUSE_TICK) > 25 {
@@ -850,6 +1162,9 @@ fn handle_mouse_byte(b: u8) {
         }
         MOUSE_PKT[MOUSE_IDX] = b;
         MOUSE_IDX += 1;
+        if MOUSE_IDX == 2 && MOUSE_PKT[0] == 0xAA && b == 0 {
+            MOUSE_CAME.store(true, Ordering::Relaxed);
+        }
         if MOUSE_IDX < MOUSE_PKT_LEN {
             return;
         }
@@ -914,13 +1229,14 @@ fn handle_mouse_byte(b: u8) {
         let max_y = h - 1;
 
         let abs_pos = crate::vbox_mouse::poll_absolute(w, h);
+        (dx, dy) = faster(dx, dy);
         let _guard = PS2_LOCK.lock();
         if let Some((ax, ay)) = abs_pos {
-            CUR_MOUSE_X = ax.clamp(0, max_x);
-            CUR_MOUSE_Y = ay.clamp(0, max_y);
+            CUR_MOUSE_X = ax.clamp(0, (max_x).max(0));
+            CUR_MOUSE_Y = ay.clamp(0, (max_y).max(0));
         } else {
-            CUR_MOUSE_X = (CUR_MOUSE_X + dx).clamp(0, max_x);
-            CUR_MOUSE_Y = (CUR_MOUSE_Y - dy).clamp(0, max_y);
+            CUR_MOUSE_X = (CUR_MOUSE_X + scale_motion(dx, &MOUSE_REM_X)).clamp(0, (max_x).max(0));
+            CUR_MOUSE_Y = (CUR_MOUSE_Y - scale_motion(dy, &MOUSE_REM_Y)).clamp(0, (max_y).max(0));
         }
         LAST_BUTTONS = b0 & 0x07;
 

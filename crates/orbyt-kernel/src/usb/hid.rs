@@ -1,6 +1,7 @@
-//! USB HID keyboards and mice (boot protocol).
+//! USB HID keyboards, mice, tablets and touch screens.
 //!
-//! The device is switched to the boot protocol (fixed 8-byte keyboard reports, 3-4 byte
+//! Mice are read with their own report descriptor when it makes sense; otherwise, and for
+//! keyboards, the device is switched to the boot protocol (fixed 8-byte keyboard reports, 3-4 byte
 //! mouse reports), one interrupt-IN transfer is kept queued and every report is turned
 //! into the same input events as the PS/2 devices: keyboard usages become PS/2 set-1
 //! scancodes (so keyboard layouts, Shift/Caps/AltGr all work the same), mouse reports
@@ -9,7 +10,9 @@
 
 use alloc::vec::Vec;
 
-use super::xhci::{DmaBuf, UsbDevice, Xhci};
+use super::xhci::{DmaBuf, Event, UsbDevice, Xhci};
+use crate::hid_keys::{KeyLayout, MediaLayout};
+use crate::i2c_hid::Pointer;
 use crate::{ps2, serial_println, timer};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,68 +21,91 @@ pub enum Kind {
     Mouse,
 }
 
-pub struct HidDev {
-    pub hc: usize,
-    pub dev: UsbDevice,
-    pub kind: Kind,
+/// One keyboard or mouse. A device can hold several: a wireless receiver is usually both.
+struct Unit {
+    kind: Kind,
     dci: u8,
-    mps: u16,
+    /// Room for the reports asked for, `stride` bytes each, and the order for each one.
     buf: DmaBuf,
-    trb: u64,
+    stride: usize,
+    asked: [u64; DEPTH],
+    errors: u8,
+    /// How to read a mouse's own reports; without it they are the fixed ones (boot protocol).
+    layout: Option<Pointer>,
+    /// Bytes to ask for.
+    size: usize,
+    keys: Keys,
+    /// How to read a keyboard without the fixed reports.
+    map: Option<KeyLayout>,
+    /// Its volume and brightness keys.
+    media: Option<MediaLayout>,
+}
+
+/// Reports asked for in advance. With only one, a mouse that moves while nobody looks loses the
+/// motion, and the pointer feels heavy.
+const DEPTH: usize = 8;
+
+/// A keyboard: turns its fixed reports into key presses.
+#[derive(Default)]
+pub(crate) struct Keys {
     prev: [u8; 8],
     /// Key being auto-repeated: (usage, next repeat time).
     repeat: Option<(u8, u64)>,
 }
 
-/// Interface of a boot keyboard or mouse found in a configuration descriptor.
-pub struct BootIf {
+pub struct HidDev {
+    pub hc: usize,
+    pub dev: UsbDevice,
+    units: Vec<Unit>,
+}
+
+/// A HID interface found in a configuration descriptor.
+pub struct HidIf {
     pub iface: u8,
-    pub kind: Kind,
+    /// Kind it declares, if it has a boot protocol.
+    pub boot: Option<Kind>,
     pub ep_addr: u8,
     pub mps: u16,
     pub interval: u8,
+    /// Length of its report descriptor.
+    pub report_len: u16,
 }
 
-/// Finds the first boot-protocol keyboard or mouse interface and its interrupt-IN endpoint.
-pub fn parse(config: &[u8]) -> Option<BootIf> {
-    let mut i = 0;
-    let mut cur: Option<(u8, Kind)> = None;
-    while i + 2 <= config.len() {
-        let len = config[i] as usize;
-        if len < 2 || i + len > config.len() {
-            break;
-        }
-        let d = &config[i..i + len];
+/// Every HID interface with an interrupt-IN endpoint.
+pub fn parse(config: &[u8]) -> Vec<HidIf> {
+    let mut out: Vec<HidIf> = Vec::new();
+    let mut cur: Option<(u8, Option<Kind>, u16)> = None;
+    for d in super::descriptors(config) {
         match d[1] {
-            4 if len >= 9 => {
-                cur = match (d[5], d[6], d[7]) {
-                    (3, 1, 1) => Some((d[2], Kind::Keyboard)),
-                    (3, 1, 2) => Some((d[2], Kind::Mouse)),
-                    _ => None,
-                };
+            4 if d.len() >= 9 => {
+                cur = (d[5] == 3 && d[3] == 0).then(|| {
+                    let boot = match (d[6], d[7]) {
+                        (1, 1) => Some(Kind::Keyboard),
+                        (1, 2) => Some(Kind::Mouse),
+                        _ => None,
+                    };
+                    (d[2], boot, 0)
+                });
             }
-            5 if len >= 7 => {
-                if let Some((iface, kind)) = cur {
-                    if d[2] & 0x80 != 0 && d[3] & 3 == 3 {
-                        return Some(BootIf {
-                            iface,
-                            kind,
-                            ep_addr: d[2],
-                            mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF,
-                            interval: d[6],
-                        });
-                    }
+            0x21 if d.len() >= 9 => {
+                if let Some(c) = cur.as_mut() {
+                    c.2 = u16::from_le_bytes([d[7], d[8]]);
+                }
+            }
+            5 if d.len() >= 7 && d[2] & 0x80 != 0 && d[3] & 3 == 3 => {
+                if let Some((iface, boot, report_len)) = cur.take() {
+                    let mps = u16::from_le_bytes([d[4], d[5]]) & 0x7FF;
+                    out.push(HidIf { iface, boot, ep_addr: d[2], mps, interval: d[6], report_len });
                 }
             }
             _ => {}
         }
-        i += len;
     }
-    None
+    out
 }
 
 /// xHCI endpoint interval (period = 2^n × 125 µs) from bInterval and the port speed.
-fn xhci_interval(speed: u8, b_interval: u8) -> u8 {
+pub fn xhci_interval(speed: u8, b_interval: u8) -> u8 {
     match speed {
         // full / low speed: bInterval in 1 ms frames
         1 | 2 => {
@@ -91,63 +117,170 @@ fn xhci_interval(speed: u8, b_interval: u8) -> u8 {
     }
 }
 
-pub fn start(hc: &mut Xhci, h: usize, mut dev: UsbDevice, b: BootIf) -> Result<HidDev, (UsbDevice, &'static str)> {
+pub fn start(hc: &mut Xhci, h: usize, mut dev: UsbDevice, ifs: Vec<HidIf>) -> Result<HidDev, (UsbDevice, &'static str)> {
     let cfg = dev.config.get(5).copied().unwrap_or(1);
     if let Err(e) = hc.control_out(&mut dev, 0x00, 0x09, cfg as u16, 0, &[]) {
         return Err((dev, e));
     }
-    // SET_PROTOCOL(boot) and SET_IDLE(0); some devices stall these harmlessly.
-    let _ = hc.control_out(&mut dev, 0x21, 0x0B, 0, b.iface as u16, &[]);
-    let _ = hc.control_out(&mut dev, 0x21, 0x0A, 0, b.iface as u16, &[]);
-    let mps = b.mps.clamp(3, 64);
-    let interval = xhci_interval(dev.speed, b.interval);
-    let dci = match hc.add_endpoint(&mut dev, b.ep_addr, 7, mps, 0, interval, mps as u32, 16) {
-        Ok(d) => d,
-        Err(e) => return Err((dev, e)),
-    };
-    let Some(buf) = DmaBuf::new(64, 64) else {
-        return Err((dev, "sin memoria"));
-    };
-    let mut h = HidDev { hc: h, dev, kind: b.kind, dci, mps, buf, trb: 0, prev: [0; 8], repeat: None };
-    h.queue(hc);
-    serial_println!("[USB] {} USB listo (puerto {})", if h.kind == Kind::Keyboard { "teclado" } else { "ratón" }, h.dev.port);
-    Ok(h)
+    let mut units: Vec<Unit> = Vec::new();
+    for i in ifs {
+        // Mice describe their reports: extra buttons, wheels and 16-bit motion only fit there.
+        let mut layout = None;
+        let mut map = None;
+        let mut media = None;
+        if i.boot != Some(Kind::Keyboard) && (1..=4096).contains(&i.report_len) {
+            let mut desc = alloc::vec![0u8; i.report_len as usize];
+            if let Ok(n) = hc.control_in(&mut dev, 0x81, 6, 0x2200, i.iface as u16, &mut desc) {
+                let desc = &desc[..n.min(desc.len())];
+                layout = Pointer::new(desc);
+                map = if i.boot.is_none() { KeyLayout::new(desc) } else { None };
+                media = MediaLayout::new(desc);
+            }
+        }
+        let Some(kind) = i.boot.or(layout.as_ref().map(|_| Kind::Mouse)).or((map.is_some() || media.is_some()).then_some(Kind::Keyboard)) else { continue };
+        if i.boot.is_some() {
+            // SET_PROTOCOL: 0 = fixed reports, 1 = its own. Some devices refuse, harmlessly.
+            let _ = hc.control_out(&mut dev, 0x21, 0x0B, layout.is_some() as u16, i.iface as u16, &[]);
+        }
+        let _ = hc.control_out(&mut dev, 0x21, 0x0A, 0, i.iface as u16, &[]); // SET_IDLE
+        // What a precision touchpad needs to say where the fingers are.
+        for (id, mut v) in layout.as_ref().map_or(Vec::new(), |l| l.settings()) {
+            if id != 0 {
+                v.insert(0, id);
+            }
+            if let Err(e) = hc.control_out(&mut dev, 0x21, 0x09, 0x0300 | id as u16, i.iface as u16, &v) {
+                serial_println!("[USB] touchpad: ajuste {} no aceptado: {}", id, e);
+            }
+        }
+        let mps = i.mps.clamp(3, 1024);
+        let size = layout.as_ref().map_or(0, |l| l.bytes()).max(if map.is_some() || media.is_some() { 32 } else { 1 }).next_multiple_of(mps as usize).min(1024);
+        let interval = xhci_interval(dev.speed, i.interval);
+        let dci = match hc.add_endpoint(&mut dev, i.ep_addr, 7, mps, 0, interval, mps as u32, 16) {
+            Ok(d) => d,
+            Err(e) => {
+                serial_println!("[USB] HID, interfaz {}: {}", i.iface, e);
+                continue;
+            }
+        };
+        let stride = size.next_power_of_two().max(64);
+        let Some(buf) = DmaBuf::new(stride * DEPTH, stride * DEPTH) else { continue };
+        serial_println!("[USB] HID, interfaz {}: informes de {} bytes cada {} us", i.iface, size, 125u32 << interval);
+        units.push(Unit { kind, dci, buf, stride, asked: [0; DEPTH], errors: 0, layout, size, keys: Keys::default(), map, media });
+    }
+    if units.is_empty() {
+        return Err((dev, "no es un teclado ni un ratón"));
+    }
+    let mut d = HidDev { hc: h, dev, units };
+    for u in d.units.iter_mut() {
+        u.queue_all(hc, &mut d.dev);
+    }
+    serial_println!("[USB] {} USB listo (puerto {})", d.what(), d.dev.port);
+    Ok(d)
 }
 
 impl HidDev {
-    fn queue(&mut self, hc: &mut Xhci) {
-        let p = self.buf.phys();
-        let (dw2, dw3) = Xhci::trb_normal(self.mps as u32);
-        if let Some(r) = self.dev.rings[self.dci as usize].as_mut() {
-            self.trb = r.push(p as u32, (p >> 32) as u32, dw2, dw3);
-            hc.ring_doorbell(self.dev.slot, self.dci);
+    pub fn what(&self) -> &'static str {
+        let has = |k| self.units.iter().any(|u| u.kind == k);
+        match (has(Kind::Keyboard), has(Kind::Mouse)) {
+            (true, true) => "teclado y ratón",
+            (true, false) => "teclado",
+            _ => self.units.iter().find_map(|u| u.layout.as_ref()).map_or("ratón", |l| l.what()),
         }
     }
 
     /// Whether a transfer event belongs to this device.
     pub fn owns(&self, slot: u8, ep: u8) -> bool {
-        self.dev.slot == slot && self.dci == ep
+        self.dev.slot == slot && self.units.iter().any(|u| u.dci == ep)
     }
 
-    /// Handles the completion of the queued report transfer and queues the next one.
-    pub fn on_event(&mut self, hc: &mut Xhci, code: u8, residual: u32) {
-        if code == 1 || code == 13 {
-            let got = (self.mps as usize).saturating_sub(residual as usize).min(8);
-            let mut r = [0u8; 8];
-            r[..got].copy_from_slice(self.buf.slice(0, got));
-            match self.kind {
-                Kind::Keyboard if got >= 3 => self.keyboard(r),
-                Kind::Mouse if got >= 3 => {
-                    let wheel = if got >= 4 { r[3] as i8 as i32 } else { 0 };
-                    ps2::inject_mouse(r[1] as i8 as i32, r[2] as i8 as i32, r[0], wheel);
-                }
-                _ => {}
+    /// Handles the completion of a queued report transfer and queues the next one.
+    pub fn on_event(&mut self, hc: &mut Xhci, e: &Event) {
+        let Some(u) = self.units.iter_mut().find(|u| u.dci == e.ep()) else { return };
+        if quick(e) {
+            u.errors = 0;
+            if let Some(k) = u.asked.iter().position(|&a| a == e.ptr) {
+                u.report(k * u.stride, u.size.saturating_sub(e.residual() as usize));
+                u.queue(hc, &mut self.dev, k);
             }
+        } else {
+            // Unplugged devices fail like this until the port says so.
+            u.errors = u.errors.saturating_add(1);
+            if u.errors > 5 {
+                return;
+            }
+            hc.recover_endpoint(&mut self.dev, u.dci);
+            u.queue_all(hc, &mut self.dev);
         }
-        self.queue(hc);
     }
 
-    fn keyboard(&mut self, r: [u8; 8]) {
+    /// Software key repeat; call often.
+    pub fn tick(&mut self) {
+        for u in self.units.iter_mut() {
+            u.tick();
+        }
+    }
+}
+
+/// A report that arrived well: handling it takes no time. Errors do.
+pub(super) fn quick(e: &Event) -> bool {
+    e.code() == 1 || e.code() == 13
+}
+
+impl Unit {
+    fn queue_all(&mut self, hc: &mut Xhci, dev: &mut UsbDevice) {
+        for k in 0..DEPTH {
+            self.queue(hc, dev, k);
+        }
+    }
+
+    fn queue(&mut self, hc: &mut Xhci, dev: &mut UsbDevice, k: usize) {
+        let p = self.buf.phys() + (k * self.stride) as u64;
+        let (dw2, dw3) = Xhci::trb_normal(self.size as u32);
+        if let Some(r) = dev.rings[self.dci as usize].as_mut() {
+            self.asked[k] = r.push(p as u32, (p >> 32) as u32, dw2, dw3);
+            hc.ring_doorbell(dev.slot, self.dci);
+        }
+    }
+
+    fn report(&mut self, at: usize, got: usize) {
+        if let Some(m) = self.media.as_mut() {
+            m.report(self.buf.slice(at, got)).into_iter().for_each(crate::laptop::press_usage);
+        }
+        if let Some(r) = self.map.as_mut().and_then(|m| m.report(self.buf.slice(at, got))) {
+            self.keys.report(r);
+            return;
+        }
+        if let Some(l) = self.layout.as_mut() {
+            l.report(self.buf.slice(at, got));
+            return;
+        }
+        if self.map.is_some() || self.media.is_some() {
+            return;
+        }
+        let got = got.min(8);
+        let mut r = [0u8; 8];
+        r[..got].copy_from_slice(self.buf.slice(at, got));
+        match self.kind {
+            Kind::Keyboard if got >= 3 => self.keys.report(r),
+            Kind::Mouse if got >= 3 => {
+                let wheel = if got >= 4 { r[3] as i8 as i32 } else { 0 };
+                ps2::inject_mouse(r[1] as i8 as i32, r[2] as i8 as i32, r[0], wheel);
+            }
+            _ => {}
+        }
+    }
+
+    /// Software key repeat, and what touchpads leave for later; call often.
+    pub fn tick(&mut self) {
+        if let Some(l) = self.layout.as_mut() {
+            l.tick();
+        }
+        self.keys.tick();
+    }
+}
+
+impl Keys {
+    pub(crate) fn report(&mut self, r: [u8; 8]) {
         // Rollover error report (all 0x01): ignore.
         if r[2] == 1 {
             return;
@@ -186,8 +319,7 @@ impl HidDev {
         }
     }
 
-    /// Software key repeat; call often.
-    pub fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         if let Some((u, at)) = self.repeat {
             let now = timer::uptime_ms();
             if now >= at {

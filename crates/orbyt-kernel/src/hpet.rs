@@ -40,7 +40,7 @@ unsafe fn wr(off: u64, v: u64) {
 
 /// Starts the HPET main counter (no interrupts yet). `base` comes from the ACPI HPET table.
 pub fn init(base: u64) -> bool {
-    if base == 0 || (crate::paging::is_ready() && !crate::paging::is_mapped(base)) {
+    if !crate::paging::map_mmio(base, 1024) {
         return false;
     }
     BASE.store(base, Ordering::Relaxed);
@@ -68,6 +68,11 @@ pub fn init(base: u64) -> bool {
 
 pub fn present() -> bool {
     PERIOD_FS.load(Ordering::Relaxed) != 0
+}
+
+/// The counter now and femtoseconds per count, if there is one.
+pub fn raw() -> Option<(u64, u64)> {
+    present().then(|| (unsafe { read_volatile((BASE.load(Ordering::Relaxed) + COUNTER) as *const u32) } as u64, PERIOD_FS.load(Ordering::Relaxed)))
 }
 
 pub fn drives_irq0() -> bool {
@@ -116,39 +121,57 @@ pub fn take_over_irq0(period_ms: u64) -> bool {
     true
 }
 
-/// Checks (with interrupts on) that IRQ0 ticks. If it does not and an HPET exists, the
-/// HPET takes over. Without HPET it can only warn.
-pub fn ensure_system_tick() {
-    let force = option_env!("ORBYT_FORCE_HPET").is_some();
-    if !present() {
-        let t0 = crate::timer::ticks();
+/// Ticks that come in some 60 ms.
+#[cfg(not(target_arch = "wasm32"))]
+fn ticks_in_60ms() -> u64 {
+    let t0 = crate::timer::interrupts();
+    if crate::timer::reference::spin(60).is_none() {
+        // Without any clock to compare with: 100 ms at 3 GHz.
         let start = crate::io::rdtsc();
-        // Without a reference clock, ~100 ms at an assumed >= 1 GHz TSC.
         while crate::io::rdtsc().wrapping_sub(start) < 300_000_000 {
             core::hint::spin_loop();
         }
-        if crate::timer::ticks() == t0 {
-            serial_println!("[ERR] El PIT no genera interrupciones y no hay HPET: el reloj no avanza");
+    }
+    crate::timer::interrupts() - t0
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn ensure_system_tick() {}
+
+/// Checks (with interrupts on) that the system ticks, and if it does not finds something that
+/// makes it: the PIT; the HPET in its place; the same two after wiring the old interrupt
+/// controller to the processor, which some firmware leaves cut off; and at last the timer that
+/// every processor has inside, with the keyboard asked on each tick because its interrupts do
+/// not come either. 60 ms at 250 Hz are 15 ticks.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn ensure_system_tick() {
+    let (hpet, lapic) = (option_env!("ORBYT_FORCE_HPET").is_some(), option_env!("ORBYT_FORCE_LAPIC").is_some());
+    if lapic {
+        // Test builds: a machine without the old interrupts.
+        unsafe { crate::io::outb(0x21, 0xFF) };
+    }
+    for wired in [false, true] {
+        if wired {
+            serial_println!("[INFO] Reloj: sin interrupciones; conecto el controlador antiguo al procesador");
+            if !crate::smp::wire_old_interrupts() {
+                break;
+            }
         }
-        return;
-    }
-    let t0 = crate::timer::ticks();
-    spin_ms(60);
-    let got = crate::timer::ticks() - t0;
-    // 60 ms at 250 Hz should be ~15 ticks.
-    if got >= 5 && !force {
-        serial_println!("[OK] Reloj: el PIT funciona ({} ticks en 60 ms)", got);
-        return;
-    }
-    serial_println!("[INFO] Reloj: el PIT dio {} ticks en 60 ms; paso al HPET", got);
-    if take_over_irq0(crate::timer::MS_PER_TICK) {
-        let t1 = crate::timer::ticks();
-        spin_ms(60);
-        let got = crate::timer::ticks() - t1;
-        if got >= 5 {
-            serial_println!("[OK] Reloj: HPET en IRQ0 ({} ticks en 60 ms)", got);
-        } else {
-            serial_println!("[ERR] Reloj: el HPET tampoco genera IRQ0 ({} ticks)", got);
+        let got = ticks_in_60ms();
+        if got >= 5 && !hpet {
+            serial_println!("[OK] Reloj: el {} funciona ({} ticks en 60 ms)", if drives_irq0() { "HPET" } else { "PIT" }, got);
+            return;
+        }
+        serial_println!("[INFO] Reloj: {} ticks en 60 ms; pruebo el HPET", got);
+        if !drives_irq0() && take_over_irq0(crate::timer::MS_PER_TICK) {
+            let got = ticks_in_60ms();
+            if got >= 5 {
+                serial_println!("[OK] Reloj: HPET en IRQ0 ({} ticks en 60 ms)", got);
+                return;
+            }
         }
     }
+    let on = crate::smp::tick_from_lapic();
+    let got = ticks_in_60ms();
+    serial_println!("[{}] Reloj: temporizador del procesador ({} ticks en 60 ms)", if on && got >= 5 { "OK" } else { "ERR" }, got);
 }

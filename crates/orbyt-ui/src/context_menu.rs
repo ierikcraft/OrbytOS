@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use orbyt_gfx::font::{draw_text, measure_text, FontStyle};
-use orbyt_gfx::shapes::{draw_soft_shadow, fill_rounded_rect, stroke_rounded_rect};
+use orbyt_gfx::shapes::{
+    fill_rounded_rect, };
 use orbyt_gfx::{Canvas, Color, Rect};
 use orbyt_kernel::timer;
 
@@ -28,19 +29,28 @@ pub enum ContextAction {
     RevealDesktopItem(usize),
     TrashDesktopItem(usize),
     WallpaperDesktopItem(usize),
+    CompressDesktopItem(usize),
+    ExtractDesktopItem(usize),
     ExplorerSetWallpaper(u32),
     WindowCopy(u32),
     WindowCut(u32),
     WindowPaste(u32),
     ExplorerOpen(u32),
+    ExplorerRename(u32),
     ExplorerNewFolder(u32),
     ExplorerTrash(u32),
+    /// Enviar el archivo seleccionado con OrbytDrop.
+    ExplorerShareDrop(u32),
+    /// Crear un ZIP con lo seleccionado / extraer el ZIP seleccionado (Compresor).
+    ExplorerCompress(u32),
+    ExplorerExtract(u32),
     BrowserCopyUrl(u32),
     BrowserPasteGo(u32),
     BrowserReload(u32),
     BrowserBack(u32),
     BrowserToggleJs(u32),
     BrowserEngines(u32),
+    OpenInChromium(u32),
     CloseWindow(u32),
     DockOpen(AppId),
     DockClose(AppId),
@@ -167,10 +177,10 @@ impl ContextMenu {
             ((elapsed * 200 / ANIM_MS) + 55).min(255) as u8
         };
         let r = self.rect;
-        draw_soft_shadow(canvas, r.x, r.y, r.w, r.h, 10, 14, ((80u16 * alpha as u16) / 255) as u8);
-        canvas.blur_rect_fast(r.x, r.y, r.w, r.h);
-        fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 10, theme.menu_bg.mul_alpha(alpha));
-        stroke_rounded_rect(canvas, r.x, r.y, r.w, r.h, 10, theme.window_border.mul_alpha(alpha));
+        // Pop-in: the glass grows from 92 % to full size from its anchor corner.
+        let grow = 236 + (alpha as i32 - 55) * 20 / 200;
+        let gr = Rect::new(r.x, r.y, (r.w * grow / 256).max(8), (r.h * grow / 256).max(8));
+        crate::glassui::panel(canvas, gr, 14, theme);
 
         let mut iy = r.y + MENU_PAD_Y;
         let last_idx = self.items.len().saturating_sub(1);

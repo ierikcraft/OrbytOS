@@ -1138,8 +1138,8 @@ fn build_synth_cam_rgba(seq: u32, label: &str) -> (u32, u32, Vec<u8>) {
     for dy in -14..=14i32 {
         for dx in -14..=14i32 {
             if dx * dx + dy * dy <= 196 {
-                let px = (cx + dx).clamp(0, w as i32 - 1) as usize;
-                let py = (42 + dy).clamp(0, h as i32 - 1) as usize;
+                let px = (cx + dx).clamp(0, (w as i32 - 1).max(0)) as usize;
+                let py = (42 + dy).clamp(0, (h as i32 - 1).max(0)) as usize;
                 let idx = (py * w as usize + px) * 4;
                 rgba[idx] = 240;
                 rgba[idx + 1] = 246;

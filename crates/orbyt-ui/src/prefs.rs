@@ -1,12 +1,14 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use orbyt_kernel::fs;
 use orbyt_kernel::memory::SpinLock;
 pub use orbyt_kernel::ps2::KeyboardLayout;
 
 use crate::i18n::Language;
+
+pub const DEFAULT_POCKETBASE_URL: &str = "https://account.erikhub.com/api/apps?action=pb";
 
 pub const COUNTRIES: [&str; 8] = [
     "España",
@@ -20,6 +22,26 @@ pub const COUNTRIES: [&str; 8] = [
 ];
 
 static PREFS_GEN: AtomicU64 = AtomicU64::new(1);
+static SECURITY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_security_changed() -> bool {
+    SECURITY_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+fn home_name_from_user(user: &str) -> String {
+    let mut name = String::new();
+    let mut separator = false;
+    for c in user.trim().to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            if separator && !name.is_empty() { name.push('-'); }
+            name.push(c);
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    if name.is_empty() { String::from("orbyt") } else { name }
+}
 
 pub fn generation() -> u64 {
     PREFS_GEN.load(Ordering::Acquire)
@@ -84,6 +106,234 @@ pub struct BtDevice {
     pub connected: bool,
 }
 
+/// Filtros de color de Accesibilidad (se aplican a la imagen final de la pantalla).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorFilter {
+    None,
+    Grayscale,
+    Invert,
+    Protanopia,
+    Deuteranopia,
+    Tritanopia,
+}
+
+impl ColorFilter {
+    pub const ALL: [ColorFilter; 6] = [
+        ColorFilter::None,
+        ColorFilter::Grayscale,
+        ColorFilter::Invert,
+        ColorFilter::Protanopia,
+        ColorFilter::Deuteranopia,
+        ColorFilter::Tritanopia,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorFilter::None => "Ninguno",
+            ColorFilter::Grayscale => "Escala de grises",
+            ColorFilter::Invert => "Invertir colores",
+            ColorFilter::Protanopia => "Rojo/verde (protanopía)",
+            ColorFilter::Deuteranopia => "Verde/rojo (deuteranopía)",
+            ColorFilter::Tritanopia => "Azul/amarillo (tritanopía)",
+        }
+    }
+
+    fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(c: u8) -> Self {
+        *Self::ALL.get(c as usize).unwrap_or(&ColorFilter::None)
+    }
+}
+
+/// Visibilidad de OrbytDrop (como AirDrop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropVisibility {
+    Off,
+    Contacts,
+    Everyone,
+}
+
+impl DropVisibility {
+    pub fn label(self) -> &'static str {
+        match self {
+            DropVisibility::Off => "Recepción desactivada",
+            DropVisibility::Contacts => "Solo contactos",
+            DropVisibility::Everyone => "Todos",
+        }
+    }
+}
+
+/// Ajustes de Accesibilidad, Ratón y Teclado, Compartir y extras del sistema.
+/// Se guardan como líneas `clave=valor` al final del blob de preferencias (compatible con
+/// discos anteriores: si falta, se usan los valores por defecto).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct A11yPrefs {
+    // Visión
+    pub increase_contrast: bool,
+    pub reduce_transparency: bool,
+    pub bold_text_cursor: bool,
+    pub color_filter: ColorFilter,
+    /// Intensidad del filtro de color (10–100 %).
+    pub filter_intensity: u8,
+    /// Tamaño del puntero: 0 normal, 1 grande, 2 muy grande.
+    pub pointer_size: u8,
+    /// Lupa: se activa con Ctrl+Alt+Z o desde Ajustes.
+    pub zoom_on: bool,
+    /// Aumento de la lupa (2–4).
+    pub zoom_level: u8,
+    // Movimiento
+    pub reduce_motion: bool,
+    // Audición
+    pub flash_alerts: bool,
+    // Ratón y teclado
+    pub pointer_speed: u8,
+    pub swap_buttons: bool,
+    pub natural_scroll: bool,
+    // Barra de menús y reloj
+    pub show_seconds: bool,
+    pub show_date: bool,
+    // Compartir
+    pub drop_visibility: DropVisibility,
+    // Notificaciones
+    pub notif_previews: bool,
+    // Energía
+    pub sleep_display_mins: u16,
+    // Copias de seguridad
+    pub backup_include_soli: bool,
+    pub backup_reminder: bool,
+    pub last_backup_unix: i64,
+    // Tiempo
+    pub weather_fahrenheit: bool,
+    // Actualización de software: buscar versiones nuevas en segundo plano
+    pub update_check: bool,
+}
+
+impl A11yPrefs {
+    pub const fn defaults() -> Self {
+        Self {
+            increase_contrast: false,
+            reduce_transparency: false,
+            bold_text_cursor: false,
+            color_filter: ColorFilter::None,
+            filter_intensity: 100,
+            pointer_size: 0,
+            zoom_on: false,
+            zoom_level: 2,
+            reduce_motion: false,
+            flash_alerts: false,
+            pointer_speed: 100,
+            swap_buttons: false,
+            natural_scroll: false,
+            show_seconds: false,
+            show_date: true,
+            drop_visibility: DropVisibility::Contacts,
+            notif_previews: true,
+            sleep_display_mins: 0,
+            backup_include_soli: false,
+            backup_reminder: true,
+            last_backup_unix: 0,
+            weather_fahrenheit: false,
+            update_check: true,
+        }
+    }
+
+    fn encode(&self) -> String {
+        let b = |v: bool| if v { 1 } else { 0 };
+        format!(
+            "contrast={}\ntransparency={}\nboldcursor={}\nfilter={}\nfilterpct={}\npointer={}\nzoom={}\nzoomlvl={}\nmotion={}\nflash={}\nspeed={}\nswap={}\nnatural={}\nseconds={}\ndate={}\ndrop={}\npreviews={}\nsleep={}\nbk_soli={}\nbk_remind={}\nbk_last={}\nwx_f={}\nupd_check={}\n",
+            b(self.increase_contrast),
+            b(self.reduce_transparency),
+            b(self.bold_text_cursor),
+            self.color_filter.code(),
+            self.filter_intensity,
+            self.pointer_size,
+            b(self.zoom_on),
+            self.zoom_level,
+            b(self.reduce_motion),
+            b(self.flash_alerts),
+            self.pointer_speed,
+            b(self.swap_buttons),
+            b(self.natural_scroll),
+            b(self.show_seconds),
+            b(self.show_date),
+            match self.drop_visibility {
+                DropVisibility::Off => 0,
+                DropVisibility::Contacts => 1,
+                DropVisibility::Everyone => 2,
+            },
+            b(self.notif_previews),
+            self.sleep_display_mins,
+            b(self.backup_include_soli),
+            b(self.backup_reminder),
+            self.last_backup_unix,
+            b(self.weather_fahrenheit),
+            b(self.update_check),
+        )
+    }
+
+    fn decode(text: &str) -> Self {
+        let mut a = Self::defaults();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let n: i64 = v.trim().parse().unwrap_or(0);
+            let on = n != 0;
+            match k.trim() {
+                "contrast" => a.increase_contrast = on,
+                "transparency" => a.reduce_transparency = on,
+                "boldcursor" => a.bold_text_cursor = on,
+                "filter" => a.color_filter = ColorFilter::from_code(n as u8),
+                "filterpct" => a.filter_intensity = (n as u8).clamp(10, 100),
+                "pointer" => a.pointer_size = (n as u8).min(2),
+                "zoom" => a.zoom_on = on,
+                "zoomlvl" => a.zoom_level = (n as u8).clamp(2, 4),
+                "motion" => a.reduce_motion = on,
+                "flash" => a.flash_alerts = on,
+                "speed" => a.pointer_speed = (n as u8).clamp(25, 250),
+                "swap" => a.swap_buttons = on,
+                "natural" => a.natural_scroll = on,
+                "seconds" => a.show_seconds = on,
+                "date" => a.show_date = on,
+                "drop" => {
+                    a.drop_visibility = match n {
+                        0 => DropVisibility::Off,
+                        2 => DropVisibility::Everyone,
+                        _ => DropVisibility::Contacts,
+                    }
+                }
+                "previews" => a.notif_previews = on,
+                "sleep" => a.sleep_display_mins = (n as u16).min(240),
+                "bk_soli" => a.backup_include_soli = on,
+                "bk_remind" => a.backup_reminder = on,
+                "bk_last" => a.last_backup_unix = n,
+                "wx_f" => a.weather_fahrenheit = on,
+                "upd_check" => a.update_check = on,
+                _ => {}
+            }
+        }
+        a
+    }
+}
+
+/// Ajustes de Accesibilidad y extras (copia).
+pub fn a11y() -> A11yPrefs {
+    with_prefs(|p| p.a11y)
+}
+
+/// Cambia ajustes de Accesibilidad/extras y aplica al momento los que viven en el kernel.
+pub fn update_a11y(f: impl FnOnce(&mut A11yPrefs)) {
+    mutate_prefs(|p| f(&mut p.a11y));
+    apply_a11y_side_effects();
+}
+
+/// Lleva al kernel y al cursor los ajustes de ratón y puntero (al arrancar y al cambiarlos).
+pub fn apply_a11y_side_effects() {
+    let a = a11y();
+    orbyt_kernel::ps2::set_mouse_options(a.pointer_speed as i32, a.swap_buttons, a.natural_scroll);
+    crate::cursor_overlay::set_pointer_size(a.pointer_size);
+}
+
 #[derive(Clone)]
 pub struct SystemPrefs {
     pub lang: Language,
@@ -109,6 +359,8 @@ pub struct SystemPrefs {
     pub country: String,
     pub has_password: bool,
     pub password_hash: u64,
+    pub password_salt: [u8; 16],
+    pub password_pbkdf2: [u8; 32],
     pub rion_toolbar: bool,
     /// RionAI API key (rion_...) obtained by linking this computer from rionai.xyz.
     pub rion_key: String,
@@ -118,6 +370,23 @@ pub struct SystemPrefs {
     pub account_profile: String,
     /// OrbytAccount: id del dispositivo registrado en el servidor (`deviceDocId`).
     pub account_device: String,
+    /// CoreVault: clave de recuperación formateada en caché para mostrarla en Ajustes.
+    pub corevault_recovery_key: String,
+    /// CoreVault: si la clave de recuperación ya se guardó cifrada en OrbytAccount.
+    pub corevault_backed_up: bool,
+    /// URL base de PocketBase para Dolphin Store, Craft Developer y Messages.
+    pub pocketbase_url: String,
+    /// Actualizaciones automáticas en Dolphin Store (por defecto desactivado).
+    pub store_auto_update: bool,
+    /// IA de Craft: proveedor, modelos y claves de API propias (OpenAI, Grok, Anthropic), líneas `clave=valor`.
+    /// Como el resto de preferencias, queda cifrado en disco si CoreVault está activado.
+    pub ai_config: String,
+    /// Accesibilidad, Ratón y Teclado, Compartir (OrbytDrop) y otros extras.
+    pub a11y: A11yPrefs,
+    /// Dispositivos Bluetooth emparejados, con sus claves (ver `orbyt_kernel::bt`).
+    pub bt_bonds: String,
+    /// Redes Wi-Fi guardadas: líneas `nombre<tab>contraseña`, la última usada primero.
+    pub wifi_nets: String,
 }
 
 impl SystemPrefs {
@@ -128,7 +397,7 @@ impl SystemPrefs {
             wifi_connected: true,
             wifi_ssid: String::new(),
             airplane_mode: false,
-            bt_enabled: false,
+            bt_enabled: true,
             bt_discoverable: false,
             bt_devices: Vec::new(),
             brightness: 100,
@@ -146,11 +415,21 @@ impl SystemPrefs {
             country: String::from("España"),
             has_password: false,
             password_hash: 0,
+            password_salt: [0; 16],
+            password_pbkdf2: [0; 32],
             rion_toolbar: true,
             rion_key: String::new(),
             account_token: String::new(),
             account_profile: String::new(),
             account_device: String::new(),
+            corevault_recovery_key: String::new(),
+            corevault_backed_up: false,
+            pocketbase_url: String::from(DEFAULT_POCKETBASE_URL),
+            store_auto_update: false,
+            ai_config: String::new(),
+            a11y: A11yPrefs::defaults(),
+            bt_bonds: String::new(),
+            wifi_nets: String::new(),
         }
     }
 }
@@ -185,7 +464,9 @@ pub fn set_language(lang: Language) {
 /// The user's network switch (menu bar / Airplane Mode). Whether there is a real link is
 /// `nethw::online()`; this only says whether OrbytOS is allowed to use it.
 pub fn is_network_allowed() -> bool {
-    with_prefs(|p| !p.airplane_mode && p.wifi_enabled)
+    // With a real Wi-Fi, its switch is only for the Wi-Fi: the cable goes on.
+    let wifi = orbyt_kernel::net::wifi::present();
+    with_prefs(|p| !p.airplane_mode && (p.wifi_enabled || wifi))
 }
 
 pub fn rion_toolbar() -> bool {
@@ -231,6 +512,51 @@ pub fn set_account_data(token: Option<&str>, profile: Option<&str>, device: Opti
     });
 }
 
+pub fn corevault_recovery_key() -> String {
+    with_prefs(|p| p.corevault_recovery_key.clone())
+}
+
+pub fn corevault_backed_up() -> bool {
+    with_prefs(|p| p.corevault_backed_up)
+}
+
+pub fn set_corevault_state(recovery_key: &str, backed_up: bool) {
+    let clean: String = recovery_key.chars().filter(|c| c.is_ascii_graphic()).take(64).collect();
+    mutate_prefs(|p| {
+        p.corevault_recovery_key = clean;
+        p.corevault_backed_up = backed_up;
+    });
+}
+
+pub fn clear_corevault_state() {
+    mutate_prefs(|p| {
+        p.corevault_recovery_key.clear();
+        p.corevault_backed_up = false;
+    });
+}
+
+pub fn pocketbase_url() -> String {
+    String::from(DEFAULT_POCKETBASE_URL)
+}
+
+pub fn store_auto_update() -> bool {
+    with_prefs(|p| p.store_auto_update)
+}
+
+/// Configuración de IA de Craft (ver `crate::ai`).
+pub fn ai_config() -> String {
+    with_prefs(|p| p.ai_config.clone())
+}
+
+pub fn set_ai_config(cfg: &str) {
+    let clean: String = cfg.chars().filter(|c| *c == '\n' || *c == ' ' || c.is_ascii_graphic()).take(4096).collect();
+    mutate_prefs(|p| p.ai_config = clean);
+}
+
+pub fn set_store_auto_update(on: bool) {
+    mutate_prefs(|p| p.store_auto_update = on);
+}
+
 pub fn toggle_wifi() {
     mutate_prefs(|p| {
         if p.airplane_mode {
@@ -244,16 +570,13 @@ pub fn toggle_wifi() {
     });
 }
 
-pub fn connect_wifi(ssid: &str) {
-    let clean = ssid.trim();
+/// Joins a Wi-Fi network; without password, with the one it was joined last time.
+pub fn connect_wifi(ssid: &str, password: &str) {
     mutate_prefs(|p| {
         p.airplane_mode = false;
         p.wifi_enabled = true;
-        p.wifi_connected = true;
-        if !clean.is_empty() {
-            p.wifi_ssid = String::from(clean);
-        }
     });
+    orbyt_kernel::net::wifi::connect(ssid, password);
 }
 
 pub fn disconnect_wifi() {
@@ -277,8 +600,27 @@ pub fn toggle_airplane() {
         } else {
             p.wifi_enabled = true;
             p.wifi_connected = true;
+            p.bt_enabled = true;
         }
     });
+}
+
+/// Lleva al Bluetooth lo que dicen los ajustes, y guarda los dispositivos nuevos.
+pub fn sync_radios() {
+    if let Some(b) = orbyt_kernel::bt::take_bonds() {
+        mutate_prefs(|p| p.bt_bonds = b);
+    }
+    if let Some(n) = orbyt_kernel::net::wifi::take_saved() {
+        mutate_prefs(|p| p.wifi_nets = n);
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+    let gen = generation();
+    if SEEN.swap(gen, Ordering::Relaxed) != gen {
+        orbyt_kernel::bt::set_enabled(with_prefs(|p| p.bt_enabled && !p.airplane_mode));
+        // 30 to 100 on the slider: all the light there is, from its lowest.
+        orbyt_kernel::laptop::set_brightness(with_prefs(|p| ((p.brightness.clamp(30, 100) as u16 - 30) * 100 / 70) as u8));
+        orbyt_kernel::net::wifi::set_enabled(with_prefs(|p| p.wifi_enabled && !p.airplane_mode));
+    }
 }
 
 pub fn toggle_bluetooth() {
@@ -346,6 +688,11 @@ pub fn remove_bt_device(idx: usize) {
     });
 }
 
+/// The picture has to be darkened, because the light of the screen cannot be changed.
+pub fn dimmed(p: &SystemPrefs) -> bool {
+    p.brightness < 100 && !orbyt_kernel::laptop::has_brightness()
+}
+
 pub fn set_brightness(val: u8) {
     mutate_prefs(|p| p.brightness = val.clamp(30, 100));
 }
@@ -379,6 +726,14 @@ pub fn adjust_tz(delta: i8) {
     mutate_prefs(|p| {
         p.tz_offset_hours = (p.tz_offset_hours + delta).clamp(-12, 14);
     });
+    crate::hora::by_hand();
+}
+
+/// The zone that the country has today (see `hora`).
+pub fn set_tz(hours: i8) {
+    if with_prefs(|p| p.tz_offset_hours) != hours {
+        mutate_prefs(|p| p.tz_offset_hours = hours);
+    }
 }
 
 pub fn set_kbd_layout(k: KeyboardLayout) {
@@ -390,11 +745,46 @@ pub fn set_power_mode(m: PowerMode) {
     mutate_prefs(|p| p.power_mode = m);
 }
 
+pub fn power_mode() -> PowerMode {
+    with_prefs(|p| p.power_mode)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertTone {
+    Notify,
+    Chime,
+    Error,
+    Shutter,
+    Trash,
+}
+
+/// Plays a short system sound via the kernel HDA driver when alert sounds are enabled and unmuted.
+pub fn play_alert_sound(tone: AlertTone) {
+    // Accesibilidad: destello de pantalla con las alertas (aunque el sonido esté apagado).
+    if !matches!(tone, AlertTone::Shutter | AlertTone::Trash) {
+        crate::a11y_fx::trigger_flash();
+    }
+    let p = snapshot();
+    if !p.alert_sounds || p.muted || !orbyt_kernel::hda::present() {
+        return;
+    }
+    orbyt_kernel::hda::set_volume(p.volume as u32);
+    let (freq, ms) = match tone {
+        AlertTone::Notify => (880, 70),
+        AlertTone::Chime => (1046, 140),
+        AlertTone::Error => (240, 120),
+        AlertTone::Shutter => (1400, 45),
+        AlertTone::Trash => (380, 65),
+    };
+    orbyt_kernel::hda::tone(freq, ms);
+}
+
 pub fn set_auto_lock_mins(mins: u16) {
     mutate_prefs(|p| p.auto_lock_mins = mins);
 }
 
 pub fn set_user_profile(user: &str, computer: &str) {
+    let home_name = home_name_from_user(user);
     mutate_prefs(|p| {
         let u = user.trim();
         let c = computer.trim();
@@ -405,9 +795,14 @@ pub fn set_user_profile(user: &str, computer: &str) {
             String::from(c)
         };
     });
+    fs::set_home_name(&home_name);
+    let snap = snapshot();
+    orbyt_kernel::corevault::set_hints(&snap.user_name, &snap.computer_name);
 }
 
-fn hash_password(pass: &str) -> u64 {
+const PBKDF2_ITERS: u32 = 4096;
+
+fn legacy_hash_password(pass: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (pass.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for &b in pass.as_bytes() {
         h ^= b as u64;
@@ -421,28 +816,56 @@ fn hash_password(pass: &str) -> u64 {
 }
 
 pub fn has_password() -> bool {
-    with_prefs(|p| p.has_password && p.password_hash != 0)
+    with_prefs(|p| p.has_password && (p.password_pbkdf2 != [0u8; 32] || p.password_hash != 0))
 }
 
 pub fn verify_password(candidate: &str) -> bool {
-    with_prefs(|p| {
-        if !p.has_password || p.password_hash == 0 {
-            false
-        } else {
-            hash_password(candidate) == p.password_hash
+    let upgraded = with_prefs(|p| {
+        if !p.has_password {
+            return None;
         }
-    })
+        if p.password_pbkdf2 != [0u8; 32] {
+            let dk = orbyt_kernel::random::pbkdf2_hmac_sha256(
+                candidate.as_bytes(),
+                &p.password_salt,
+                PBKDF2_ITERS,
+            );
+            let mut diff = 0u8;
+            for i in 0..32 {
+                diff |= dk[i] ^ p.password_pbkdf2[i];
+            }
+            return Some(diff == 0);
+        }
+        if p.password_hash != 0 && legacy_hash_password(candidate) == p.password_hash {
+            // Transparently upgrade legacy 64-bit hash to salted PBKDF2-HMAC-SHA256.
+            let mut salt = [0u8; 16];
+            orbyt_kernel::random::fill(&mut salt);
+            p.password_salt = salt;
+            p.password_pbkdf2 =
+                orbyt_kernel::random::pbkdf2_hmac_sha256(candidate.as_bytes(), &salt, PBKDF2_ITERS);
+            p.password_hash = 1;
+            SECURITY_CHANGED.store(true, Ordering::Release);
+            return Some(true);
+        }
+        Some(false)
+    });
+    matches!(upgraded, Some(true))
 }
 
 pub fn set_password(new_pass: &str) -> Result<(), &'static str> {
     if new_pass.len() < 3 {
         return Err("Mínimo 3 caracteres");
     }
-    let h = hash_password(new_pass);
+    let mut salt = [0u8; 16];
+    orbyt_kernel::random::fill(&mut salt);
+    let dk = orbyt_kernel::random::pbkdf2_hmac_sha256(new_pass.as_bytes(), &salt, PBKDF2_ITERS);
     mutate_prefs(|p| {
         p.has_password = true;
-        p.password_hash = h;
+        p.password_hash = 1;
+        p.password_salt = salt;
+        p.password_pbkdf2 = dk;
     });
+    SECURITY_CHANGED.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -450,10 +873,36 @@ pub fn change_password(current: &str, new_pass: &str) -> Result<(), &'static str
     if has_password() && !verify_password(current) {
         return Err("Contraseña actual incorrecta");
     }
+    if new_pass.len() < 3 {
+        return Err("Mínimo 3 caracteres");
+    }
+    if orbyt_kernel::corevault::is_enabled() {
+        orbyt_kernel::corevault::rewrap_password(new_pass)?;
+    }
+    if crate::keysafe::has_vault_file() || crate::keysafe::is_unlocked() {
+        crate::keysafe::rekey_on_password_change(current, new_pass)?;
+    }
+    set_password(new_pass)
+}
+
+pub fn reset_password_after_recovery(new_pass: &str) -> Result<(), &'static str> {
+    if new_pass.len() < 3 {
+        return Err("Mínimo 3 caracteres");
+    }
+    if orbyt_kernel::corevault::is_enabled() {
+        orbyt_kernel::corevault::rewrap_password(new_pass)?;
+    }
+    crate::keysafe::lock();
     set_password(new_pass)
 }
 
 pub fn clear_password(current: &str) -> Result<(), &'static str> {
+    if orbyt_kernel::corevault::is_enabled() {
+        return Err("Desactiva CoreVault antes de quitar la contraseña");
+    }
+    if crate::keysafe::has_vault_file() {
+        return Err("Llavero necesita una contraseña de usuario activa");
+    }
     if !has_password() {
         return Ok(());
     }
@@ -463,7 +912,10 @@ pub fn clear_password(current: &str) -> Result<(), &'static str> {
     mutate_prefs(|p| {
         p.has_password = false;
         p.password_hash = 0;
+        p.password_salt = [0; 16];
+        p.password_pbkdf2 = [0; 32];
     });
+    SECURITY_CHANGED.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -477,6 +929,7 @@ pub fn set_country(c: &str) {
         return;
     }
     mutate_prefs(|p| p.country = String::from(clean));
+    crate::hora::country_changed();
 }
 
 /// Writes up-to-date read-only system metadata files inside `/System`.
@@ -512,7 +965,8 @@ pub fn sync_system_files() {
         PowerMode::Performance => "Alto rendimiento",
     };
     let sys_txt = format!(
-        "Sistema: OrbytOS 1.0 (Aether)\nEquipo: {}\nUsuario: {}\nPais: {}\nEnergia: {}\nContrasena: {}\nProteccion /System: Solo lectura\n",
+        "Sistema: {}\nEquipo: {}\nUsuario: {}\nPais: {}\nEnergia: {}\nContrasena: {}\nProteccion /System: Solo lectura\n",
+        orbyt_kernel::version::full_name(),
         p.computer_name,
         user_s,
         p.country,
@@ -522,8 +976,9 @@ pub fn sync_system_files() {
     let _ = fs::write_system_file("/System/system.conf", sys_txt.as_bytes());
 
     let sec_txt = format!(
-        "Contrasena de usuario: {}\nAcceso Explorer /System: {}\nPassKit: Activo para apps OrbytScript\nBloqueo automatico: {} min\nIntegridad /System: Inmutable (protegido por kernel)\n",
-        if p.has_password { "Configurada (hash 64-bit)" } else { "No configurada" },
+        "Contrasena de usuario: {}\nCoreVault: {}\nLlavero / KeyChainKit: Cifrado AES-256-GCM con tu contrasena\nAcceso Explorer /System: {}\nPassKit: Activo para apps OrbytScript\nBloqueo automatico: {} min\nIntegridad /System: Inmutable (protegido por kernel)\n",
+        if p.has_password { "Configurada (PBKDF2-HMAC-SHA256 + sal)" } else { "No configurada" },
+        if orbyt_kernel::corevault::is_enabled() { "Activo (AES-256-GCM)" } else { "Inactivo" },
         if p.has_password { "Protegido con contrasena" } else { "Bloqueado hasta configurar contrasena" },
         p.auto_lock_mins
     );
@@ -532,8 +987,8 @@ pub fn sync_system_files() {
     let net_txt = format!(
         "Wi-Fi: {}\nConectado: {}\nSSID: {}\nModo avion: {}\nBluetooth: {} ({} dispositivos)\n",
         if p.wifi_enabled { "Activo" } else { "Apagado" },
-        if p.wifi_connected { "Si" } else { "No" },
-        if p.wifi_ssid.is_empty() { "-" } else { p.wifi_ssid.as_str() },
+        if orbyt_kernel::net::wifi::link_up() { "Si" } else { "No" },
+        orbyt_kernel::net::wifi::connected().unwrap_or_else(|| String::from("-")),
         if p.airplane_mode { "Si" } else { "No" },
         if p.bt_enabled { "Activo" } else { "Apagado" },
         p.bt_devices.len()
@@ -608,6 +1063,8 @@ pub fn serialize(
         orbyt_gfx::wallpaper::WallpaperKind::SequoiaDawn => 1,
         orbyt_gfx::wallpaper::WallpaperKind::SilverMist => 2,
         orbyt_gfx::wallpaper::WallpaperKind::DeepSpace => 3,
+        orbyt_gfx::wallpaper::WallpaperKind::Tide => 4,
+        orbyt_gfx::wallpaper::WallpaperKind::TideNight => 5,
     });
     push_str_lp(&mut out, &p.wifi_ssid);
     push_str_lp(&mut out, &p.user_name);
@@ -631,6 +1088,16 @@ pub fn serialize(
     push_str_lp(&mut out, &p.account_token);
     push_str_lp(&mut out, &p.account_profile);
     push_str_lp(&mut out, &p.account_device);
+    out.extend_from_slice(&p.password_salt);
+    out.extend_from_slice(&p.password_pbkdf2);
+    push_str_lp(&mut out, &p.corevault_recovery_key);
+    out.push(p.corevault_backed_up as u8);
+    push_str_lp(&mut out, &p.pocketbase_url);
+    out.push(p.store_auto_update as u8);
+    push_str_lp(&mut out, &p.ai_config);
+    push_str_lp(&mut out, &p.a11y.encode());
+    push_str_lp(&mut out, &p.bt_bonds);
+    push_str_lp(&mut out, &p.wifi_nets);
     out
 }
 
@@ -692,6 +1159,8 @@ pub fn deserialize(
         1 => orbyt_gfx::wallpaper::WallpaperKind::SequoiaDawn,
         2 => orbyt_gfx::wallpaper::WallpaperKind::SilverMist,
         3 => orbyt_gfx::wallpaper::WallpaperKind::DeepSpace,
+        4 => orbyt_gfx::wallpaper::WallpaperKind::Tide,
+        5 => orbyt_gfx::wallpaper::WallpaperKind::TideNight,
         _ => orbyt_gfx::wallpaper::WallpaperKind::ObsidianOrbit,
     };
 
@@ -735,11 +1204,10 @@ pub fn deserialize(
         if cur.len() >= 8 {
             cur = &cur[8..];
         }
-        let valid_hp = hp && ph != 0;
         (
             if c.is_empty() { String::from("España") } else { c },
-            valid_hp,
-            if valid_hp { ph } else { 0 },
+            hp,
+            ph,
         )
     } else {
         (String::from("España"), false, 0)
@@ -754,7 +1222,40 @@ pub fn deserialize(
     let account_token = take_str_lp(&mut cur).unwrap_or_default();
     let account_profile = take_str_lp(&mut cur).unwrap_or_default();
     let account_device = take_str_lp(&mut cur).unwrap_or_default();
+    let (password_salt, password_pbkdf2) = if cur.len() >= 48 {
+        let mut salt = [0u8; 16];
+        let mut dk = [0u8; 32];
+        salt.copy_from_slice(&cur[..16]);
+        dk.copy_from_slice(&cur[16..48]);
+        cur = &cur[48..];
+        (salt, dk)
+    } else {
+        ([0u8; 16], [0u8; 32])
+    };
+    let corevault_recovery_key = take_str_lp(&mut cur).unwrap_or_default();
+    let corevault_backed_up = cur.first().map(|&b| b != 0).unwrap_or(false);
+    if !cur.is_empty() {
+        cur = &cur[1..];
+    }
+    let _stored_pb_url = take_str_lp(&mut cur);
+    let pocketbase_url = String::from(DEFAULT_POCKETBASE_URL);
+    let store_auto_update = cur.first().map(|&b| b != 0).unwrap_or(false);
+    if !cur.is_empty() {
+        cur = &cur[1..];
+    }
+    // Campo opcional añadido con los proveedores de IA de Craft.
+    let ai_config = take_str_lp(&mut cur).unwrap_or_default();
+    // Campo opcional añadido con Accesibilidad / OrbytDrop / Copias de seguridad.
+    let a11y = take_str_lp(&mut cur).map(|t| A11yPrefs::decode(&t)).unwrap_or(A11yPrefs::defaults());
+    // Campos opcionales añadidos con el Bluetooth y el Wi-Fi.
+    let bt_bonds = take_str_lp(&mut cur);
+    // Hasta entonces el interruptor de Bluetooth no hacía nada.
+    let bt_enabled = bt_enabled || (bt_bonds.is_none() && !airplane_mode);
+    let bt_bonds = bt_bonds.unwrap_or_default();
+    let wifi_nets = take_str_lp(&mut cur).unwrap_or_default();
+    let valid_hp = has_password && (password_pbkdf2 != [0u8; 32] || password_hash != 0);
 
+    let home_name = home_name_from_user(&user_name);
     with_prefs(|p| {
         p.lang = lang;
         p.kbd_layout = kbd_layout;
@@ -781,14 +1282,25 @@ pub fn deserialize(
             computer_name
         };
         p.country = country;
-        p.has_password = has_password;
-        p.password_hash = password_hash;
+        p.has_password = valid_hp;
+        p.password_hash = if valid_hp { password_hash } else { 0 };
+        p.password_salt = if valid_hp { password_salt } else { [0; 16] };
+        p.password_pbkdf2 = if valid_hp { password_pbkdf2 } else { [0; 32] };
         p.rion_toolbar = rion_toolbar;
         p.rion_key = rion_key;
         p.account_token = account_token;
         p.account_profile = account_profile;
         p.account_device = account_device;
+        p.corevault_recovery_key = corevault_recovery_key;
+        p.corevault_backed_up = corevault_backed_up;
+        p.pocketbase_url = pocketbase_url;
+        p.store_auto_update = store_auto_update;
+        p.ai_config = ai_config;
+        p.a11y = a11y;
+        p.bt_bonds = bt_bonds;
+        p.wifi_nets = wifi_nets;
     });
+    fs::set_home_name(&home_name);
     orbyt_kernel::ps2::set_layout(kbd_layout);
     sync_system_files();
     Some((theme_mode, accent, wallpaper))

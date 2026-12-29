@@ -23,6 +23,12 @@ static POOL: SpinLock<Pool> = SpinLock::new(Pool { state: [0; 32], counter: 0, s
 /// 0 = not checked yet, bit 1 = RDRAND, bit 2 = RDSEED, bit 7 = checked.
 static HW: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(target_arch = "wasm32")]
+fn hw_caps() -> u8 {
+    3
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn hw_caps() -> u8 {
     let c = HW.load(Ordering::Relaxed);
     if c & 0x80 != 0 {
@@ -45,6 +51,12 @@ pub fn hardware_available() -> bool {
     hw_caps() & 3 != 0
 }
 
+#[cfg(target_arch = "wasm32")]
+fn rdrand64() -> Option<u64> {
+    Some(crate::web::random_u64())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn rdrand64() -> Option<u64> {
     for _ in 0..10 {
         let v: u64;
@@ -59,6 +71,12 @@ fn rdrand64() -> Option<u64> {
     None
 }
 
+#[cfg(target_arch = "wasm32")]
+fn rdseed64() -> Option<u64> {
+    Some(crate::web::random_u64())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn rdseed64() -> Option<u64> {
     for _ in 0..64 {
         let v: u64;
@@ -129,12 +147,20 @@ pub fn add_entropy(data: &[u8]) {
 pub fn fill(out: &mut [u8]) {
     let mut p = POOL.lock();
     seed_once(&mut p);
-    // Reseed with fresh entropy on every request.
-    let mut h = Sha256::new();
-    h.update(&p.state);
-    h.update(b"reseed");
-    gather(&mut h);
-    p.state = h.finalize();
+    // Reseed with fresh entropy, at most every 12 ms: gathering it (RDSEED and TSC jitter)
+    // is slow in a virtual machine, and programs ask for random bytes thousands of times a
+    // second. The state is still ratcheted after every request.
+    static LAST_GATHER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+    let now = crate::timer::ticks() as u64;
+    let last = LAST_GATHER.load(core::sync::atomic::Ordering::Relaxed);
+    if last == u64::MAX || now.wrapping_sub(last) >= 3 {
+        LAST_GATHER.store(now, core::sync::atomic::Ordering::Relaxed);
+        let mut h = Sha256::new();
+        h.update(&p.state);
+        h.update(b"reseed");
+        gather(&mut h);
+        p.state = h.finalize();
+    }
 
     let mut off = 0;
     while off < out.len() {
@@ -167,4 +193,51 @@ pub fn u32() -> u32 {
 
 pub fn u16() -> u16 {
     u64() as u16
+}
+
+/// Computes SHA-256 digest of `data`.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data)
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let hk = Sha256::digest(key);
+        k_pad[..32].copy_from_slice(&hk);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    outer.finalize()
+}
+
+/// Derives a 256-bit key from `password` and `salt` using PBKDF2-HMAC-SHA256 (RFC 2898).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let iters = iterations.max(1);
+    let mut first_input = alloc::vec::Vec::with_capacity(salt.len() + 4);
+    first_input.extend_from_slice(salt);
+    first_input.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first_input);
+    let mut dk = u;
+    for _ in 1..iters {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            dk[i] ^= u[i];
+        }
+    }
+    dk
 }

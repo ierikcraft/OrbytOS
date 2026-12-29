@@ -509,7 +509,25 @@ fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, &'static str> {
     if start > zlib.len() {
         return Err("Cabecera zlib truncada");
     }
+    inflate_raw(&zlib[start..]).map(|(v, _)| v)
+}
 
+/// Inflates one raw DEFLATE stream. Returns the data and how many input bytes it used
+/// (so concatenated streams, like multi-member gzip files, can be walked).
+pub fn inflate_raw(input: &[u8]) -> Result<(Vec<u8>, usize), &'static str> {
+    inflate_into(input, Vec::new(), usize::MAX)
+}
+
+/// Like [`inflate_raw`], for untrusted streams whose size is declared: the memory is
+/// reserved up front (an error, not a panic, when there is none) and never exceeded.
+pub fn inflate_raw_limited(input: &[u8], limit: usize) -> Result<(Vec<u8>, usize), &'static str> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(limit).map_err(|_| "No hay memoria suficiente")?;
+    inflate_into(input, out, limit)
+}
+
+fn inflate_into(input: &[u8], mut out: Vec<u8>, limit: usize) -> Result<(Vec<u8>, usize), &'static str> {
+    const TOO_BIG: &str = "Los datos ocupan mas de lo declarado";
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
         131, 163, 195, 227, 258,
@@ -529,8 +547,7 @@ fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, &'static str> {
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ];
 
-    let mut br = BitReader::new(&zlib[start..]);
-    let mut out: Vec<u8> = Vec::new();
+    let mut br = BitReader::new(input);
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -540,6 +557,9 @@ fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, &'static str> {
             let nlen = br.read_u16_aligned()?;
             if len != !nlen {
                 return Err("Longitud de bloque sin compresion invalida");
+            }
+            if len as usize > limit - out.len() {
+                return Err(TOO_BIG);
             }
             br.read_bytes_aligned(len as usize, &mut out)?;
         } else if btype == 1 || btype == 2 {
@@ -589,6 +609,9 @@ fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, &'static str> {
             loop {
                 let sym = ll_tree.decode(&mut br)?;
                 if sym < 256 {
+                    if out.len() >= limit {
+                        return Err(TOO_BIG);
+                    }
                     out.push(sym as u8);
                 } else if sym == 256 {
                     break;
@@ -606,6 +629,9 @@ fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, &'static str> {
                     if dist == 0 || dist > out.len() {
                         return Err("Distancia LZ77 fuera de limites");
                     }
+                    if length > limit - out.len() {
+                        return Err(TOO_BIG);
+                    }
                     for _ in 0..length {
                         let b = out[out.len() - dist];
                         out.push(b);
@@ -621,6 +647,54 @@ fn inflate_zlib(zlib: &[u8]) -> Result<Vec<u8>, &'static str> {
         }
     }
 
+    let used = br.byte_pos - (br.bit_cnt / 8) as usize;
+    Ok((out, used))
+}
+
+/// Decompresses a gzip file, including files made of several gzip members one after
+/// another (Alpine `.apk` packages are three). Returns each member's data.
+pub fn gunzip_members(data: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 18 <= data.len() && data[pos] == 0x1F && data[pos + 1] == 0x8B {
+        if data[pos + 2] != 8 {
+            return Err("gzip: metodo no soportado");
+        }
+        let flg = data[pos + 3];
+        let mut p = pos + 10;
+        if flg & 4 != 0 {
+            let xlen = *data.get(p).ok_or("gzip truncado")? as usize | (*data.get(p + 1).ok_or("gzip truncado")? as usize) << 8;
+            p += 2 + xlen;
+        }
+        for bit in [8u8, 16] {
+            if flg & bit != 0 {
+                while *data.get(p).ok_or("gzip truncado")? != 0 {
+                    p += 1;
+                }
+                p += 1;
+            }
+        }
+        if flg & 2 != 0 {
+            p += 2;
+        }
+        let rest = data.get(p..).ok_or("gzip truncado")?;
+        // The file ends with the size of its last member, in packages the big one: with its
+        // memory ready it is not copied to a larger place time after time (which takes three
+        // times its size). What the others do not use goes back.
+        let n = data.len();
+        let last = u32::from_le_bytes([data[n - 4], data[n - 3], data[n - 2], data[n - 1]]) as usize;
+        let mut to = Vec::new();
+        to.try_reserve_exact(last.min(rest.len().saturating_mul(16))).map_err(|_| "No hay memoria suficiente")?;
+        let (mut bytes, used) = inflate_into(rest, to, usize::MAX)?;
+        if bytes.capacity() - bytes.len() > 64 * 1024 {
+            bytes.shrink_to_fit();
+        }
+        out.push(bytes);
+        pos = p + used + 8;
+    }
+    if out.is_empty() {
+        return Err("no es un archivo gzip");
+    }
     Ok(out)
 }
 

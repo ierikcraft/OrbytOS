@@ -8,7 +8,7 @@ use orbyt_kernel::ps2::{KeyCode, KeyEvent};
 use orbyt_kernel::{fs, rtc};
 
 use crate::apps::AppAction;
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::Theme;
 
 const CAL_PATH: &str = "/Users/orbyt/calendar.txt";
 
@@ -139,7 +139,7 @@ impl CalendarApp {
         let today = rtc::read_datetime();
 
         canvas.fill_rect(rect.x, rect.y, main_w, rect.h, theme.window_bg);
-        canvas.fill_rect(rect.x + main_w, rect.y, side_w, rect.h, theme.sidebar_bg);
+        crate::widgets::draw_vibrant_sidebar(canvas, Rect::new(rect.x + main_w, rect.y, side_w, rect.h), theme);
         canvas.fill_rect(rect.x + main_w, rect.y, 1, rect.h, theme.divider);
 
         // Header bar
@@ -154,10 +154,7 @@ impl CalendarApp {
         let today_x = prev_x - 54;
 
         for (bx, bw, lbl) in [(today_x, 48, "Hoy"), (prev_x, 26, "<"), (next_x, 26, ">")] {
-            fill_rounded_rect(canvas, bx, hy, bw, 24, 6, theme.surface_elevated);
-            stroke_rounded_rect(canvas, bx, hy, bw, 24, 6, theme.divider);
-            let (lw, _) = measure_text(lbl, FontStyle::Ui12);
-            draw_text(canvas, bx + (bw - lw) / 2, hy + 5, lbl, FontStyle::Ui12, theme.text_primary);
+            crate::widgets::draw_button(canvas, Rect::new(bx, hy, bw, 24), lbl, crate::widgets::ButtonStyle::Secondary, false, theme);
         }
 
         // Weekday header
@@ -190,7 +187,7 @@ impl CalendarApp {
 
             let box_r = Rect::new(cx + 3, cy + 2, col_w - 6, cell_h - 4);
             if is_sel {
-                fill_rounded_rect(canvas, box_r.x, box_r.y, box_r.w, box_r.h, 8, theme.accent);
+                crate::liquidkit::select(canvas, "calendar.days", (self.view_year as u64) * 10_000 + (self.view_month as u64) * 100 + d as u64, orbyt_gfx::Rect::new(box_r.x, box_r.y, box_r.w, box_r.h), 8, theme.accent);
             } else if is_today {
                 fill_rounded_rect(
                     canvas,
@@ -249,13 +246,7 @@ impl CalendarApp {
         } else {
             for &ev_idx in indices.iter().take(6) {
                 let row_r = Rect::new(sx, ey, sw, 34);
-                let bg = if theme.mode == ThemeMode::Dark {
-                    Color::rgb(38, 42, 52)
-                } else {
-                    Color::WHITE
-                };
-                fill_rounded_rect(canvas, row_r.x, row_r.y, row_r.w, row_r.h, 7, bg);
-                stroke_rounded_rect(canvas, row_r.x, row_r.y, row_r.w, row_r.h, 7, theme.divider);
+                crate::widgets::draw_card(canvas, row_r, 8, theme);
                 canvas.fill_rect(row_r.x + 6, row_r.y + 7, 3, 20, theme.accent);
                 draw_text_clipped(
                     canvas,
@@ -282,28 +273,24 @@ impl CalendarApp {
         let in_y = rect.bottom() - 44;
         let add_w = 28;
         let in_w = sw - add_w - 6;
-        fill_rounded_rect(canvas, sx, in_y, in_w, 28, 7, theme.window_bg);
-        stroke_rounded_rect(
+        crate::widgets::draw_input(
             canvas,
-            sx,
-            in_y,
-            in_w,
-            28,
-            7,
-            if self.input_focused { theme.accent } else { theme.divider },
+            Rect::new(sx, in_y, in_w, 28),
+            &self.input,
+            "Nuevo evento...",
+            self.input_focused,
+            ctx.cursor_blink_on,
+            false,
+            theme,
         );
-        if self.input.is_empty() {
-            draw_text_clipped(canvas, sx + 8, in_y + 7, in_w - 14, "Nuevo evento...", FontStyle::Ui12, theme.text_muted);
-        } else {
-            draw_text_clipped(canvas, sx + 8, in_y + 7, in_w - 14, &self.input, FontStyle::Ui12, theme.text_primary);
-        }
-        if self.input_focused && ctx.cursor_blink_on {
-            let cw = measure_text(&self.input, FontStyle::Ui12).0.min(in_w - 16);
-            canvas.fill_rect(sx + 8 + cw + 1, in_y + 6, 2, 16, theme.accent);
-        }
-
-        fill_rounded_rect(canvas, sx + in_w + 6, in_y, add_w, 28, 7, theme.accent);
-        draw_text(canvas, sx + in_w + 15, in_y + 6, "+", FontStyle::Ui14Bold, Color::WHITE);
+        crate::widgets::draw_button(
+            canvas,
+            Rect::new(sx + in_w + 6, in_y, add_w, 28),
+            "+",
+            crate::widgets::ButtonStyle::Primary,
+            false,
+            theme,
+        );
     }
 
     pub fn on_mouse_down(&mut self, rect: Rect, mx: i32, my: i32) -> AppAction {

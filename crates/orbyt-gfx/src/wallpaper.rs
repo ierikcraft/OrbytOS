@@ -10,14 +10,20 @@ pub enum WallpaperKind {
     SequoiaDawn,
     SilverMist,
     DeepSpace,
+    /// Layered waves of light, blue to warm (light mode default).
+    Tide,
+    /// The same waves at night (dark mode default).
+    TideNight,
 }
 
 impl WallpaperKind {
-    pub const ALL: [WallpaperKind; 4] = [
+    pub const ALL: [WallpaperKind; 6] = [
         WallpaperKind::ObsidianOrbit,
         WallpaperKind::SequoiaDawn,
         WallpaperKind::SilverMist,
         WallpaperKind::DeepSpace,
+        WallpaperKind::Tide,
+        WallpaperKind::TideNight,
     ];
 
     pub fn name(self) -> &'static str {
@@ -26,6 +32,8 @@ impl WallpaperKind {
             WallpaperKind::SequoiaDawn => "Crepúsculo Ártico",
             WallpaperKind::SilverMist => "Bruma Plateada",
             WallpaperKind::DeepSpace => "Espacio Profundo",
+            WallpaperKind::Tide => "Marea",
+            WallpaperKind::TideNight => "Marea Nocturna",
         }
     }
 }
@@ -63,6 +71,9 @@ pub fn render_wallpaper(
     kind: WallpaperKind,
     format: PixelFormat,
 ) -> Vec<u32> {
+    if matches!(kind, WallpaperKind::Tide | WallpaperKind::TideNight) {
+        return render_tide(width, height, kind == WallpaperKind::TideNight, format);
+    }
     let mut buf = vec![0u32; width * height];
     if width == 0 || height == 0 {
         return buf;
@@ -145,7 +156,7 @@ pub fn render_wallpaper(
                     g -= (tint2 * 6) >> 8;
                     (r, g, b)
                 }
-                WallpaperKind::DeepSpace => {
+                WallpaperKind::DeepSpace | WallpaperKind::Tide | WallpaperKind::TideNight => {
                     let top = Color::rgb(10, 11, 16);
                     let bot = Color::rgb(20, 23, 31);
                     let base = top.lerp(bot, ty);
@@ -223,4 +234,156 @@ pub fn render_image_wallpaper(width: usize, height: usize, rgba: &[u8], iw: u32,
         }
     }
     buf
+}
+
+// ─────────────────────────────── Marea (layered light waves) ───────────────────────────────
+
+/// sin(x) for any x (range reduction + 7th-order polynomial; plenty for gradients).
+fn fsin(x: f32) -> f32 {
+    const TAU: f32 = 6.283_185_5;
+    const PI: f32 = 3.141_592_7;
+    let mut x = x - TAU * ((x / TAU) as i32 as f32);
+    if x > PI {
+        x -= TAU;
+    } else if x < -PI {
+        x += TAU;
+    }
+    // Fold into [-pi/2, pi/2].
+    if x > PI / 2.0 {
+        x = PI - x;
+    } else if x < -PI / 2.0 {
+        x = -PI - x;
+    }
+    let x2 = x * x;
+    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0)))
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Smooth layered waves: each layer is a gradient sheet whose top edge is a sum of sines,
+/// lit along its crest and shaded just below the layer above it.
+fn render_tide(width: usize, height: usize, night: bool, format: PixelFormat) -> Vec<u32> {
+    let mut buf = vec![0u32; width * height];
+    if width == 0 || height == 0 {
+        return buf;
+    }
+    let w = width as f32;
+    let h = height as f32;
+    // (base height 0..1, amplitude, freq, phase, second freq, second amp, top colour, bottom colour)
+    let day = [
+        Layer { base: 0.30, amp: 0.07, f1: 1.3, p1: 0.4, f2: 3.1, a2: 0.025, top: [96.0, 150.0, 245.0], bot: [52.0, 92.0, 214.0] },
+        Layer { base: 0.44, amp: 0.08, f1: 1.1, p1: 2.1, f2: 2.7, a2: 0.03, top: [70.0, 110.0, 236.0], bot: [44.0, 60.0, 190.0] },
+        Layer { base: 0.57, amp: 0.07, f1: 1.6, p1: 4.0, f2: 3.6, a2: 0.02, top: [122.0, 96.0, 232.0], bot: [76.0, 54.0, 178.0] },
+        Layer { base: 0.70, amp: 0.06, f1: 1.2, p1: 1.0, f2: 2.9, a2: 0.025, top: [214.0, 112.0, 196.0], bot: [150.0, 70.0, 168.0] },
+        Layer { base: 0.83, amp: 0.05, f1: 1.5, p1: 3.2, f2: 3.3, a2: 0.02, top: [255.0, 160.0, 140.0], bot: [236.0, 104.0, 110.0] },
+    ];
+    let nite = [
+        Layer { base: 0.30, amp: 0.07, f1: 1.3, p1: 0.4, f2: 3.1, a2: 0.025, top: [30.0, 52.0, 120.0], bot: [16.0, 28.0, 82.0] },
+        Layer { base: 0.44, amp: 0.08, f1: 1.1, p1: 2.1, f2: 2.7, a2: 0.03, top: [26.0, 40.0, 112.0], bot: [14.0, 20.0, 70.0] },
+        Layer { base: 0.57, amp: 0.07, f1: 1.6, p1: 4.0, f2: 3.6, a2: 0.02, top: [52.0, 36.0, 118.0], bot: [26.0, 18.0, 70.0] },
+        Layer { base: 0.70, amp: 0.06, f1: 1.2, p1: 1.0, f2: 2.9, a2: 0.025, top: [104.0, 40.0, 112.0], bot: [56.0, 20.0, 74.0] },
+        Layer { base: 0.83, amp: 0.05, f1: 1.5, p1: 3.2, f2: 3.3, a2: 0.02, top: [170.0, 70.0, 84.0], bot: [100.0, 34.0, 56.0] },
+    ];
+    let layers = if night { &nite } else { &day };
+    let (sky_top, sky_bot) = if night {
+        ([8.0f32, 12.0, 30.0], [22.0f32, 36.0, 86.0])
+    } else {
+        ([150.0f32, 200.0, 255.0], [104.0f32, 160.0, 250.0])
+    };
+    let rim = if night { 70.0f32 } else { 120.0f32 };
+
+    // Upright strips, one job each: every column needs its own crests.
+    struct Out(*mut u32);
+    unsafe impl Sync for Out {}
+    let out = Out(buf.as_mut_ptr());
+    let out = &out;
+    const STRIP: usize = 32;
+    crate::par_for(width.div_ceil(STRIP), &|strip: usize| {
+    let mut edges = [0f32; 5];
+    for x in strip * STRIP..((strip + 1) * STRIP).min(width) {
+        let u = x as f32 / w * 6.283;
+        for (i, l) in layers.iter().enumerate() {
+            edges[i] = (l.base + l.amp * fsin(u * l.f1 + l.p1) + l.a2 * fsin(u * l.f2 + l.p1 * 1.7)) * h;
+        }
+        for y in 0..height {
+            let yf = y as f32;
+            // Near a crest, average 4 vertical sub-samples so the edges are anti-aliased.
+            let near = edges.iter().any(|e| (yf + 0.5 - e).abs() < 1.5);
+            let c = if near {
+                let mut acc = [0f32; 3];
+                for k in 0..4 {
+                    let s = tide_color(layers, &edges, yf + 0.125 + k as f32 * 0.25, h, sky_top, sky_bot, rim, night);
+                    acc[0] += s[0] * 0.25;
+                    acc[1] += s[1] * 0.25;
+                    acc[2] += s[2] * 0.25;
+                }
+                acc
+            } else {
+                tide_color(layers, &edges, yf + 0.5, h, sky_top, sky_bot, rim, night)
+            };
+            let dither = hash_noise(x, y) as f32;
+            let r = (c[0] + dither).clamp(0.0, 255.0) as u8;
+            let g = (c[1] + dither).clamp(0.0, 255.0) as u8;
+            let b = (c[2] + dither).clamp(0.0, 255.0) as u8;
+            // Inside the buffer, and no other strip writes this column.
+            unsafe { *out.0.add(y * width + x) = Color::rgb(r, g, b).to_pixel(format) };
+        }
+    }
+    });
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tide_color(layers: &[Layer; 5], edges: &[f32; 5], yf: f32, h: f32, sky_top: [f32; 3], sky_bot: [f32; 3], rim: f32, night: bool) -> [f32; 3] {
+    // Topmost layer whose crest is above this pixel.
+    let mut idx: i32 = -1;
+    for i in 0..5 {
+        if yf >= edges[i] {
+            idx = i as i32;
+        }
+    }
+    let mut c;
+    if idx < 0 {
+        c = mix3(sky_top, sky_bot, (yf / edges[0].max(1.0)).clamp(0.0, 1.0));
+        // A soft glow low in the sky.
+        let glow = smoothstep(edges[0] - h * 0.25, edges[0], yf) * 0.35;
+        c = mix3(c, [255.0, 255.0, 255.0], if night { glow * 0.2 } else { glow });
+    } else {
+        let i = idx as usize;
+        let l = &layers[i];
+        let next = if i + 1 < 5 { edges[i + 1] } else { h * 1.05 };
+        let span = (next - edges[i]).max(1.0);
+        let t = ((yf - edges[i]) / span).clamp(0.0, 1.0);
+        c = mix3(l.top, l.bot, t);
+        // Crest light: a bright line fading downward.
+        let d = yf - edges[i];
+        let crest = (1.0 - smoothstep(0.0, 26.0, d)) * rim / 255.0;
+        c = mix3(c, [255.0, 255.0, 255.0], crest * 0.55);
+        let line = (1.0 - smoothstep(0.0, 2.2, d)) * 0.5;
+        c = mix3(c, [255.0, 255.0, 255.0], line * rim / 255.0);
+        // Shade just above the next crest (that layer casts onto this one).
+        if i + 1 < 5 {
+            let shade = smoothstep(next - 60.0, next, yf) * 0.28;
+            c = mix3(c, [0.0, 0.0, 30.0], shade);
+        }
+    }
+    c
+}
+
+struct Layer {
+    base: f32,
+    amp: f32,
+    f1: f32,
+    p1: f32,
+    f2: f32,
+    a2: f32,
+    top: [f32; 3],
+    bot: [f32; 3],
 }

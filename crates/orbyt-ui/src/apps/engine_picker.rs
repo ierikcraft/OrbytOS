@@ -75,7 +75,7 @@ impl EnginePicker {
         let inner = w - PAD * 2;
         let sub = wrap(
             if self.first_run {
-                "Antes de empezar, elige con qué motor JavaScript quieres navegar. Puedes cambiarlo cuando quieras en los ajustes de Orbit."
+                "Antes de empezar, elige con qué motor JavaScript quieres navegar. Puedes cambiarlo cuando quieras en los ajustes de Orbit. Orbit aún no carga todas las páginas: de momento te recomendamos usar Chromium."
             } else {
                 "Elige con qué motor JavaScript se ejecutan las páginas. El cambio se aplica al recargar."
             },

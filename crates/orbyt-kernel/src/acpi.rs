@@ -11,6 +11,8 @@
 //! The firmware identity-maps physical memory and the tables live in ACPI memory that the
 //! kernel heap never uses, so they are read in place.
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::ptr::{read_unaligned, read_volatile, write_volatile};
 
 use crate::io::{inw, outb, outl, outw};
@@ -69,6 +71,8 @@ pub struct Info {
     pub pm1a_cnt: Gas,
     pub pm1b_cnt: Gas,
     pub sleep_ctl: Gas,
+    /// Port with what happened: the power button, among others.
+    pub pm1a_evt: u16,
     pub smi_cmd: u32,
     pub acpi_enable: u8,
     pub reset_reg: Gas,
@@ -81,6 +85,9 @@ pub struct Info {
     pub boot_arch_valid: bool,
     pub s5: Option<(u8, u8)>,
     pub hpet_base: u64,
+    /// Port of the 3.579545 MHz counter every PC has (0: none), and whether it has 32 bits.
+    pub pm_timer: u16,
+    pub pm_timer_32: bool,
     pub tables: u32,
 }
 
@@ -91,6 +98,7 @@ static INFO: SpinLock<Info> = SpinLock::new(Info {
     pm1a_cnt: Gas { space: 0, width: 0, addr: 0 },
     pm1b_cnt: Gas { space: 0, width: 0, addr: 0 },
     sleep_ctl: Gas { space: 0, width: 0, addr: 0 },
+    pm1a_evt: 0,
     smi_cmd: 0,
     acpi_enable: 0,
     reset_reg: Gas { space: 0, width: 0, addr: 0 },
@@ -101,8 +109,13 @@ static INFO: SpinLock<Info> = SpinLock::new(Info {
     boot_arch_valid: false,
     s5: None,
     hpet_base: 0,
+    pm_timer: 0,
+    pm_timer_32: false,
     tables: 0,
 });
+
+/// AML tables (DSDT + SSDTs) as (address, length), for resource scans.
+static AML: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
 
 #[inline]
 unsafe fn rd8(p: u64) -> u8 {
@@ -143,6 +156,36 @@ unsafe fn table_ok(p: u64) -> bool {
 
 unsafe fn sig(p: u64) -> [u8; 4] {
     [rd8(p), rd8(p + 1), rd8(p + 2), rd8(p + 3)]
+}
+
+/// Turns Intel VT-d translation off. Firmware with "kernel DMA protection" can hand over with
+/// it on, and then every disk, network or USB transfer of the kernel is silently blocked.
+unsafe fn dma_remapping_off(dmar: u64) {
+    let end = dmar + rd32(dmar + 4) as u64;
+    let mut p = dmar + 48;
+    while p + 16 <= end {
+        let (ty, len) = (rd16(p), rd16(p + 2) as u64);
+        if len < 4 {
+            break;
+        }
+        if ty == 0 {
+            let base = rd64(p + 8);
+            if crate::paging::map_mmio(base, 4096) {
+                let gsts = read_volatile((base + 0x1C) as *const u32);
+                if gsts != u32::MAX && gsts & (1 << 31) != 0 {
+                    // Bits 24, 26, 27, 29 and 30 are one-shot commands: never written back.
+                    write_volatile((base + 0x18) as *mut u32, gsts & 0x96FF_FFFF & !(1 << 31));
+                    let mut n = 0;
+                    while read_volatile((base + 0x1C) as *const u32) & (1 << 31) != 0 && n < 10_000_000 {
+                        n += 1;
+                        core::hint::spin_loop();
+                    }
+                    serial_println!("[ACPI] VT-d en {:#x}: protección DMA del firmware desactivada", base);
+                }
+            }
+        }
+        p += len;
+    }
 }
 
 /// Looks for the RSDP in the BIOS area (old firmware / CSM), when UEFI gave none.
@@ -202,6 +245,7 @@ pub fn init(rsdp: u64) {
                     ssdts[nssdt] = t;
                     nssdt += 1;
                 }
+                b"DMAR" => dma_remapping_off(t),
                 b"HPET" => {
                     let g = Gas::parse(t + 40);
                     if g.space == 0 && g.addr != 0 {
@@ -219,6 +263,7 @@ pub fn init(rsdp: u64) {
             dsdt = rd32(fadt + 40) as u64;
             info.smi_cmd = rd32(fadt + 48);
             info.acpi_enable = rd8(fadt + 52);
+            info.pm1a_evt = rd32(fadt + 56) as u16;
             let pm1a = rd32(fadt + 64) as u64;
             let pm1b = rd32(fadt + 68) as u64;
             info.pm1a_cnt = Gas { space: 1, width: 16, addr: pm1a };
@@ -230,6 +275,10 @@ pub fn init(rsdp: u64) {
             }
             let flags = if len >= 116 { rd32(fadt + 112) } else { 0 };
             info.hw_reduced = flags & (1 << 20) != 0;
+            if !info.hw_reduced && len >= 92 && rd8(fadt + 91) >= 4 {
+                info.pm_timer = rd32(fadt + 76) as u16;
+                info.pm_timer_32 = flags & (1 << 8) != 0;
+            }
             if len >= 129 {
                 info.reset_reg = Gas::parse(fadt + 116);
                 info.reset_value = rd8(fadt + 128);
@@ -259,9 +308,15 @@ pub fn init(rsdp: u64) {
             }
         }
 
+        let mut aml = Vec::new();
         if dsdt != 0 && table_ok(dsdt) {
             info.s5 = find_s5(dsdt);
+            aml.push((dsdt, rd32(dsdt + 4) as u64));
         }
+        for &t in &ssdts[..nssdt] {
+            aml.push((t, rd32(t + 4) as u64));
+        }
+        *AML.lock() = aml;
         for &s in &ssdts[..nssdt] {
             if info.s5.is_none() {
                 info.s5 = find_s5(s);
@@ -345,6 +400,39 @@ unsafe fn enable_acpi_mode(info: &Info) {
     }
 }
 
+/// The power button and the special keys are for the system from now on, not for the firmware.
+/// True if the button can be asked about with `power_pressed`.
+pub fn take_over() -> bool {
+    let info = info();
+    if !info.present || info.hw_reduced || info.pm1a_evt == 0 {
+        return false;
+    }
+    unsafe {
+        enable_acpi_mode(&info);
+        // The press that switched the computer on does not count.
+        outw(info.pm1a_evt, 1 << 8);
+        info.pm1a_cnt.valid() && info.pm1a_cnt.read16() & 1 != 0
+    }
+}
+
+pub fn power_pressed() -> bool {
+    let port = info().pm1a_evt;
+    unsafe {
+        let v = inw(port);
+        if v == 0xFFFF || v & 1 << 8 == 0 {
+            return false;
+        }
+        outw(port, 1 << 8);
+    }
+    true
+}
+
+/// The tables with programs: the DSDT and then the SSDTs.
+pub fn aml_tables() -> Vec<Vec<u8>> {
+    let t = AML.lock().clone();
+    t.into_iter().map(|(p, n)| (0..n).map(|i| unsafe { rd8(p + i) }).collect()).collect()
+}
+
 /// Powers the machine off through ACPI S5. Returns only if that did not work.
 pub fn power_off() {
     let info = info();
@@ -411,4 +499,153 @@ pub fn reset() {
             core::hint::spin_loop();
         }
     }
+}
+
+/// An `I2cSerialBusV2` resource found in the AML: a device on an I2C bus.
+#[derive(Clone, Debug)]
+pub struct I2cRes {
+    /// 0 (only in HID devices): the firmware fills it in while starting, with code not run here.
+    pub address: u16,
+    pub speed: u32,
+    /// ACPI path of the I2C controller, e.g. `\_SB.PC00.I2C0`.
+    pub controller: String,
+    /// It belongs to a "HID over I2C" device (touchpad, touch screen).
+    pub hid: bool,
+}
+
+/// Every I2C serial-bus resource descriptor in the DSDT/SSDTs (found by scanning the raw
+/// AML for the descriptor, ACPI 6.4.3.8.2: tag 0x8E, serial bus type 1). Without an AML
+/// interpreter this cannot tell which device each belongs to, so it lists them all.
+pub fn i2c_resources() -> Vec<I2cRes> {
+    let mut out: Vec<I2cRes> = Vec::new();
+    let hids = devices_with(&["PNP0C50", "ACPI0C50"]);
+    let tables = AML.lock().clone();
+    for (base, len) in tables {
+        let end = base + len;
+        let mut p = base + 36;
+        unsafe {
+            while p + 20 < end {
+                if rd8(p) != 0x8E || rd8(p + 5) != 1 {
+                    p += 1;
+                    continue;
+                }
+                let dlen = rd16(p + 1) as u64;
+                let tlen = rd16(p + 10) as u64;
+                let speed = rd32(p + 12);
+                let addr = rd16(p + 16);
+                if !(12..=256).contains(&dlen) || tlen < 6 || 12 + tlen > dlen + 3 || p + 3 + dlen > end
+                    || !(10_000..=3_400_000).contains(&speed) || addr > 0x3FF
+                {
+                    p += 1;
+                    continue;
+                }
+                let mut name = String::new();
+                let mut q = p + 12 + tlen;
+                while q < p + 3 + dlen && rd8(q) != 0 && name.len() < 64 {
+                    let c = rd8(q);
+                    if !(c == b'\\' || c == b'^' || c == b'.' || c == b'_' || c.is_ascii_alphanumeric()) {
+                        break;
+                    }
+                    name.push(c as char);
+                    q += 1;
+                }
+                if !name.is_empty() && !out.iter().any(|r| r.address == addr && r.controller == name) {
+                    let hid = hids.iter().any(|&(a, b)| a <= p && p < b);
+                    if hid || addr != 0 {
+                        out.push(I2cRes { address: addr, speed, controller: name, hid });
+                    }
+                }
+                p += 3 + dlen;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` (an ACPI id such as "AMDI0010") appears in the AML.
+pub fn aml_has(text: &str) -> bool {
+    let b = text.as_bytes();
+    let tables = AML.lock().clone();
+    tables.into_iter().any(|(base, len)| {
+        (base + 36..(base + len).saturating_sub(b.len() as u64))
+            .any(|p| unsafe { (0..b.len()).all(|i| rd8(p + i as u64) == b[i]) })
+    })
+}
+
+/// Bases of the `Memory32Fixed` resources in the AML that lie in `[from, to)`: where devices
+/// that are not on the PCI bus (AMD's I2C controllers) have their registers.
+pub fn fixed_memory(from: u32, to: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let tables = AML.lock().clone();
+    for (base, len) in tables {
+        let mut p = base + 36;
+        while p + 12 < base + len {
+            unsafe {
+                if rd8(p) == 0x86 && rd16(p + 1) == 9 {
+                    let a = rd32(p + 4);
+                    if (from..to).contains(&a) && !out.contains(&a) {
+                        out.push(a);
+                    }
+                }
+            }
+            p += 1;
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Where the AML describes each device that has one of these ids: (start, end).
+fn devices_with(ids: &[&str]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let tables = AML.lock().clone();
+    for (base, len) in tables {
+        let end = base + len;
+        for p in base + 36..end.saturating_sub(8) {
+            unsafe {
+                // DeviceOp, length (1 to 4 bytes), name...
+                if rd8(p) != 0x5B || rd8(p + 1) != 0x82 {
+                    continue;
+                }
+                let lead = rd8(p + 2);
+                let more = (lead >> 6) as u64;
+                let mut size = if more == 0 { lead as u64 } else { (lead & 0xF) as u64 };
+                for k in 0..more {
+                    size |= (rd8(p + 3 + k) as u64) << (4 + 8 * k);
+                }
+                let stop = p + 2 + size;
+                // A device that holds others would claim theirs: the ones wanted are small.
+                if !(16..16384).contains(&size) || stop > end {
+                    continue;
+                }
+                if ids.iter().any(|id| (p..stop - 8).any(|q| is_id(q, id))) {
+                    out.push((p, stop));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the AML at `p` is this id, as a string or compressed.
+unsafe fn is_id(p: u64, id: &str) -> bool {
+    let b = id.as_bytes();
+    if rd8(p) == 0x0D {
+        return (0..b.len()).all(|i| rd8(p + 1 + i as u64) == b[i]);
+    }
+    if rd8(p) != 0x0C || b.len() != 7 {
+        return false;
+    }
+    let c = |x: u8| ((x - b'@') & 0x1F) as u16;
+    let hex = |x: u8| (x as char).to_digit(16).unwrap_or(0) as u8;
+    let w = (c(b[0]) << 10) | (c(b[1]) << 5) | c(b[2]);
+    let eisa = [(w >> 8) as u8, w as u8, (hex(b[3]) << 4) | hex(b[4]), (hex(b[5]) << 4) | hex(b[6])];
+    (0..4).all(|i| rd8(p + 1 + i) == eisa[i as usize])
+}
+
+/// True if a device with this EISA/PNP id (e.g. "PNP0C50", HID over I2C) is in the AML,
+/// either as a string or as a compressed EisaId.
+pub fn has_pnp_id(id: &str) -> bool {
+    let tables = AML.lock().clone();
+    tables.into_iter().any(|(base, len)| (base + 36..(base + len).saturating_sub(16)).any(|p| unsafe { is_id(p, id) }))
 }

@@ -1366,11 +1366,34 @@ pub fn tls_request_ka(
         }
     }
     let mut conn = TlsConn::connect(dst_ip, dst_port, server_name, timeout_ms)?;
-    let out = conn.request(req_bytes, timeout_ms, max_bytes);
-    if keep_alive && out.is_ok() {
-        pool_put(conn);
+    match conn.request(req_bytes, timeout_ms, max_bytes) {
+        Ok(out) => {
+            if keep_alive {
+                pool_put(conn);
+            }
+            Ok(out)
+        }
+        Err(first_error)
+            if keep_alive
+                && matches!(first_error, "TLS: registro incompleto" | "TLS: sin respuesta HTTPS") =>
+        {
+            // Some servers or virtual network paths truncate an otherwise valid TLS stream.
+            // Retry an idempotent request once on a clean connection; never weaken certificate
+            // checks or reuse the damaged TLS state.
+            drop(conn);
+            let retry_timeout = timeout_ms.min(8_000);
+            let mut retry = TlsConn::connect(dst_ip, dst_port, server_name, retry_timeout)
+                .map_err(|_| first_error)?;
+            match retry.request(req_bytes, retry_timeout, max_bytes) {
+                Ok(out) => {
+                    pool_put(retry);
+                    Ok(out)
+                }
+                Err(_) => Err(first_error),
+            }
+        }
+        Err(error) => Err(error),
     }
-    out
 }
 
 /// Performs a native bare-metal TLS 1.3 request-response over a new connection.

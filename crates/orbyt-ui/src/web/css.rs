@@ -94,6 +94,24 @@ pub enum Pseudo {
     Focus,
     Never,
     Always,
+    Hover,
+    Active,
+    FocusWithin,
+    Target,
+    TargetWithin,
+    PlaceholderShown,
+    Open,
+    Indeterminate,
+    ReadOnly,
+    ReadWrite,
+    Invalid,
+    Valid,
+    InRange,
+    OutOfRange,
+    Default,
+    Lang(String),
+    Dir(bool),
+    Modal,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -795,11 +813,27 @@ fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<Pseudo> {
         "enabled" => Pseudo::Enabled,
         "required" => Pseudo::Required,
         "optional" => Pseudo::Optional,
-        "focus" | "focus-within" | "focus-visible" => Pseudo::Focus,
-        "hover" | "active" | "visited" | "target" | "target-within" | "fullscreen" | "modal" | "open"
-        | "popover-open" | "indeterminate" | "invalid" | "user-invalid" | "placeholder-shown" | "autofill"
-        | "read-only" | "playing" | "paused" | "picture-in-picture" | "default" | "defined" => Pseudo::Never,
-        "valid" | "read-write" | "in-range" | "scope" | "lang" | "dir" | "host" | "local-link" => Pseudo::Always,
+        "focus" | "focus-visible" => Pseudo::Focus,
+        "focus-within" => Pseudo::FocusWithin,
+        "hover" => Pseudo::Hover,
+        "active" => Pseudo::Active,
+        "target" => Pseudo::Target,
+        "target-within" => Pseudo::TargetWithin,
+        "placeholder-shown" => Pseudo::PlaceholderShown,
+        "open" | "popover-open" => Pseudo::Open,
+        "modal" => Pseudo::Modal,
+        "indeterminate" => Pseudo::Indeterminate,
+        "read-only" => Pseudo::ReadOnly,
+        "read-write" => Pseudo::ReadWrite,
+        "invalid" | "user-invalid" => Pseudo::Invalid,
+        "valid" | "user-valid" => Pseudo::Valid,
+        "in-range" => Pseudo::InRange,
+        "out-of-range" => Pseudo::OutOfRange,
+        "default" => Pseudo::Default,
+        "lang" => Pseudo::Lang(arg.map(|a| a.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase()).unwrap_or_default()),
+        "dir" => Pseudo::Dir(arg.map(|a| a.trim().eq_ignore_ascii_case("rtl")).unwrap_or(false)),
+        "visited" | "fullscreen" | "autofill" | "playing" | "paused" | "picture-in-picture" | "blank" | "current" | "past" | "future" => Pseudo::Never,
+        "defined" | "scope" | "host" | "local-link" | "user-valid-ignored" => Pseudo::Always,
         _ => return None,
     })
 }
@@ -856,6 +890,133 @@ pub struct MatchCtx<'a> {
     pub dom: &'a Dom,
     pub sib: &'a [SibInfo],
     pub focused: Option<NodeId>,
+    pub ui: UiState<'a>,
+}
+
+/// Interaction state used by dynamic pseudo-classes (:hover, :active, :target, :placeholder-shown…).
+#[derive(Clone, Copy, Default)]
+pub struct UiState<'a> {
+    pub hover: Option<NodeId>,
+    pub active: Option<NodeId>,
+    pub target: Option<NodeId>,
+    /// Live values of form controls (typed text), keyed by node.
+    pub values: Option<&'a alloc::collections::BTreeMap<NodeId, String>>,
+    /// Treat :hover / :active as matching any element (used to find hover-sensitive nodes).
+    pub any_state: bool,
+}
+
+/// True when `inner` is `n` or one of its descendants.
+fn is_inclusive_ancestor(dom: &Dom, n: NodeId, inner: Option<NodeId>) -> bool {
+    let mut cur = inner;
+    let mut guard = 0;
+    while let Some(c) = cur {
+        if c == n {
+            return true;
+        }
+        guard += 1;
+        if guard > 4096 {
+            break;
+        }
+        cur = dom.nodes[c].parent;
+    }
+    false
+}
+
+fn control_value<'a>(cx: &'a MatchCtx, n: NodeId, e: &'a super::dom::ElementData) -> String {
+    if let Some(v) = cx.ui.values.and_then(|m| m.get(&n)) {
+        return v.clone();
+    }
+    if e.tag == "textarea" {
+        return cx.dom.text_content(n);
+    }
+    String::from(e.attr("value").unwrap_or(""))
+}
+
+fn input_type(e: &super::dom::ElementData) -> String {
+    e.attr("type").unwrap_or("text").to_ascii_lowercase()
+}
+
+fn is_text_control(e: &super::dom::ElementData) -> bool {
+    match e.tag.as_str() {
+        "textarea" => true,
+        "input" => !matches!(input_type(e).as_str(), "checkbox" | "radio" | "submit" | "button" | "reset" | "image" | "hidden" | "range" | "color" | "file"),
+        _ => false,
+    }
+}
+
+/// Basic constraint validation: required, minlength/maxlength, pattern-less type checks, min/max.
+fn control_valid(cx: &MatchCtx, n: NodeId, e: &super::dom::ElementData) -> bool {
+    if !matches!(e.tag.as_str(), "input" | "textarea" | "select") || e.attr("disabled").is_some() {
+        return true;
+    }
+    let ty = input_type(e);
+    if e.tag == "input" && (ty == "checkbox" || ty == "radio") {
+        return e.attr("required").is_none() || e.attr("checked").is_some();
+    }
+    let v = control_value(cx, n, e);
+    if v.is_empty() {
+        return e.attr("required").is_none();
+    }
+    let len = v.chars().count();
+    if let Some(m) = e.attr("minlength").and_then(|x| x.trim().parse::<usize>().ok()) {
+        if len < m {
+            return false;
+        }
+    }
+    if let Some(m) = e.attr("maxlength").and_then(|x| x.trim().parse::<usize>().ok()) {
+        if len > m {
+            return false;
+        }
+    }
+    match ty.as_str() {
+        "email" => {
+            let at = v.find('@');
+            return matches!(at, Some(p) if p > 0 && v[p + 1..].contains('.') && !v.ends_with('.')) && !v.contains(' ');
+        }
+        "url" => return v.contains("://"),
+        "number" | "range" => {
+            let Ok(x) = v.trim().parse::<f64>() else { return false };
+            return in_range(e, x);
+        }
+        _ => {}
+    }
+    true
+}
+
+fn in_range(e: &super::dom::ElementData, x: f64) -> bool {
+    if let Some(m) = e.attr("min").and_then(|x| x.trim().parse::<f64>().ok()) {
+        if x < m {
+            return false;
+        }
+    }
+    if let Some(m) = e.attr("max").and_then(|x| x.trim().parse::<f64>().ok()) {
+        if x > m {
+            return false;
+        }
+    }
+    true
+}
+
+fn lang_of(dom: &Dom, n: NodeId) -> String {
+    let mut cur = Some(n);
+    while let Some(c) = cur {
+        if let Some(l) = dom.attr(c, "lang").or_else(|| dom.attr(c, "xml:lang")) {
+            return l.to_ascii_lowercase();
+        }
+        cur = dom.nodes[c].parent;
+    }
+    String::new()
+}
+
+fn dir_rtl(dom: &Dom, n: NodeId) -> bool {
+    let mut cur = Some(n);
+    while let Some(c) = cur {
+        if let Some(d) = dom.attr(c, "dir") {
+            return d.eq_ignore_ascii_case("rtl");
+        }
+        cur = dom.nodes[c].parent;
+    }
+    false
 }
 
 fn nth_match(a: i32, b: i32, pos: i32) -> bool {
@@ -924,7 +1085,7 @@ pub fn compound_matches(cx: &MatchCtx, n: NodeId, c: &Compound) -> bool {
                 let d = cx.dom;
                 list.iter().any(|s| {
                     d.find(n, &|dd: &Dom, x| x != n && matches!(dd.nodes[x].kind, NodeKind::Element(_)) && {
-                        let inner = MatchCtx { dom: dd, sib: cx.sib, focused: cx.focused };
+                        let inner = MatchCtx { dom: dd, sib: cx.sib, focused: cx.focused, ui: cx.ui };
                         matches_selector(&inner, x, s)
                     })
                     .is_some()
@@ -945,6 +1106,39 @@ pub fn compound_matches(cx: &MatchCtx, n: NodeId, c: &Compound) -> bool {
             Pseudo::Focus => cx.focused == Some(n),
             Pseudo::Never => false,
             Pseudo::Always => true,
+            Pseudo::Hover => cx.ui.any_state || is_inclusive_ancestor(cx.dom, n, cx.ui.hover),
+            Pseudo::Active => cx.ui.any_state || is_inclusive_ancestor(cx.dom, n, cx.ui.active),
+            Pseudo::FocusWithin => is_inclusive_ancestor(cx.dom, n, cx.focused),
+            Pseudo::Target => cx.ui.target == Some(n),
+            Pseudo::TargetWithin => is_inclusive_ancestor(cx.dom, n, cx.ui.target),
+            Pseudo::PlaceholderShown => is_text_control(e) && e.attr("placeholder").is_some() && control_value(cx, n, e).is_empty(),
+            Pseudo::Open => matches!(e.tag.as_str(), "details" | "dialog") && e.attr("open").is_some(),
+            Pseudo::Modal => e.tag == "dialog" && e.attr("open").is_some() && e.attr("data-orbit-modal").is_some(),
+            Pseudo::Indeterminate => {
+                (e.tag == "input" && input_type(e) == "checkbox" && e.attr("indeterminate").is_some())
+                    || (e.tag == "progress" && e.attr("value").is_none())
+            }
+            Pseudo::ReadOnly | Pseudo::ReadWrite => {
+                let rw = (is_text_control(e) && e.attr("readonly").is_none() && e.attr("disabled").is_none())
+                    || e.attr("contenteditable").map(|v| v != "false").unwrap_or(false);
+                rw == matches!(p, Pseudo::ReadWrite)
+            }
+            Pseudo::Invalid => !control_valid(cx, n, e) || (e.tag == "form" && cx.dom.find(n, &|d: &Dom, x| x != n && d.elem(x).map(|ee| !control_valid(cx, x, ee)).unwrap_or(false)).is_some()),
+            Pseudo::Valid => matches!(e.tag.as_str(), "input" | "textarea" | "select" | "form" | "fieldset") && control_valid(cx, n, e),
+            Pseudo::InRange | Pseudo::OutOfRange => {
+                if e.tag != "input" || !matches!(input_type(e).as_str(), "number" | "range" | "date" | "time") || (e.attr("min").is_none() && e.attr("max").is_none()) {
+                    false
+                } else {
+                    let ok = control_value(cx, n, e).trim().parse::<f64>().map(|x| in_range(e, x)).unwrap_or(true);
+                    ok == matches!(p, Pseudo::InRange)
+                }
+            }
+            Pseudo::Default => e.attr("checked").is_some() || e.attr("selected").is_some() || (e.tag == "button" && e.attr("type").map(|t| t.eq_ignore_ascii_case("submit")).unwrap_or(true) && cx.dom.nodes[n].parent.is_some()),
+            Pseudo::Lang(l) => {
+                let lv = lang_of(cx.dom, n);
+                !l.is_empty() && (lv == *l || (lv.starts_with(l.as_str()) && lv.as_bytes().get(l.len()) == Some(&b'-')))
+            }
+            Pseudo::Dir(rtl) => dir_rtl(cx.dom, n) == *rtl,
         };
         if !ok {
             return false;
@@ -1338,21 +1532,11 @@ pub fn parse_color(v: &str) -> Option<Color> {
                 let args = split_top(inner, b',');
                 return args.first().and_then(|a| parse_color(a.trim()));
             }
-            "color-mix" => {
-                // color-mix(in srgb, A p%, B): approximate with A.
-                let args = split_top(inner, b',');
-                if args.len() >= 2 {
-                    let a_tok = args[1].trim().split_whitespace().next().unwrap_or("");
-                    return parse_color(a_tok);
-                }
-                return None;
-            }
-            "oklch" | "oklab" | "lab" | "lch" | "hwb" | "color" => {
-                // Rough: lightness only → gray, keeps contrast sensible.
-                let l = parts.first().and_then(|x| parse_num_pct(x, 1.0)).unwrap_or(0.5);
-                let l = if l > 1.0 { l / 100.0 } else { l };
-                let v = clamp_u8(l * 255.0);
-                return Some(Color::rgb(v, v, v));
+            "color-mix" => return color_mix(inner),
+            "oklab" | "oklch" | "lab" | "lch" | "hwb" | "color" => {
+                let a = alpha_sep.and_then(parse_alpha).unwrap_or(1.0);
+                let (r, g, b) = wide_gamut_rgb(fname, &parts)?;
+                return Some(Color::rgba(clamp_u8((r * 255.0) as f32), clamp_u8((g * 255.0) as f32), clamp_u8((b * 255.0) as f32), clamp_u8(a * 255.0)));
             }
             _ => return None,
         }
@@ -1361,6 +1545,260 @@ pub fn parse_color(v: &str) -> Option<Color> {
         .iter()
         .find(|(n, _)| *n == lower)
         .map(|(_, v)| Color::rgb((v >> 16) as u8, (v >> 8) as u8, *v as u8))
+}
+
+// ───────────────────────────── modern color spaces ─────────────────────────────
+
+fn powf(x: f64, y: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    crate::javakit_rt::exp(crate::javakit_rt::ln(x) * y)
+}
+
+fn srgb_encode(c: f64) -> f64 {
+    let a = c.abs();
+    let v = if a <= 0.003_130_8 { 12.92 * a } else { 1.055 * powf(a, 1.0 / 2.4) - 0.055 };
+    if c < 0.0 { -v } else { v }
+}
+
+fn srgb_decode(c: f64) -> f64 {
+    let a = c.abs();
+    let v = if a <= 0.040_45 { a / 12.92 } else { powf((a + 0.055) / 1.055, 2.4) };
+    if c < 0.0 { -v } else { v }
+}
+
+/// Angle in degrees from `120`, `120deg`, `0.5turn`, `2rad`, `100grad`.
+fn parse_hue(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s == "none" {
+        return Some(0.0);
+    }
+    let (num, mul) = if let Some(v) = s.strip_suffix("deg") {
+        (v, 1.0)
+    } else if let Some(v) = s.strip_suffix("grad") {
+        (v, 0.9)
+    } else if let Some(v) = s.strip_suffix("rad") {
+        (v, 180.0 / core::f64::consts::PI)
+    } else if let Some(v) = s.strip_suffix("turn") {
+        (v, 360.0)
+    } else {
+        (s, 1.0)
+    };
+    num.trim().parse::<f64>().ok().map(|v| v * mul)
+}
+
+/// Number or percentage; `pct_full` is what 100% means.
+fn num_or_pct(s: &str, pct_full: f64) -> Option<f64> {
+    let s = s.trim();
+    if s == "none" {
+        return Some(0.0);
+    }
+    if let Some(p) = s.strip_suffix('%') {
+        return p.trim().parse::<f64>().ok().map(|v| v / 100.0 * pct_full);
+    }
+    s.parse::<f64>().ok()
+}
+
+fn oklab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548 * b;
+    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+    (
+        4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3,
+        -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3,
+        -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701 * s3,
+    )
+}
+
+fn linear_to_oklab(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let l = 0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b;
+    let m = 0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b;
+    let s = 0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b;
+    let (l_, m_, s_) = (crate::javakit_rt::cbrt(l), crate::javakit_rt::cbrt(m), crate::javakit_rt::cbrt(s));
+    (
+        0.210_454_255_3 * l_ + 0.793_617_785 * m_ - 0.004_072_046_8 * s_,
+        1.977_998_495_1 * l_ - 2.428_592_205 * m_ + 0.450_593_709_9 * s_,
+        0.025_904_037_1 * l_ + 0.782_771_766_2 * m_ - 0.808_675_766 * s_,
+    )
+}
+
+/// CIE Lab (D50) → linear sRGB (D65, Bradford adapted).
+fn lab_to_linear(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let k = 24389.0 / 27.0;
+    let e = 216.0 / 24389.0;
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let x = if fx * fx * fx > e { fx * fx * fx } else { (116.0 * fx - 16.0) / k };
+    let y = if l > k * e { fy * fy * fy } else { l / k };
+    let z = if fz * fz * fz > e { fz * fz * fz } else { (116.0 * fz - 16.0) / k };
+    let (x, y, z) = (x * 0.964_22, y, z * 0.825_21);
+    (
+        3.134_136 * x - 1.617_386 * y - 0.490_662 * z,
+        -0.978_795 * x + 1.916_254 * y + 0.033_443 * z,
+        0.071_955 * x - 0.228_977 * y + 1.405_386 * z,
+    )
+}
+
+fn hue_cos_sin(h: f64) -> (f64, f64) {
+    let r = h * core::f64::consts::PI / 180.0;
+    (crate::javakit_rt::cos(r), crate::javakit_rt::sin(r))
+}
+
+/// Gamma-encoded sRGB (0..1, clamped) for the modern color functions.
+fn wide_gamut_rgb(fname: &str, parts: &[&str]) -> Option<(f64, f64, f64)> {
+    let lin = |c: (f64, f64, f64)| (srgb_encode(c.0), srgb_encode(c.1), srgb_encode(c.2));
+    let rgb = match fname {
+        "oklab" => {
+            if parts.len() < 3 {
+                return None;
+            }
+            let l = num_or_pct(parts[0], 1.0)?;
+            lin(oklab_to_linear(l, num_or_pct(parts[1], 0.4)?, num_or_pct(parts[2], 0.4)?))
+        }
+        "oklch" => {
+            if parts.len() < 3 {
+                return None;
+            }
+            let l = num_or_pct(parts[0], 1.0)?;
+            let c = num_or_pct(parts[1], 0.4)?;
+            let (hc, hs) = hue_cos_sin(parse_hue(parts[2])?);
+            lin(oklab_to_linear(l, c * hc, c * hs))
+        }
+        "lab" => {
+            if parts.len() < 3 {
+                return None;
+            }
+            let l = num_or_pct(parts[0], 100.0)?;
+            lin(lab_to_linear(l, num_or_pct(parts[1], 125.0)?, num_or_pct(parts[2], 125.0)?))
+        }
+        "lch" => {
+            if parts.len() < 3 {
+                return None;
+            }
+            let l = num_or_pct(parts[0], 100.0)?;
+            let c = num_or_pct(parts[1], 150.0)?;
+            let (hc, hs) = hue_cos_sin(parse_hue(parts[2])?);
+            lin(lab_to_linear(l, c * hc, c * hs))
+        }
+        "hwb" => {
+            if parts.len() < 3 {
+                return None;
+            }
+            let h = parse_hue(parts[0])?;
+            let mut w = num_or_pct(parts[1], 1.0)?;
+            let mut bl = num_or_pct(parts[2], 1.0)?;
+            if !parts[1].ends_with('%') && w > 1.0 {
+                w /= 100.0;
+            }
+            if !parts[2].ends_with('%') && bl > 1.0 {
+                bl /= 100.0;
+            }
+            if w + bl >= 1.0 {
+                let g = w / (w + bl);
+                (g, g, g)
+            } else {
+                let (r, g, b) = hsl_to_rgb(h as f32, 1.0, 0.5);
+                let f = |c: u8| c as f64 / 255.0 * (1.0 - w - bl) + w;
+                (f(r), f(g), f(b))
+            }
+        }
+        _ => {
+            // color(<space> c1 c2 c3)
+            if parts.len() < 4 {
+                return None;
+            }
+            let c = |i: usize| num_or_pct(parts[i], 1.0);
+            let (a, b, d) = (c(1)?, c(2)?, c(3)?);
+            match parts[0] {
+                "srgb-linear" => lin((a, b, d)),
+                "display-p3" => {
+                    let (a, b, d) = (srgb_decode(a), srgb_decode(b), srgb_decode(d));
+                    lin((
+                        1.224_940_2 * a - 0.224_940_2 * b,
+                        -0.042_056_9 * a + 1.042_056_9 * b,
+                        -0.019_637_6 * a - 0.078_636_1 * b + 1.098_273_7 * d,
+                    ))
+                }
+                "xyz" | "xyz-d65" => lin((
+                    3.240_970 * a - 1.537_383 * b - 0.498_611 * d,
+                    -0.969_244 * a + 1.875_968 * b + 0.041_555 * d,
+                    0.055_630 * a - 0.203_977 * b + 1.056_972 * d,
+                )),
+                _ => (a, b, d),
+            }
+        }
+    };
+    let cl = |v: f64| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+    Some((cl(rgb.0), cl(rgb.1), cl(rgb.2)))
+}
+
+/// `color-mix(in <space>, A [p%], B [q%])`, interpolated in sRGB, linear sRGB or Oklab.
+fn color_mix(inner: &str) -> Option<Color> {
+    let args = split_top(inner, b',');
+    if args.len() < 3 {
+        return None;
+    }
+    let space = args[0].trim().trim_start_matches("in").trim();
+    let space = space.split_whitespace().next().unwrap_or("srgb");
+    let item = |a: &str| -> Option<(Color, Option<f64>)> {
+        let a = a.trim();
+        // percentage may be before or after the color
+        let toks: Vec<&str> = a.rsplitn(2, ' ').collect();
+        if toks.len() == 2 && toks[0].ends_with('%') {
+            return Some((parse_color(toks[1].trim())?, toks[0].trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)));
+        }
+        let toks: Vec<&str> = a.splitn(2, ' ').collect();
+        if toks.len() == 2 && toks[0].ends_with('%') {
+            return Some((parse_color(toks[1].trim())?, toks[0].trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)));
+        }
+        Some((parse_color(a)?, None))
+    };
+    let (c1, p1) = item(args[1])?;
+    let (c2, p2) = item(args[2])?;
+    let (mut p1, mut p2) = match (p1, p2) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => (a, 1.0 - a),
+        (None, Some(b)) => (1.0 - b, b),
+        (None, None) => (0.5, 0.5),
+    };
+    let sum = p1 + p2;
+    if sum <= 0.0 {
+        return None;
+    }
+    let alpha_mul = if sum < 1.0 { sum } else { 1.0 };
+    p1 /= sum;
+    p2 /= sum;
+    let a1 = c1.a as f64 / 255.0;
+    let a2 = c2.a as f64 / 255.0;
+    let alpha = a1 * p1 + a2 * p2;
+    let ch = |c: Color| (c.r as f64 / 255.0, c.g as f64 / 255.0, c.b as f64 / 255.0);
+    let (x1, x2) = (ch(c1), ch(c2));
+    let conv = |c: (f64, f64, f64)| -> (f64, f64, f64) {
+        match space {
+            "srgb-linear" => (srgb_decode(c.0), srgb_decode(c.1), srgb_decode(c.2)),
+            "oklab" | "oklch" | "lab" | "lch" | "xyz" | "xyz-d65" | "xyz-d50" => linear_to_oklab(srgb_decode(c.0), srgb_decode(c.1), srgb_decode(c.2)),
+            _ => c,
+        }
+    };
+    let back = |c: (f64, f64, f64)| -> (f64, f64, f64) {
+        match space {
+            "srgb-linear" => (srgb_encode(c.0), srgb_encode(c.1), srgb_encode(c.2)),
+            "oklab" | "oklch" | "lab" | "lch" | "xyz" | "xyz-d65" | "xyz-d50" => {
+                let l = oklab_to_linear(c.0, c.1, c.2);
+                (srgb_encode(l.0), srgb_encode(l.1), srgb_encode(l.2))
+            }
+            _ => c,
+        }
+    };
+    let (y1, y2) = (conv(x1), conv(x2));
+    // premultiplied interpolation
+    let mix = |u: f64, v: f64| if alpha > 0.0 { (u * a1 * p1 + v * a2 * p2) / alpha } else { u * p1 + v * p2 };
+    let r = back((mix(y1.0, y2.0), mix(y1.1, y2.1), mix(y1.2, y2.2)));
+    let f = |v: f64| clamp_u8((v.clamp(0.0, 1.0) * 255.0) as f32);
+    Some(Color::rgba(f(r.0), f(r.1), f(r.2), clamp_u8((alpha * alpha_mul * 255.0) as f32)))
 }
 
 /// Heuristic boxed selector used by Pseudo lists (kept for API completeness).

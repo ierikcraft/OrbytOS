@@ -20,7 +20,10 @@ use crate::timer;
 
 // ─────────────────────────── Memoria DMA ───────────────────────────
 
-/// Bloque de memoria física contigua, alineada y a cero, por debajo de 4 GiB.
+/// Algún controlador solo alcanza los primeros 4 GiB.
+static ONLY_32: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Bloque de memoria física contigua, alineada, a cero y al alcance de los controladores.
 pub struct DmaBuf {
     ptr: *mut u8,
     layout: Layout,
@@ -36,7 +39,7 @@ impl DmaBuf {
             serial_println!("[USB][ERR] sin memoria DMA ({} B)", size);
             return None;
         }
-        if (ptr as u64) + size as u64 > 0x1_0000_0000 {
+        if (ptr as u64) + size as u64 > 0x1_0000_0000 && ONLY_32.load(Ordering::Relaxed) {
             serial_println!("[USB][ERR] buffer DMA por encima de 4 GiB");
             unsafe { dealloc(ptr, layout) };
             return None;
@@ -211,9 +214,32 @@ impl Event {
 
 // ─────────────────────────── Dispositivo ───────────────────────────
 
+/// Dónde está conectado un dispositivo: puerto raíz y camino de hubs hasta él.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Place {
+    /// Puerto raíz del controlador.
+    pub port: u8,
+    /// Puerto en cada hub del camino, 4 bits por hub, el más cercano a la raíz primero.
+    pub route: u32,
+    /// Hubs que hay por medio.
+    pub depth: u8,
+    pub speed: u8,
+    /// Hub USB 2 (slot, puerto) que traduce para un dispositivo de baja velocidad.
+    pub tt: Option<(u8, u8)>,
+}
+
+impl Place {
+    /// Si este sitio cuelga de `top` (o es el mismo).
+    pub fn under(&self, top: &Place) -> bool {
+        let mask = (1u32 << (4 * top.depth as u32)) - 1;
+        self.port == top.port && self.depth >= top.depth && self.route & mask == top.route
+    }
+}
+
 pub struct UsbDevice {
     pub slot: u8,
     pub port: u8,
+    pub place: Place,
     pub speed: u8,
     pub mps0: u16,
     in_ctx: DmaBuf,
@@ -267,8 +293,12 @@ pub struct Xhci {
     evt_unacked: usize,
     /// Puertos (1-based) que son USB 3.
     usb3_ports: Vec<bool>,
+    /// Controlador USB 2.0 o 1.1 que hace de xHCI (ver `old`).
+    old: Option<super::old::Old>,
     /// Eventos de transferencia recibidos mientras se esperaba otra cosa.
     pub backlog: VecDeque<Event>,
+    /// Keyboards and mice of this controller, lent while a disk keeps it busy: they cannot wait.
+    pub guests: Vec<super::hid::HidDev>,
 }
 
 unsafe impl Send for Xhci {}
@@ -329,15 +359,27 @@ impl Xhci {
     }
 
     pub fn init(dev: PciDevice) -> Result<Self, &'static str> {
-        pci::enable_bus_master_mmio(&dev);
-        let base = pci::read_bar0(&dev) as usize;
-        if base == 0 {
-            return Err("BAR0 vacío");
+        let base = pci::open(&dev, 0, 0x1_0000).ok_or("BAR0 no utilizable")? as usize;
+        if r32(base) == u32::MAX {
+            return Err("el controlador no responde");
+        }
+        if dev.vendor_id == 0x8086 && matches!(dev.device_id, 0x1E31 | 0x8C31 | 0x9C31 | 0x8CB1 | 0x9CB1) {
+            // Placas Intel de 2012-2014: sus puertos van al controlador USB 2 (EHCI) mientras
+            // no se pidan para este.
+            unsafe {
+                for (to, mask) in [(0xD8, 0xDC), (0xD0, 0xD4)] {
+                    let m = pci::read_config(dev.bus, dev.slot, dev.func, mask);
+                    pci::write_config(dev.bus, dev.slot, dev.func, to, m);
+                }
+            }
         }
         let caplen = (r32(base) & 0xFF) as usize;
         let hcs1 = r32(base + 0x04);
         let hcs2 = r32(base + 0x08);
         let hcc1 = r32(base + 0x10);
+        if hcc1 & 1 == 0 {
+            ONLY_32.store(true, Ordering::Relaxed);
+        }
         let dboff = (r32(base + 0x14) & !0x3) as usize;
         let rtsoff = (r32(base + 0x18) & !0x1F) as usize;
         let op = base + caplen;
@@ -406,7 +448,7 @@ impl Xhci {
             return Err("el controlador no queda listo (CNR)");
         }
 
-        let max_slots = max_slots_hw.min(32).max(1);
+        let max_slots = max_slots_hw.clamp(1, 64);
         w32(op + 0x38, (r32(op + 0x38) & !0xFF) | max_slots as u32);
 
         let dcbaa = DmaBuf::new(2048, 4096).ok_or("sin memoria (DCBAA)")?;
@@ -471,7 +513,8 @@ impl Xhci {
             evt_cycle: true,
             evt_unacked: 0,
             usb3_ports,
-            backlog: VecDeque::new(),
+            old: None,
+            backlog: VecDeque::new(), guests: Vec::new(),
         };
 
         // Encendido de puertos (si el controlador tiene control de alimentación).
@@ -491,6 +534,37 @@ impl Xhci {
         Ok(hc)
     }
 
+    /// Un controlador USB 2.0 o 1.1, con el mismo trato que los xHCI.
+    pub fn init_old(dev: PciDevice) -> Result<Self, &'static str> {
+        // Todos ellos se quedan en los primeros 4 GiB.
+        ONLY_32.store(true, Ordering::Relaxed);
+        let old = super::old::Old::init(&dev)?;
+        let small = || DmaBuf::new(64, 64).ok_or("sin memoria");
+        Ok(Self {
+            pci: dev,
+            base: 0,
+            op: 0,
+            rt: 0,
+            db: 0,
+            max_slots: 63,
+            max_ports: old.ports,
+            ctx_size: 32,
+            _dcbaa: DmaBuf::new(2048, 4096).ok_or("sin memoria")?,
+            _scratch: Vec::new(),
+            _scratch_arr: None,
+            cmd: Ring::new(4).ok_or("sin memoria")?,
+            evt: small()?,
+            _erst: small()?,
+            evt_n: 1,
+            evt_deq: 0,
+            evt_cycle: true,
+            evt_unacked: 0,
+            usb3_ports: Vec::new(),
+            old: Some(old),
+            backlog: VecDeque::new(), guests: Vec::new(),
+        })
+    }
+
     // ── Registros de puerto ──
 
     pub fn portsc(&self, port: u8) -> u32 {
@@ -500,6 +574,9 @@ impl Xhci {
         w32(self.op + 0x400 + 0x10 * (port as usize - 1), v);
     }
     pub fn port_connected(&self, port: u8) -> bool {
+        if let Some(o) = &self.old {
+            return o.connected(port);
+        }
         self.portsc(port) & PORT_CCS != 0
     }
     pub fn is_usb3_port(&self, port: u8) -> bool {
@@ -507,6 +584,9 @@ impl Xhci {
     }
     /// Devuelve y borra los bits de cambio del puerto. `true` si cambió la conexión.
     pub fn take_port_change(&self, port: u8) -> bool {
+        if let Some(o) = &self.old {
+            return o.take_change(port);
+        }
         let v = self.portsc(port);
         if v & PORT_CHANGE_BITS != 0 {
             self.write_portsc(port, (v & PORT_NEUTRAL) | (v & PORT_CHANGE_BITS));
@@ -516,6 +596,9 @@ impl Xhci {
 
     /// Resetea el puerto y devuelve la velocidad del dispositivo conectado.
     pub fn reset_port(&mut self, port: u8) -> Result<u8, &'static str> {
+        if let Some(o) = &mut self.old {
+            return o.reset(port);
+        }
         let v = self.portsc(port);
         if v & PORT_CCS == 0 {
             return Err("puerto sin dispositivo");
@@ -545,6 +628,9 @@ impl Xhci {
 
     /// Lee el siguiente evento del anillo, si hay.
     pub fn next_event(&mut self) -> Option<Event> {
+        if let Some(o) = &mut self.old {
+            return o.next_event();
+        }
         let off = self.evt_deq * 16;
         let dw3 = self.evt.r32(off + 12);
         if (dw3 & 1 != 0) != self.evt_cycle {
@@ -594,6 +680,19 @@ impl Xhci {
         }
     }
 
+    /// A report of one of the `guests`: dealt with at once. False if it is something else.
+    pub fn serve_guest(&mut self, e: &Event) -> bool {
+        if !super::hid::quick(e) || !self.guests.iter().any(|d| d.owns(e.slot(), e.ep())) {
+            return false;
+        }
+        let mut guests = core::mem::take(&mut self.guests);
+        if let Some(d) = guests.iter_mut().find(|d| d.owns(e.slot(), e.ep())) {
+            d.on_event(self, e);
+        }
+        self.guests = guests;
+        true
+    }
+
     fn stash(&mut self, e: Event) {
         if e.kind == EVT_TRANSFER {
             if self.backlog.len() > 8192 {
@@ -604,12 +703,18 @@ impl Xhci {
     }
 
     #[inline]
-    pub fn ring_doorbell(&self, slot: u8, target: u8) {
+    pub fn ring_doorbell(&mut self, slot: u8, target: u8) {
         fence(Ordering::SeqCst);
+        if let Some(o) = &mut self.old {
+            return o.doorbell(slot, target);
+        }
         w32(self.db + 4 * slot as usize, target as u32);
     }
 
     pub fn command(&mut self, dw0: u32, dw1: u32, dw2: u32, dw3: u32, timeout_ms: u64) -> Result<Event, &'static str> {
+        if let Some(o) = &mut self.old {
+            return o.command(dw0 as u64 | (dw1 as u64) << 32, dw3);
+        }
         let p = self.cmd.push(dw0, dw1, dw2, dw3);
         self.ring_doorbell(0, 0);
         let start = timer::uptime_ms();
@@ -619,7 +724,12 @@ impl Xhci {
                     if e.code() == CC_SUCCESS {
                         return Ok(e);
                     }
-                    serial_println!("[USB] comando tipo {} falló con código {}", (dw3 >> 10) & 0x3F, e.code());
+                    // Reiniciar o parar un endpoint que ya lo estaba (código 19) es lo normal
+                    // al recuperarse de un error.
+                    let ty = (dw3 >> 10) & 0x3F;
+                    if e.code() != 19 || !matches!(ty, TRB_RESET_EP | TRB_STOP_EP) {
+                        serial_println!("[USB] comando tipo {} falló con código {}", ty, e.code());
+                    }
                     return Err("el controlador rechazó el comando");
                 }
                 self.stash(e);
@@ -637,8 +747,40 @@ impl Xhci {
         dci * self.ctx_size
     }
 
-    /// Direcciona el dispositivo del puerto `port` (ya reseteado) y lee sus descriptores.
-    pub fn address_device(&mut self, port: u8, speed: u8) -> Result<UsbDevice, &'static str> {
+    /// Direcciona el dispositivo que hay en `place` (con su puerto ya reseteado) y lee sus
+    /// descriptores.
+    pub fn address_device(&mut self, place: Place) -> Result<UsbDevice, &'static str> {
+        let mut dev = self.address(place)?;
+        match self.read_descriptors(&mut dev) {
+            Ok(()) => Ok(dev),
+            Err(e) => {
+                self.release_device(dev);
+                Err(e)
+            }
+        }
+    }
+
+    fn read_descriptors(&mut self, dev: &mut UsbDevice) -> Result<(), &'static str> {
+        let mut dd = [0u8; 18];
+        self.control_in(dev, 0x80, 6, 0x0100, 0, &mut dd)?;
+        dev.dev_desc = dd;
+        dev.config = self.read_config(dev, 0)?;
+        Ok(())
+    }
+
+    /// Descriptor completo de la configuración número `index`.
+    pub fn read_config(&mut self, dev: &mut UsbDevice, index: u8) -> Result<Vec<u8>, &'static str> {
+        let mut c9 = [0u8; 9];
+        self.control_in(dev, 0x80, 6, 0x0200 | index as u16, 0, &mut c9)?;
+        let total = u16::from_le_bytes([c9[2], c9[3]]) as usize;
+        let mut cfg = vec![0u8; total.clamp(9, 16384)];
+        let n = self.control_in(dev, 0x80, 6, 0x0200 | index as u16, 0, &mut cfg)?;
+        cfg.truncate(n);
+        Ok(cfg)
+    }
+
+    fn address(&mut self, place: Place) -> Result<UsbDevice, &'static str> {
+        let Place { port, speed, .. } = place;
         let ev = self.command(0, 0, 0, TRB_ENABLE_SLOT << 10, 500)?;
         let slot = ev.slot();
         if slot == 0 || slot > self.max_slots {
@@ -649,6 +791,9 @@ impl Xhci {
         let in_ctx = DmaBuf::new(33 * cs, 4096).ok_or("sin memoria (contexto)")?;
         let ep0 = Ring::new(64).ok_or("sin memoria (EP0)")?;
         self._dcbaa.w64(slot as usize * 8, out_ctx.phys());
+        if let Some(o) = &mut self.old {
+            o.set_context(slot, out_ctx.phys());
+        }
 
         let mps0: u16 = match speed {
             2 | 1 => 8,
@@ -658,8 +803,11 @@ impl Xhci {
         // Contexto de entrada: control (A0|A1), slot y EP0.
         in_ctx.w32(4, 0b11);
         let s = cs; // slot ctx
-        in_ctx.w32(s, ((speed as u32) << 20) | (1 << 27));
+        in_ctx.w32(s, place.route | ((speed as u32) << 20) | (1 << 27));
         in_ctx.w32(s + 4, (port as u32) << 16);
+        if let Some((hub, hub_port)) = place.tt {
+            in_ctx.w32(s + 8, hub as u32 | (hub_port as u32) << 8);
+        }
         let e = cs * 2; // EP0 ctx
         in_ctx.w32(e + 4, (3 << 1) | (4 << 3) | ((mps0 as u32) << 16));
         in_ctx.w64(e + 8, ep0.buf.phys() | 1);
@@ -668,6 +816,7 @@ impl Xhci {
         let mut dev = UsbDevice {
             slot,
             port,
+            place,
             speed,
             mps0,
             in_ctx,
@@ -703,18 +852,64 @@ impl Xhci {
             let _ = self.command(ip as u32, (ip >> 32) as u32, 0, (TRB_EVALUATE_CTX << 10) | ((slot as u32) << 24), 500);
         }
 
-        let mut dd = [0u8; 18];
-        self.control_in(&mut dev, 0x80, 6, 0x0100, 0, &mut dd)?;
-        dev.dev_desc = dd;
-
-        let mut c9 = [0u8; 9];
-        self.control_in(&mut dev, 0x80, 6, 0x0200, 0, &mut c9)?;
-        let total = u16::from_le_bytes([c9[2], c9[3]]) as usize;
-        let mut cfg = vec![0u8; total.clamp(9, 16384)];
-        let n = self.control_in(&mut dev, 0x80, 6, 0x0200, 0, &mut cfg)?;
-        cfg.truncate(n);
-        dev.config = cfg;
         Ok(dev)
+    }
+
+    /// Dice al controlador que este dispositivo es un hub, para que sepa llegar a lo que cuelga
+    /// de él. `ttt`: tiempo de reacción de su traductor (USB 2).
+    pub fn mark_hub(&mut self, dev: &mut UsbDevice, ports: u8, ttt: u8) -> Result<(), &'static str> {
+        let cs = self.ctx_size;
+        dev.in_ctx.zero();
+        dev.in_ctx.w32(4, 1);
+        for i in 0..(cs / 4) {
+            let v = dev.out_ctx.r32(i * 4);
+            dev.in_ctx.w32(cs + i * 4, v);
+        }
+        dev.in_ctx.w32(cs, dev.in_ctx.r32(cs) | 1 << 26);
+        dev.in_ctx.w32(cs + 4, (dev.in_ctx.r32(cs + 4) & 0x00FF_FFFF) | (ports as u32) << 24);
+        dev.in_ctx.w32(cs + 8, (dev.in_ctx.r32(cs + 8) & !(3 << 16)) | (ttt as u32 & 3) << 16);
+        dev.in_ctx.w32(cs + 12, 0);
+        let ip = dev.in_ctx.phys();
+        self.command(ip as u32, (ip >> 32) as u32, 0, (TRB_CONFIGURE_EP << 10) | ((dev.slot as u32) << 24), 1000)?;
+        Ok(())
+    }
+
+    /// Tras un STALL u otro error el endpoint se queda parado: lo pone en marcha otra vez.
+    pub fn recover_endpoint(&mut self, dev: &mut UsbDevice, dci: u8) {
+        let id = ((dci as u32) << 16) | ((dev.slot as u32) << 24);
+        let halted = self.command(0, 0, 0, (TRB_RESET_EP << 10) | id, 300).is_ok();
+        let _ = self.command(0, 0, 0, (TRB_STOP_EP << 10) | id, 300);
+        if !halted {
+            self.renew_endpoint(dev, dci);
+        } else if let Some(r) = dev.rings[dci as usize].as_ref() {
+            let p = r.trb_phys(r.enq) | r.cycle as u64;
+            let _ = self.command(p as u32, (p >> 32) as u32, 0, (TRB_SET_TR_DEQ << 10) | id, 300);
+        }
+        let ep = (dci >> 1) as u16 | if dci & 1 != 0 { 0x80 } else { 0 };
+        let _ = self.control_out(dev, 0x02, 0x01, 0, ep, &[]);
+        let slot = dev.slot;
+        self.backlog.retain(|e| !(e.slot() == slot && e.ep() == dci));
+    }
+
+    /// Quita y vuelve a poner un endpoint: así el controlador y el dispositivo (al que se le
+    /// manda CLEAR_FEATURE) empiezan a contar paquetes desde cero los dos.
+    fn renew_endpoint(&mut self, dev: &mut UsbDevice, dci: u8) {
+        let Some(r) = dev.rings[dci as usize].as_ref() else { return };
+        let (cs, deq) = (self.ctx_size, r.trb_phys(r.enq) | r.cycle as u64);
+        dev.in_ctx.zero();
+        dev.in_ctx.w32(0, 1 << dci);
+        dev.in_ctx.w32(4, 1 | 1 << dci);
+        let ep = self.ctx_off(dci as usize);
+        for i in 0..(cs / 4) {
+            dev.in_ctx.w32(cs + i * 4, dev.out_ctx.r32(i * 4));
+            dev.in_ctx.w32(cs + ep + i * 4, dev.out_ctx.r32(ep + i * 4));
+        }
+        dev.in_ctx.w32(cs + 12, 0);
+        // Su estado lo pone el controlador.
+        dev.in_ctx.w32(cs + ep, dev.in_ctx.r32(cs + ep) & !7);
+        dev.in_ctx.w64(cs + ep + 8, deq);
+        let ip = dev.in_ctx.phys();
+        let _ = self.command(ip as u32, (ip >> 32) as u32, 0, (TRB_CONFIGURE_EP << 10) | ((dev.slot as u32) << 24), 500);
     }
 
     pub fn disable_slot(&mut self, slot: u8) {

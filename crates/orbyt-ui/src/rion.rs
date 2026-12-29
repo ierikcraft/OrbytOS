@@ -12,7 +12,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use orbyt_gfx::font::{draw_text, measure_text, FontStyle};
-use orbyt_gfx::shapes::{draw_soft_shadow, fill_circle_aa, fill_rounded_rect, stroke_rounded_rect};
+use orbyt_gfx::shapes::{
+    draw_line_aa, fill_circle_aa, fill_rounded_rect,
+    fill_rounded_rect_vgradient, stroke_rounded_rect,
+};
 use orbyt_gfx::{Canvas, Color, Rect};
 use orbyt_kernel::memory::SpinLock;
 use orbyt_kernel::net;
@@ -24,13 +27,13 @@ use crate::json::{self, Json};
 use crate::menubar::MENUBAR_H;
 use crate::prefs;
 use crate::rion_actions::RionAction;
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeMode};
 
 pub fn button_rect(screen_w: i32) -> Rect {
     let p = prefs::snapshot();
     let (_, _, _, search_cx, _) = crate::menubar::MenuBar::right_positions(screen_w, &p);
-    let cx = search_cx - 26;
-    Rect::new(cx - 13, 3, 26, 22)
+    let w = 62;
+    Rect::new(search_cx - 14 - w, 4, w, 20)
 }
 
 const PANEL_W: i32 = 340;
@@ -57,6 +60,10 @@ pub struct RionChat {
     session_id: u64,
     /// Actions RionAI asked for, waiting for the desktop to run them.
     actions: Vec<RionAction>,
+    /// The local AI is answering this, on its own thread.
+    local: Option<String>,
+    /// Last [`crate::aero::generation`] drawn.
+    seen: u64,
 }
 
 pub fn panel_rect(screen_w: i32) -> Rect {
@@ -68,6 +75,18 @@ pub fn panel_rect(screen_w: i32) -> Rect {
 /// Whether the RionAI button is shown in the right menu-bar tray beside Spotlight.
 pub fn toolbar_enabled() -> bool {
     prefs::rion_toolbar()
+}
+
+static OPEN_SOON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Asks the desktop to open the chat panel (from an app).
+pub fn open_soon() {
+    prefs::set_rion_toolbar(true);
+    OPEN_SOON.store(true, core::sync::atomic::Ordering::Release);
+}
+
+pub fn take_open_soon() -> bool {
+    OPEN_SOON.swap(false, core::sync::atomic::Ordering::AcqRel)
 }
 
 /// Horizontal offset for left-side menus (0 now that RionAI lives on the right).
@@ -85,6 +104,8 @@ impl RionChat {
             scroll: 0,
             session_id: timer::ticks() ^ 0x5249_4F4E,
             actions: Vec::new(),
+            local: None,
+            seen: 0,
         }
     }
 
@@ -96,16 +117,42 @@ impl RionChat {
         self.open = !self.open;
         if self.open {
             self.scroll = 0;
+            crate::aero::warm_up(local_system());
+        }
+    }
+
+    pub fn show(&mut self) {
+        if !self.open {
+            self.toggle();
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.local.is_some()
+    }
+
+    /// Whether the last request ran apart, so the desktop went on meanwhile.
+    pub fn local_running(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// From the desktop loop: whether there is something new to draw.
+    pub fn poll(&mut self) -> bool {
+        let g = crate::aero::generation();
+        if self.local.is_none() && !self.open {
+            self.seen = g;
+            return false;
+        }
+        core::mem::replace(&mut self.seen, g) != g
     }
 
     fn reset(&mut self) {
         if self.pending.is_some() {
             return;
+        }
+        if self.local.take().is_some() {
+            // Its answer will find nobody waiting.
+            crate::aero::cancel_of(0);
         }
         self.messages.clear();
         self.input.clear();
@@ -116,7 +163,7 @@ impl RionChat {
 
     fn submit(&mut self) {
         let q = String::from(self.input.trim());
-        if q.is_empty() || self.pending.is_some() {
+        if q.is_empty() || self.is_busy() {
             return;
         }
         self.input.clear();
@@ -135,19 +182,49 @@ impl RionChat {
 
     /// Runs the queued request (blocking). Call it after the "thinking" frame has been presented.
     pub fn run_pending(&mut self) -> bool {
+        if self.local.is_some() {
+            let Some(answer) = take_local(self.session_id) else {
+                return false;
+            };
+            let q = self.local.take().unwrap_or_default();
+            self.finish(&q, answer, Vec::new());
+            return true;
+        }
         let Some(q) = self.pending.take() else {
             return false;
         };
+        if crate::aero::active() {
+            let acts = crate::rion_actions::local_intents(&q);
+            if !acts.is_empty() {
+                self.finish(&q, String::from("Hecho:"), acts);
+            } else if ask_local_async(self.session_id, &q) {
+                self.local = Some(q);
+                return false;
+            } else {
+                self.finish(&q, ask_local(self.session_id, &q, 400), Vec::new());
+            }
+            return true;
+        }
         // Sin vincular, las órdenes sencillas se hacen igualmente con el analizador local.
         let offline_acts = if is_linked() { Vec::new() } else { crate::rion_actions::local_intents(&q) };
-        let (mut text, mut acts) = if offline_acts.is_empty() {
+        if offline_acts.is_empty() {
             let answer = ask(self.session_id, &q);
+            self.finish(&q, answer, Vec::new());
+        } else {
+            self.finish(&q, String::from("Hecho:"), offline_acts);
+        }
+        true
+    }
+
+    /// Shows an answer and gets its actions ready.
+    fn finish(&mut self, q: &str, answer: String, acts: Vec<RionAction>) {
+        let (mut text, mut acts) = if acts.is_empty() {
             crate::rion_actions::parse_reply(&answer)
         } else {
-            (String::from("Hecho:"), offline_acts)
+            (answer, acts)
         };
         if acts.is_empty() {
-            acts = crate::rion_actions::local_intents(&q);
+            acts = crate::rion_actions::local_intents(q);
         }
         let mut notes: Vec<String> = Vec::new();
         let mut ready = Vec::new();
@@ -186,7 +263,6 @@ impl RionChat {
         self.actions.extend(ready);
         self.push(false, text);
         self.scroll = 0;
-        true
     }
 
     /// Actions produced by the last answer (run them on the desktop).
@@ -227,7 +303,11 @@ impl RionChat {
         } else if reset_btn(r).contains(mx, my) {
             self.reset();
         } else if send_btn(r).contains(mx, my) {
-            self.submit();
+            if self.local.is_some() {
+                crate::aero::cancel_of(0);
+            } else {
+                self.submit();
+            }
         }
         true
     }
@@ -294,18 +374,53 @@ impl RionChat {
 
     // ---------------------------------------------------------------- render
 
-    /// Draws the chat button into the (already rendered) menu bar.
+    /// Draws the glowing RionAI capsule pill into the (already rendered) menu bar.
     pub fn render_button(&self, canvas: &mut Canvas, theme: &Theme, mx: i32, my: i32) {
         if !toolbar_enabled() {
             return;
         }
         let b = button_rect(canvas.width as i32);
-        if self.open {
-            fill_rounded_rect(canvas, b.x, b.y, b.w, b.h, 5, theme.accent.with_alpha(75));
-        } else if b.contains(mx, my) {
-            fill_rounded_rect(canvas, b.x, b.y, b.w, b.h, 5, theme.surface_hover.with_alpha(160));
+        let hov = b.contains(mx, my);
+        let busy = self.is_busy();
+
+        let (top_c, bot_c, rim_c) = if self.open || hov {
+            (
+                Color::rgb(139, 92, 246),
+                Color::rgb(219, 39, 119),
+                Color::rgba(255, 255, 255, 195),
+            )
+        } else if theme.mode == ThemeMode::Dark {
+            (
+                Color::rgb(96, 60, 224),
+                Color::rgb(55, 48, 163),
+                Color::rgba(196, 181, 253, 150),
+            )
+        } else {
+            (
+                Color::rgb(109, 40, 217),
+                Color::rgb(79, 70, 229),
+                Color::rgba(255, 255, 255, 175),
+            )
+        };
+
+        if self.open || hov || busy {
+            stroke_rounded_rect(
+                canvas,
+                b.x - 1,
+                b.y - 1,
+                b.w + 2,
+                b.h + 2,
+                11,
+                Color::rgba(192, 132, 252, 95),
+            );
         }
-        draw_chat_icon(canvas, b.x + b.w / 2, b.y + b.h / 2, theme.text_primary, self.is_busy());
+
+        fill_rounded_rect_vgradient(canvas, b.x, b.y, b.w, b.h, 10, top_c, bot_c);
+        canvas.fill_rect(b.x + 10, b.y + 1, b.w - 20, 1, Color::rgba(255, 255, 255, 75));
+        stroke_rounded_rect(canvas, b.x, b.y, b.w, b.h, 10, rim_c);
+
+        draw_ai_sparkle(canvas, b.x + 14, b.y + 10, busy);
+        draw_text(canvas, b.x + 25, b.y + 3, "Rion", FontStyle::Ui12, Color::WHITE);
     }
 
     pub fn render(&self, canvas: &mut Canvas, theme: &Theme, blink_on: bool) {
@@ -314,22 +429,28 @@ impl RionChat {
         }
         let lang = prefs::language();
         let r = panel_rect(canvas.width as i32);
-        draw_soft_shadow(canvas, r.x, r.y, r.w, r.h, 14, 18, 90);
-        canvas.blur_rect_fast(r.x, r.y, r.w, r.h);
-        fill_rounded_rect(canvas, r.x, r.y, r.w, r.h, 14, theme.menu_bg);
-        stroke_rounded_rect(canvas, r.x, r.y, r.w, r.h, 14, theme.window_border);
+        crate::glassui::panel(canvas, r, 20, theme);
 
-        // Header: avatar + title + status, reset & close buttons
+        // Header: glowing AI orb avatar + title + status, reset & close buttons
         let hy = r.y;
-        fill_circle_aa(canvas, r.x + 24, hy + 20, 12, theme.accent);
+        fill_circle_aa(canvas, r.x + 24, hy + 20, 13, Color::rgba(168, 85, 247, 75));
+        fill_circle_aa(canvas, r.x + 24, hy + 20, 11, Color::rgb(124, 58, 237));
         draw_spark(canvas, r.x + 24, hy + 20, Color::WHITE);
         draw_text(canvas, r.x + 44, hy + 6, "RionAI", FontStyle::Ui14Bold, theme.text_primary);
-        let status = if self.is_busy() {
+        let local = crate::aero::active();
+        let activity = if local { crate::aero::activity() } else { None };
+        let status = if let Some(a) = &activity {
+            a.as_str()
+        } else if self.local.is_some() && !crate::aero::partial().is_empty() {
+            i18n::tr(lang, "Escribiendo...", "Writing...", "Escrivint...")
+        } else if self.is_busy() {
             i18n::tr(lang, "Pensando...", "Thinking...", "Pensant...")
+        } else if local {
+            i18n::tr(lang, "Aero, en este equipo", "Aero, on this computer", "Aero, en aquest equip")
         } else {
             i18n::tr(lang, "Asistente de OrbytOS", "OrbytOS assistant", "Assistent d'OrbytOS")
         };
-        draw_text(canvas, r.x + 44, hy + 22, status, FontStyle::Ui12, theme.text_secondary);
+        orbyt_gfx::font::draw_text_clipped(canvas, r.x + 44, hy + 22, r.w - 144, status, FontStyle::Ui12, theme.text_secondary);
 
         let rb = reset_btn(r);
         fill_rounded_rect(canvas, rb.x, rb.y, rb.w, rb.h, 6, theme.surface_elevated);
@@ -372,9 +493,14 @@ impl RionChat {
 
         let sb = send_btn(r);
         let can_send = !self.input.trim().is_empty() && !self.is_busy();
-        fill_circle_aa(canvas, sb.x + sb.w / 2, sb.y + sb.h / 2, sb.w / 2, if can_send { theme.accent } else { theme.divider });
+        let can_stop = self.local.is_some();
+        fill_circle_aa(canvas, sb.x + sb.w / 2, sb.y + sb.h / 2, sb.w / 2, if can_send || can_stop { theme.accent } else { theme.divider });
         let scx = sb.x + sb.w / 2;
         let scy = sb.y + sb.h / 2;
+        if can_stop {
+            fill_rounded_rect(canvas, scx - 5, scy - 5, 10, 10, 2, Color::WHITE);
+            return;
+        }
         orbyt_gfx::shapes::draw_line_aa(canvas, scx, scy + 6, scx, scy - 5, 32, Color::WHITE);
         orbyt_gfx::shapes::draw_line_aa(canvas, scx - 5, scy, scx, scy - 5, 32, Color::WHITE);
         orbyt_gfx::shapes::draw_line_aa(canvas, scx + 5, scy, scx, scy - 5, 32, Color::WHITE);
@@ -403,7 +529,14 @@ impl RionChat {
             items.push((m.from_user, lines, bw));
         }
         if self.is_busy() {
-            items.push((false, alloc::vec![String::from("· · ·")], 52));
+            let said = if self.local.is_some() { local_text(&crate::aero::partial()) } else { String::new() };
+            if said.is_empty() {
+                items.push((false, alloc::vec![String::from("· · ·")], 52));
+            } else {
+                let lines = wrap_text(&said, bubble_max - 20, style);
+                let bw = lines.iter().map(|l| measure_text(l, style).0).max().unwrap_or(0) + 20;
+                items.push((false, lines, bw));
+            }
         }
 
         let gap = 8;
@@ -463,17 +596,22 @@ fn send_btn(r: Rect) -> Rect {
 
 // -------------------------------------------------------------------- drawing helpers
 
-fn draw_chat_icon(canvas: &mut Canvas, cx: i32, cy: i32, color: Color, busy: bool) {
-    // Speech bubble outline with a tail and three dots inside.
-    stroke_rounded_rect(canvas, cx - 9, cy - 7, 18, 12, 4, color);
-    stroke_rounded_rect(canvas, cx - 8, cy - 6, 16, 10, 3, color.with_alpha(120));
-    orbyt_gfx::shapes::draw_line_aa(canvas, cx - 5, cy + 5, cx - 7, cy + 9, 24, color);
-    orbyt_gfx::shapes::draw_line_aa(canvas, cx - 7, cy + 9, cx - 1, cy + 5, 24, color);
-    let phase = if busy { ((timer::ticks() / 40) % 3) as i32 } else { -1 };
-    for i in 0..3 {
-        let a = if phase == i { 255 } else if busy { 120 } else { 255 };
-        fill_circle_aa(canvas, cx - 4 + i * 4, cy - 1, 1, color.with_alpha(a));
-    }
+fn draw_ai_sparkle(canvas: &mut Canvas, cx: i32, cy: i32, busy: bool) {
+    let pulse = if busy && ((timer::ticks() / 45) % 2 == 0) {
+        Color::rgb(125, 211, 252)
+    } else {
+        Color::WHITE
+    };
+    // Crisp 4-point AI star
+    draw_line_aa(canvas, cx, cy - 5, cx, cy + 5, 22, pulse);
+    draw_line_aa(canvas, cx - 5, cy, cx + 5, cy, 22, pulse);
+    fill_circle_aa(canvas, cx, cy, 2, pulse);
+    // Mini satellite star top-right
+    let sx = cx + 5;
+    let sy = cy - 4;
+    let sat = Color::rgb(165, 243, 252);
+    canvas.fill_rect(sx - 1, sy, 3, 1, sat);
+    canvas.fill_rect(sx, sy - 1, 1, 3, sat);
 }
 
 fn draw_spark(canvas: &mut Canvas, cx: i32, cy: i32, color: Color) {
@@ -538,6 +676,36 @@ const RION_API_URL: &str = "https://www.rionai.xyz/api/v1/rion";
 const RION_AUTH_URL: &str = "https://www.rionai.xyz/api/auth";
 const RION_LINK_PAGE: &str = "rionai.xyz/orbytos";
 const RION_MODEL: &str = "rionbolt-a8";
+/// A model of RionAI's (see `https://www.rionai.xyz/api/v1/models`).
+pub struct OnlineModel {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// In Spanish, English and Catalan.
+    pub about: (&'static str, &'static str, &'static str),
+}
+
+pub const ONLINE_MODELS: [OnlineModel; 4] = [
+    OnlineModel {
+        id: RION_MODEL,
+        name: "RionBolt A8",
+        about: ("El más capaz de RionAI", "RionAI's most capable", "El més capaç de RionAI"),
+    },
+    OnlineModel {
+        id: "rionbolt-a8-mini",
+        name: "RionBolt A8 Mini",
+        about: ("Más rápido, para tareas sencillas", "Faster, for simple tasks", "Més ràpid, per a tasques senzilles"),
+    },
+    OnlineModel {
+        id: "rionbolt-b1",
+        name: "RionBolt B1",
+        about: ("Súper rápido", "Super fast", "Súper ràpid"),
+    },
+    OnlineModel {
+        id: "rionbolt-mitic",
+        name: "RionBolt Mitic",
+        about: ("Dos núcleos a la vez · solo Pro y Ultra", "Two cores at once · Pro and Ultra only", "Dos nuclis alhora · només Pro i Ultra"),
+    },
+];
 const RION_USER_AGENT: &str = "Mozilla/5.0 (OrbytOS 1.0; x86_64) RionAI/1.0";
 const RION_MAX_TURNS: usize = 12;
 const RION_MAX_SESSIONS: usize = 8;
@@ -575,19 +743,23 @@ Sintaxis de OrbytScript:
 - Flujo UI: if cond { ... } else { ... }, for item in lista { ... }.
 - Builtins: len(x), str(x), int(x), contains(s, sub), upper(s), lower(s), trim(s), log(msg), toast(msg).
 - Módulos y Kits:
+  * AppVault (sandbox estricto): cada app vive encerrada en su bóveda /Users/orbyt/.appdata/<app>/ y NO puede salir ni pedir permiso para acceder a otras apps, Documentos, Descargas ni /System o ~/.algo. Solo lo elegido en FileKit.pick (no sensible) es accesible durante la sesión.
+    AppVault.container(), AppVault.allowed(ruta), AppVault.can_write(ruta), AppVault.info(). Guarda los datos propios con SaveKit (sin permisos).
   * SaveKit: almacenamiento privado en /Users/orbyt/.appdata/<app>/ SIN permisos salvo archivos .orp.
     SaveKit.save(nombre, txt), SaveKit.load(nombre), SaveKit.append(nombre, txt), SaveKit.set(k, v), SaveKit.get(k, def), SaveKit.list(), SaveKit.delete(nombre), SaveKit.exists(nombre), SaveKit.dir().
   * EditKit: edición y creación directa de archivos reales SIN FileKit (pide permiso persistente 1 vez).
     EditKit.write(ruta, txt), EditKit.append(ruta, txt), EditKit.replace(ruta, viejo, nuevo), EditKit.read(ruta), EditKit.mkdir(ruta), EditKit.delete(ruta), EditKit.exists(ruta), EditKit.list(dir), EditKit.allowed().
   * AppInstallKit: instala apps .orp mostrando diálogo seguro '¿Quiere instalar esta app?' al usuario.
     AppInstallKit.install(id_o_ruta_o_url), AppInstallKit.installed(id), AppInstallKit.last_status(), AppInstallKit.last_app().
+  * KeyChainKit: pide al usuario guardar una contraseña en el Llavero cifrado (con su contraseña de OrbytOS). Solo escritura: las apps NUNCA pueden leer ni listar contraseñas.
+    KeyChainKit.save(estado, servicio, usuario, clave [, notas]) o KeyChainKit.save(estado, usuario, clave) abre la hoja del sistema y pone estado=true si el usuario acepta guardar; KeyChainKit.available() indica si el usuario tiene contraseña configurada en OrbytOS.
   * AudioxKit: reproduce archivos .mp3/.wav o abre el reproductor Audiox.
     AudioxKit.play(ruta_o_url), AudioxKit.open(ruta), AudioxKit.open_player(), AudioxKit.pause(), AudioxKit.resume(), AudioxKit.toggle(), AudioxKit.stop(), AudioxKit.seek(ms), AudioxKit.set_volume(0..100), AudioxKit.volume(), AudioxKit.set_loop(bool), AudioxKit.tone(hz, ms), AudioxKit.playing(), AudioxKit.track().
   * AppInfoKit: indica si la app está minimizada, abierta en pantalla o con foco actual del usuario.
     AppInfoKit.minimized(), AppInfoKit.open(), AppInfoKit.visible(), AppInfoKit.focused(), AppInfoKit.maximized(), AppInfoKit.state(), AppInfoKit.minimized_count(), AppInfoKit.focus_count().
   * AccountKit: "Continuar con OrbytAccount" (como Iniciar sesión con Apple). La app se crea una cuenta con la OrbytAccount del sistema sin contraseñas ni formularios.
     AccountKit.signin(estado, "motivo") abre la hoja del sistema y pone estado=true si el usuario acepta (la 2ª vez entra solo). AccountKit.signed_in(), AccountKit.available() (hay cuenta en el sistema), AccountKit.id() (ID privado y estable solo para esta app: úsalo como clave en SaveKit), AccountKit.name(), AccountKit.first_name(), AccountKit.email() (vacío si el usuario lo oculta), AccountKit.initial(), AccountKit.since(), AccountKit.signout().
-  * Otros Kits: FileKit.pick(estado, ".txt"), CameraKit.start(), CameraKit.capture(ruta), MicroKit.start(), MicroKit.record(ruta), JavaKit.eval(js), ClipboardKit.copy(txt), ClipboardKit.paste(), ControlKit.volume(), ControlKit.set_volume(v), ControlKit.set_theme("dark"|"light"), RionKit.ask(pregunta), DolphinKit.probe(url), NetKit.get(url).
+  * Otros Kits: FileKit.pick(estado, ".txt"), CameraKit.start(), CameraKit.capture(ruta), MicroKit.start(), MicroKit.record(ruta), JavaKit.eval(js), ClipboardKit.copy(txt), ClipboardKit.paste(), EmojiKit.open() (abre el selector de emojis del sistema; el emoji se escribe en el input con foco), EmojiKit.picked() (último emoji elegido, "" si ninguno), EmojiKit.search("gato"), EmojiKit.list("Comida"), EmojiKit.random(), EmojiKit.name(e), ZipKit.create("destino.zip", ruta_o_lista) (comprime archivos o carpetas), ZipKit.extract("a.zip", carpeta), ZipKit.list("a.zip"), ZipKit.read("a.zip", "dentro.txt"), ZipKit.error() ("" si la última operación fue bien), ControlKit.volume(), ControlKit.set_volume(v), ControlKit.set_theme("dark"|"light"), RionKit.ask(pregunta), DolphinKit.probe(url), NetKit.get(url), NetKit.post(url, cuerpo), NetKit.request(metodo, url, cuerpo, cabeceras) (cualquier método: PUT, PATCH, DELETE, HEAD, OPTIONS…), NetKit.json(metodo, url, json), NetKit.status(), NetKit.header(nombre), NetKit.headers(), NetKit.error(), LiquidKit.available() (si se puede dibujar cristal), LiquidKit.motion() (si se permiten animaciones), LiquidKit.version(). Cristal líquido en cualquier caja con .style("material: glass") (panel esmerilado; con background lo tiñe) o .style("material: clear") (lente transparente); las pestañas tabs(...) deslizan la selección como cristal.
 - OrbytStyle (.orst, como CSS): cada app puede tener su propio diseño en style.orst; sin él se usa el estilo de OrbytOS.
   Selectores: tipo de widget (app, title, text, muted, card, button, input, textarea, toggle, slider, progress, tabs, badge, stat, list_item, vstack, hstack, grid, divider, image, color_box), .clase, combinaciones (button.primary), descendientes (card button), estados :hover :active :focus :on :empty :first :last :odd :even :nth-child(2n), y bloques @dark { } @light { } @media (max-width: 420) { }. Variables: $acento: #ff2d55; y luego color: $acento.
   En el .orb se añaden clases así: card("Hola") .hero { ... }, button("Ok", "primary") .grande { ... }, text(x).class(tipo), y estilo en línea: text("Hola").style("color: red"). El 2º argumento de button y badge también es una clase.
@@ -740,9 +912,9 @@ fn font_safe(text: &str, strip_markdown: bool) -> String {
     String::from(cleaned.trim())
 }
 
-fn build_rion_payload(prompt: &str, history: &[(&str, String)], system: &str, max_tokens: u32) -> String {
+fn build_rion_payload(model: &str, prompt: &str, history: &[(&str, String)], system: &str, max_tokens: u32) -> String {
     let mut out = String::from("{\"model\":");
-    json::push_str(&mut out, RION_MODEL);
+    json::push_str(&mut out, model);
     out.push_str(",\"prompt\":");
     json::push_str(&mut out, prompt);
     out.push_str(",\"history\":[");
@@ -762,9 +934,149 @@ fn build_rion_payload(prompt: &str, history: &[(&str, String)], system: &str, ma
     out
 }
 
+// -------------------------------------------------------------------- local AI (Aero)
+
+/// Short on purpose: the model reads it before the first answer.
+fn local_system() -> String {
+    let lang = prefs::language();
+    let p = prefs::snapshot();
+    let (_, date) = i18n::format_lock_date(rtc::read_datetime(), i18n::Language::Es, p.clock_24h, p.tz_offset_hours);
+    let name = match lang {
+        i18n::Language::Es => "español",
+        i18n::Language::En => "inglés",
+        i18n::Language::Ca => "catalán",
+    };
+    format!(
+        "Eres RionSilicon Aero, un modelo de lenguaje de 4B desarrollado por Erik Ripoll en OpenRion y RionAI. \
+         Eres el asistente de OrbytOS y funcionas dentro de este ordenador, sin Internet. Hoy es {}. \
+         Responde breve, en texto plano sin Markdown, en el idioma del usuario (normalmente {}).",
+        date, name
+    )
+}
+
+/// What a model is told in the RionAI app.
+pub fn app_system(name: &str, params: &str) -> String {
+    let lang = match prefs::language() {
+        i18n::Language::Es => "español",
+        i18n::Language::En => "inglés",
+        i18n::Language::Ca => "catalán",
+    };
+    let p = prefs::snapshot();
+    let (_, date) = i18n::format_lock_date(rtc::read_datetime(), i18n::Language::Es, p.clock_24h, p.tz_offset_hours);
+    format!(
+        "Eres {}, un modelo de lenguaje de {} desarrollado por Erik Ripoll en OpenRion y RionAI. \
+         Funcionas dentro de este ordenador con OrbytOS, sin Internet. Hoy es {}. \
+         Responde claro y sin rodeos; puedes usar Markdown sencillo. Contesta siempre en {}, también las \
+         explicaciones del código, salvo que el usuario escriba en otro idioma.",
+        name, params, date, lang
+    )
+}
+
+/// Asks one of RionAI's models from the RionAI app. `talk` is the conversation as (user?, text)
+/// and ends with the question. It blocks: call it from a thread.
+pub fn ask_online(model: &str, talk: &[(bool, String)]) -> Result<String, String> {
+    ensure_network()?;
+    let key = prefs::rion_key();
+    if !is_valid_rion_key(&key) {
+        return Err(String::from(i18n::tr(
+            prefs::language(),
+            "Este equipo no está vinculado a RionAI.",
+            "This computer is not linked to RionAI.",
+            "Aquest equip no està vinculat a RionAI.",
+        )));
+    }
+    let Some(((_, question), before)) = talk.split_last() else {
+        return Err(String::from("..."));
+    };
+    let history: Vec<(&str, String)> =
+        before.iter().map(|(user, text)| (if *user { "user" } else { "rion" }, text.chars().take(4000).collect())).collect();
+    let p = prefs::snapshot();
+    let (_, date) = i18n::format_lock_date(rtc::read_datetime(), i18n::Language::Es, p.clock_24h, p.tz_offset_hours);
+    let system = format!(
+        "Eres RionAI, en su app de OrbytOS. Hoy es {}. Responde en el idioma del usuario, claro y sin rodeos. \
+         Puedes usar Markdown: títulos, listas, negrita y bloques de código. No uses tablas ni LaTeX.",
+        date
+    );
+    let payload = build_rion_payload(model, question, &history, &system, 2048);
+    let (status, data) = post_json(RION_API_URL, &payload, Some(&key), 120_000, 256 * 1024)
+        .map_err(|e| format!("No se pudo conectar con rionai.xyz ({})", font_safe(&e, false)))?;
+    if status != 200 || !data.truthy("ok") {
+        let fallback = format!("rionai.xyz respondió HTTP {}", status);
+        return Err(font_safe(json_error_msg(&data).unwrap_or(&fallback), false));
+    }
+    Ok(String::from(data.str_of("reply").unwrap_or("").trim()))
+}
+
+/// What the model wrote, ready to be shown.
+fn local_text(raw: &str) -> String {
+    let mut text = String::from(raw);
+    // It does not think aloud, but its training knows how to.
+    while let Some(a) = text.find("<think>") {
+        match text[a..].find("</think>") {
+            Some(b) => text.replace_range(a..a + b + 8, ""),
+            None => text.truncate(a),
+        }
+    }
+    font_safe(&text, true)
+}
+
+/// Answers with the model of this computer. It takes a while.
+fn ask_local(session_id: u64, question: &str, max_tokens: usize) -> String {
+    let q: String = question.trim().chars().take(4000).collect();
+    if q.is_empty() {
+        return String::from("...");
+    }
+    let history = session_history(session_id);
+    let mut turns: Vec<crate::aero::Turn> = history.iter().map(|(who, text)| crate::aero::Turn { user: *who == "user", text }).collect();
+    turns.push(crate::aero::Turn { user: true, text: &q });
+    match crate::aero::chat(&local_system(), &turns, max_tokens) {
+        Ok(raw) => {
+            let text = local_text(&raw);
+            if text.is_empty() {
+                return String::from(i18n::tr(prefs::language(), "Respuesta cancelada.", "Answer cancelled.", "Resposta cancel·lada."));
+            }
+            push_session_turn(session_id, &q, raw.trim());
+            text
+        }
+        Err(e) if e.is_empty() => String::from("..."),
+        Err(e) => e,
+    }
+}
+
+/// Answers of [`ask_local_async`] nobody has collected yet.
+static LOCAL_ANSWERS: SpinLock<Vec<(u64, String)>> = SpinLock::new(Vec::new());
+
+/// Asks the local model on a thread; the answer comes out of [`take_local`].
+pub fn ask_local_async(session_id: u64, question: &str) -> bool {
+    let q = String::from(question);
+    LOCAL_ANSWERS.lock().retain(|(id, _)| *id != session_id);
+    orbyt_kernel::thread::spawn("ia:respuesta", move || {
+        let a = ask_local(session_id, &q, 1024);
+        let mut g = LOCAL_ANSWERS.lock();
+        if g.len() >= 8 {
+            g.remove(0);
+        }
+        g.push((session_id, a));
+        drop(g);
+        crate::aero::changed();
+    })
+    .is_ok()
+}
+
+pub fn take_local(session_id: u64) -> Option<String> {
+    let mut g = LOCAL_ANSWERS.lock();
+    let i = g.iter().position(|(id, _)| *id == session_id)?;
+    Some(g.remove(i).1)
+}
+
 /// Sends one question directly over HTTPS to `www.rionai.xyz`; falls back to a local answer when offline or unreachable.
 pub fn ask(session_id: u64, question: &str) -> String {
     let lang = prefs::language();
+    if crate::aero::active() {
+        // Whoever calls this waits: on the desktop's own thread, better a short answer.
+        let max = if orbyt_kernel::thread::is_worker_thread() { 1024 } else { 120 };
+        return ask_local(session_id, question, max);
+    }
     if !prefs::is_network_allowed() {
         return local_answer(question, lang, i18n::tr(
             lang,
@@ -804,7 +1116,7 @@ pub fn ask(session_id: u64, question: &str) -> String {
     };
     let system = RION_SYSTEM.replace("{lang}", lang_name);
     let history = session_history(session_id);
-    let payload = build_rion_payload(&q, &history, &system, 1024);
+    let payload = build_rion_payload(RION_MODEL, &q, &history, &system, 1024);
 
     match post_json(RION_API_URL, &payload, Some(&key), 60_000, 64 * 1024) {
         Ok((200, data)) => {
@@ -844,7 +1156,7 @@ fn local_answer(question: &str, lang: i18n::Language, note: &str) -> String {
         let (_, d) = i18n::format_lock_date(rtc::read_datetime(), lang, p.clock_24h, p.tz_offset_hours);
         d
     } else if q.contains("version") || q.contains("versión") || q.contains("orbyt") {
-        String::from("OrbytOS 1.0 \"Aether\" · x86_64 UEFI · orbyt-kernel 0.1.0")
+        format!("{} · x86_64 UEFI · orbyt-kernel 0.1.0", orbyt_kernel::version::full_name())
     } else if q.contains("toolbar") || q.contains("ocultar") || q.contains("hide") {
         String::from(i18n::tr(
             lang,
@@ -1050,6 +1362,26 @@ pub fn ask_craft(_session_id: u64, prompt: &str, current_code: &str) -> (String,
         );
     }
 
+    // Tu propia clave de OpenAI, Grok o Anthropic (pestaña IA de Craft): misma petición y mismo prompt.
+    if crate::ai::active() != "rion" {
+        let ctx_code: String = current_code.trim().chars().take(12000).collect();
+        let user_msg = if ctx_code.is_empty() {
+            String::from(trimmed)
+        } else {
+            format!(
+                "Petición del usuario: {}\n\nCódigo actual en main.orb (úsalo como contexto si pide modificarlo):\n```orb\n{}\n```",
+                trimmed, ctx_code
+            )
+        };
+        return match crate::ai::ask(RION_CRAFT_SYSTEM, &user_msg) {
+            Ok(reply) => {
+                let code = extract_orb_code(&reply);
+                let msg = font_safe(&if code.is_some() { strip_code_fences_summary(&reply) } else { reply.clone() }, false);
+                (msg, code)
+            }
+            Err(e) => (font_safe(&e, false), None),
+        };
+    }
     let key = prefs::rion_key();
     if is_valid_rion_key(&key) && ensure_network().is_ok() {
         let ctx_code: String = current_code.trim().chars().take(4200).collect();
@@ -1061,7 +1393,7 @@ pub fn ask_craft(_session_id: u64, prompt: &str, current_code: &str) -> (String,
                 trimmed, ctx_code
             )
         };
-        let payload = build_rion_payload(&user_msg, &[], RION_CRAFT_SYSTEM, 1400);
+        let payload = build_rion_payload(RION_MODEL, &user_msg, &[], RION_CRAFT_SYSTEM, 1400);
         if let Ok((200, data)) = post_json(RION_API_URL, &payload, Some(&key), 60_000, 64 * 1024) {
             if data.truthy("ok") {
                 let reply = font_safe(data.str_of("reply").unwrap_or("").trim(), false);

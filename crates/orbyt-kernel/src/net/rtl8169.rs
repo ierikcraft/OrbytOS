@@ -13,8 +13,17 @@ use crate::{pci, timer};
 
 const REALTEK: u16 = 0x10EC;
 /// 8168/8111 (PCIe gigabit), 8161 (8111 variants), 8136 (810x fast ethernet), 8169/8167
-/// (PCI gigabit), 8162 (8111KB).
-const IDS: [u16; 6] = [0x8168, 0x8161, 0x8162, 0x8136, 0x8169, 0x8167];
+/// (PCI gigabit), 8162 (8111KB), 2502/2600 (Killer E2500/E2600, which are RTL8111 chips).
+/// and `FAST` (other interrupt and doorbell registers, see `start_8125`).
+const IDS: [u16; 8] = [0x8168, 0x8161, 0x8162, 0x2502, 0x2600, 0x8136, 0x8169, 0x8167];
+/// 2.5 Gb/s (8125, Killer E3000), 5 Gb/s (8126, Killer E5000) and 10 Gb/s (8127).
+const FAST: [u16; 6] = [0x8125, 0x3000, 0x8126, 0x5000, 0x8127, 0x0E10];
+/// The same RTL8169 and 8168 with the name of another maker.
+const OTHERS: [(u16, u16); 7] = [(0x10FF, 0x8168), (0x1186, 0x4300), (0x1186, 0x4302), (0x1259, 0xC107), (0x16EC, 0x0116), (0x1737, 0x1032), (0x0001, 0x8168)];
+
+fn mine(d: &pci::PciDevice) -> bool {
+    d.vendor_id == REALTEK && (IDS.contains(&d.device_id) || FAST.contains(&d.device_id)) || OTHERS.contains(&(d.vendor_id, d.device_id))
+}
 
 const IDR0: usize = 0x00;
 const MAR0: usize = 0x08;
@@ -27,6 +36,10 @@ const ISR: usize = 0x3E;
 const TXCFG: usize = 0x40;
 const RXCFG: usize = 0x44;
 const CFG9346: usize = 0x50;
+const IMR_8125: usize = 0x38;
+const ISR_8125: usize = 0x3C;
+const TXPOLL_8125: usize = 0x90;
+const MAC_OCP: usize = 0xB0;
 const PHYAR: usize = 0x60;
 const PHYSTATUS: usize = 0x6C;
 const GPHY_OCP: usize = 0xB8;
@@ -93,6 +106,8 @@ struct State {
     rx_packets: u64,
     device_id: u16,
     phy: PhyAccess,
+    /// RTL8125 (2.5 Gb/s).
+    fast: bool,
 }
 
 static NIC: SpinLock<State> = SpinLock::new(State {
@@ -105,6 +120,7 @@ static NIC: SpinLock<State> = SpinLock::new(State {
     rx_packets: 0,
     device_id: 0,
     phy: PhyAccess::None,
+    fast: false,
 });
 
 impl State {
@@ -125,6 +141,66 @@ impl State {
     }
     unsafe fn w32(&self, o: usize, v: u32) {
         write_volatile((self.base + o) as *mut u32, v)
+    }
+
+    /// Clears whatever events the chip has noted down.
+    unsafe fn ack(&self) {
+        if self.fast {
+            let v = self.r32(ISR_8125);
+            if v != 0 {
+                self.w32(ISR_8125, v);
+            }
+        } else {
+            let v = self.r16(ISR);
+            if v != 0 {
+                self.w16(ISR, v);
+            }
+        }
+    }
+
+    unsafe fn mac_ocp(&self, addr: u32, clear: u16, set: u16) {
+        self.w32(MAC_OCP, addr << 15);
+        let v = self.r32(MAC_OCP) as u16;
+        self.w32(MAC_OCP, 1 << 31 | addr << 15 | ((v & !clear) | set) as u32);
+    }
+
+    /// Start-up of the 2.5 Gb/s chips (values from the Linux and OpenBSD drivers, only those
+    /// on which both agree): one queue in each direction, no interrupt moderation.
+    unsafe fn start_8125(&self) {
+        let chip = (self.r32(TXCFG) >> 20) & 0xFCF;
+        let (b, five, ten) = (chip == 0x641, chip & 0xFC0 == 0x640 && chip & 0xF > 7, chip == 0x6C9);
+        self.w8(0x34, 0);
+        for o in (0xA00..if b || five { 0xA80 } else { 0xB00 }).step_by(4) {
+            self.w32(o, 0);
+        }
+        if b || five || ten {
+            self.w16(0x7A, 0);
+        }
+        // Descriptors in the old form.
+        self.mac_ocp(0xEB58, 1, 0);
+        if five || ten {
+            self.w8(0xD8, self.r8(0xD8) & !2);
+        }
+        self.w16(0x382, 0x221B);
+        self.w32(0x4500, 0);
+        self.w16(0x4800, 0);
+        self.mac_ocp(0xC140, 0xFFFF, 0xFFFF);
+        self.mac_ocp(0xC142, 0xFFFF, 0xFFFF);
+        match (b, five, ten) {
+            (true, ..) => self.mac_ocp(0xE614, 0x0700, 0x0200),
+            (_, true, _) => self.mac_ocp(0xE614, 0x0700, 0x0400),
+            (.., true) => self.mac_ocp(0xE614, 0x0F00, 0x0F00),
+            _ => self.mac_ocp(0xE614, 0x0700, 0x0300),
+        }
+        self.mac_ocp(0xE63E, 0x0C30, 0x0020);
+        self.mac_ocp(0xC0B4, 0x0000, 0x000D);
+        self.mac_ocp(0xEB6A, 0x00FF, 0x0033);
+        self.mac_ocp(0xEB50, 0x03E0, 0x0040);
+        self.mac_ocp(0xE056, 0x00F0, 0x0000);
+        self.mac_ocp(0xE040, 0x1000, 0x0000);
+        self.mac_ocp(0xEA1C, if five || ten { 0x0307 } else { 7 }, 0x0001);
+        self.mac_ocp(0xE0C0, 0xFFFF, 0x4400);
+        self.mac_ocp(0xE052, 0x0088, 0x0060);
     }
 
     /// Classic MII access through PHYAR (up to RTL8168f).
@@ -190,7 +266,9 @@ impl State {
 
     /// Finds how this chip reaches its PHY: Realtek PHYs report PHYID1 = 0x001C.
     unsafe fn detect_phy(&mut self) {
-        if self.phyar_read(2) == Some(0x001C) {
+        if self.fast {
+            self.phy = PhyAccess::Ocp; // PHYAR does not exist there
+        } else if self.phyar_read(2) == Some(0x001C) {
             self.phy = PhyAccess::Phyar;
         } else if self.ocp_read(2) == Some(0x001C) {
             self.phy = PhyAccess::Ocp;
@@ -203,6 +281,20 @@ impl State {
         const PDOWN: u16 = 1 << 11;
         const ANEN: u16 = 1 << 12;
         const RESTART: u16 = 1 << 9;
+        if self.fast {
+            // Offer 2.5 Gb/s too (PHY OCP register 0xA5D4, bit 7).
+            let addr = 0xA5D4u32 << 15;
+            self.w32(GPHY_OCP, addr);
+            for _ in 0..2000 {
+                let v = self.r32(GPHY_OCP);
+                if v & (1 << 31) != 0 {
+                    self.w32(GPHY_OCP, 1 << 31 | addr | (v & 0xFFFF) | 0x80);
+                    break;
+                }
+                spin_us(25);
+            }
+            spin_us(500);
+        }
         self.mdio_write(0, (bmcr & !PDOWN) | ANEN | RESTART);
     }
 }
@@ -216,49 +308,43 @@ fn spin_us(us: u64) {
 
 /// First memory BAR of the device (r8169 chips also have an I/O BAR, often unassigned on
 /// modern machines; MMIO always works).
-fn mmio_bar(d: &pci::PciDevice) -> u64 {
-    let mut i = 0u8;
-    while i < 6 {
-        let off = 0x10 + i * 4;
-        let lo = unsafe { pci::read_config(d.bus, d.slot, d.func, off) };
-        if lo & 1 == 0 && lo & !0xF != 0 {
-            let mut base = (lo & !0xF) as u64;
-            if lo & 0x6 == 0x4 && i < 5 {
-                base |= (unsafe { pci::read_config(d.bus, d.slot, d.func, off + 4) } as u64) << 32;
-            }
-            return base;
-        }
-        i += if lo & 1 == 0 && lo & 0x6 == 0x4 { 2 } else { 1 };
-    }
-    0
+fn mmio_bar(d: &pci::PciDevice) -> Option<u64> {
+    (0..6).find(|&i| pci::mem_bar(d, i).is_some()).and_then(|i| pci::open(d, i, 0x4000))
 }
 
 pub fn chip_name() -> &'static str {
     match NIC.lock().device_id {
         0x8136 => "Realtek RTL810x",
-        0x8169 | 0x8167 => "Realtek RTL8169",
+        0x8125 | 0x3000 => "Realtek RTL8125 (2,5 Gb/s)",
+        0x8126 | 0x5000 | 0x0E10 => "Realtek RTL8126 (5 Gb/s)",
+        0x8127 => "Realtek RTL8127 (10 Gb/s)",
+        0x4300 | 0x4302 | 0xC107 | 0x0116 | 0x1032 | 0x8169 | 0x8167 => "Realtek RTL8169",
+        0x2502 | 0x2600 => "Killer E2500/E2600 (Realtek RTL8111)",
         _ => "Realtek RTL8111/8168",
     }
 }
 
 pub fn init() -> bool {
     let devs = pci::devices();
-    let Some(d) = devs.iter().find(|d| d.vendor_id == REALTEK && IDS.contains(&d.device_id)) else {
+    let Some(d) = devs.iter().find(|d| mine(d)) else {
         return false;
     };
-    let base = mmio_bar(d);
-    if base == 0 || (crate::paging::is_ready() && !crate::paging::is_mapped(base)) {
-        crate::serial_println!("[WARN] Realtek {:04x}: BAR MMIO {:#x} no usable", d.device_id, base);
+    let Some(base) = mmio_bar(d) else {
+        crate::serial_println!("[WARN] Realtek {:04x}: sin BAR MMIO utilizable", d.device_id);
         return false;
-    }
-    pci::enable_bus_master_mmio(d);
+    };
 
     let mut n = NIC.lock();
     n.base = base as usize;
     n.device_id = d.device_id;
-    let gigabit_pcie = matches!(d.device_id, 0x8168 | 0x8161 | 0x8162);
+    n.fast = d.vendor_id == REALTEK && FAST.contains(&d.device_id);
+    let gigabit_pcie = n.fast || matches!(d.device_id, 0x8168 | 0x8161 | 0x8162 | 0x2502 | 0x2600);
     unsafe {
-        n.w16(IMR, 0);
+        if n.fast {
+            n.w32(IMR_8125, 0);
+        } else {
+            n.w16(IMR, 0);
+        }
         n.w8(CHIPCMD, CMD_RST);
         let mut ok = false;
         for _ in 0..1000 {
@@ -284,7 +370,11 @@ pub fn init() -> bool {
             n.w32(MISC, misc & !RXDV_GATED_EN);
         }
         n.w16(RXMAXSIZE, BUF as u16);
-        n.w8(MTPS, 0x3F);
+        if n.fast {
+            n.start_8125();
+        } else {
+            n.w8(MTPS, 0x3F);
+        }
 
         let rx = (*addr_of_mut!(RX_RING)).0.as_mut_ptr();
         let rxb = (*addr_of_mut!(RX_BUFS)).0.as_mut_ptr();
@@ -310,19 +400,24 @@ pub fn init() -> bool {
         n.w8(CHIPCMD, CMD_TE | CMD_RE);
         n.w32(TXCFG, (3 << 24) | (7 << 8)); // normal inter-frame gap, unlimited DMA burst
         let accept = (1 << 3) | (1 << 2) | (1 << 1); // broadcast, multicast, own MAC
-        let rxcfg = if gigabit_pcie || d.device_id == 0x8136 {
-            (1 << 15) | (1 << 14) | (7 << 8) // RX128_INT_EN | RX_MULTI_EN | DMA burst
+        let rxcfg = if n.fast {
+            let first = (n.r32(TXCFG) >> 20) & 0xFCF == 0x609;
+            (8 << 27) | (7 << 8) | if first { 0 } else { 1 << 11 } // descriptor fetch, DMA burst, pause slot
+        } else if gigabit_pcie || d.device_id == 0x8136 {
+            // From RTL8168g on, whole frames before moving them.
+            let whole = (n.r32(TXCFG) >> 20) & 0xFCF >= 0x4C0;
+            (1 << 15) | (1 << 14) | (7 << 8) | (whole as u32) << 11 // RX128_INT_EN | RX_MULTI_EN | DMA burst
         } else {
             (7 << 13) | (7 << 8) // no FIFO threshold, DMA burst
         };
         n.w32(RXCFG, rxcfg | accept);
         n.w32(MAR0, 0xFFFF_FFFF);
         n.w32(MAR0 + 4, 0xFFFF_FFFF);
-        n.w16(ISR, 0xFFFF);
+        n.ack();
         n.w8(CFG9346, 0x00);
 
         n.detect_phy();
-        if n.r8(PHYSTATUS) & 0x02 == 0 {
+        if n.fast || n.r8(PHYSTATUS) & 0x02 == 0 {
             n.phy_up();
         }
         n.ready = true;
@@ -394,7 +489,11 @@ pub fn send_frame(data: &[u8]) -> bool {
         // OWN last, so the card never sees a half-written descriptor.
         write_volatile(d, Desc { opts1: OWN | eor | FS | LS | len as u32, opts2: 0, addr });
         fence(Ordering::SeqCst);
-        n.w8(TXPOLL, TXPOLL_NPQ);
+        if n.fast {
+            n.w16(TXPOLL_8125, 1);
+        } else {
+            n.w8(TXPOLL, TXPOLL_NPQ);
+        }
         n.tx_cur = (cur + 1) % NUM_TX;
         n.tx_packets = n.tx_packets.wrapping_add(1);
         let mut w = 0u32;
@@ -438,10 +537,7 @@ pub fn recv_frame(out: &mut [u8]) -> Option<usize> {
         }
         // Clear RX status bits (no interrupts are used, but some chips stall on RX overflow
         // until RxOverflow / RxFIFOOver are acknowledged).
-        let isr = n.r16(ISR);
-        if isr != 0 {
-            n.w16(ISR, isr);
-        }
+        n.ack();
         got
     }
 }

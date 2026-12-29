@@ -344,11 +344,7 @@ impl CameraApp {
 
     fn open_last(&mut self) {
         if let Some(t) = self.last.as_ref() {
-            self.pending = Some(if t.is_video {
-                AppAction::OpenExplorerDir(String::from(MOVIES))
-            } else {
-                AppAction::OpenImageFile(t.path.clone())
-            });
+            self.pending = Some(AppAction::OpenImageFile(t.path.clone()));
         }
     }
 

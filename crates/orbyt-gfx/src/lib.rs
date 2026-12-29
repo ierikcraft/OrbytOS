@@ -2,10 +2,62 @@
 
 extern crate alloc;
 
+pub mod deflate;
+pub mod emoji;
+pub mod emoji_data;
 pub mod font;
 pub mod font_data;
 pub mod icon_data;
 pub mod glyphs;
+pub mod glass;
+
+/// Runner that spreads `f(0..n)` over the CPU cores; the kernel installs one at boot.
+/// Without it (web build, host tools) the work runs here, in order.
+static PAR_RUNNER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub type ParRunner = fn(usize, &(dyn Fn(usize) + Sync));
+
+pub fn set_parallel_runner(r: ParRunner) {
+    PAR_RUNNER.store(r as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Runs `f(i)` for each `i` in `0..n`, possibly at the same time on several cores.
+pub fn par_for(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    let r = PAR_RUNNER.load(core::sync::atomic::Ordering::Acquire);
+    if r == 0 || n < 2 {
+        for i in 0..n {
+            f(i);
+        }
+    } else {
+        let run: ParRunner = unsafe { core::mem::transmute(r) };
+        run(n, f);
+    }
+}
+
+/// Splits rows `y0..y1` into bands and draws them in parallel. `f(ya, yb)` must only
+/// touch pixels of its own rows.
+pub fn par_rows(y0: i32, y1: i32, min_rows: i32, f: &(dyn Fn(i32, i32) + Sync)) {
+    let rows = y1 - y0;
+    if rows <= 0 {
+        return;
+    }
+    let bands = ((rows / min_rows.max(1)).clamp(1, 16)) as usize;
+    let per = (rows + bands as i32 - 1) / bands as i32;
+    par_for(bands, &|i| {
+        let a = y0 + i as i32 * per;
+        let b = (a + per).min(y1);
+        if a < b {
+            f(a, b);
+        }
+    });
+}
+
+/// Raw pixel pointer that may be shared by the bands of [`par_rows`] (each writes
+/// different rows).
+#[derive(Clone, Copy)]
+pub struct SharedPixels(pub *mut u32);
+unsafe impl Send for SharedPixels {}
+unsafe impl Sync for SharedPixels {}
+pub mod clock_font;
 pub mod icons;
 pub mod image;
 pub mod png;
@@ -469,6 +521,63 @@ impl Canvas {
         }
     }
 
+    /// Draws an RGBA image scaled to any size with bilinear filtering on premultiplied
+    /// colour (no dark fringes), multiplied by `opacity`. Respects `active_clip`.
+    pub fn blit_rgba_smooth(&mut self, dx: i32, dy: i32, dw: i32, dh: i32, src_w: i32, src_h: i32, rgba: &[u8], opacity: u8) {
+        if dw <= 0 || dh <= 0 || src_w <= 1 || src_h <= 1 || opacity == 0 {
+            return;
+        }
+        if rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+            return;
+        }
+        let r = self.active_clip.intersect(Rect::new(dx, dy, dw, dh));
+        if r.is_empty() {
+            return;
+        }
+        let sw = src_w as usize;
+        let px_at = |x: usize, y: usize| -> [u32; 4] {
+            let o = (y * sw + x) * 4;
+            let a = rgba[o + 3] as u32;
+            [rgba[o] as u32 * a / 255, rgba[o + 1] as u32 * a / 255, rgba[o + 2] as u32 * a / 255, a]
+        };
+        // Source position of a destination pixel centre, in 1/256 px.
+        let step_x = ((src_w as i64) << 8) * 256 / (dw as i64 * 256);
+        let step_y = ((src_h as i64) << 8) * 256 / (dh as i64 * 256);
+        for py in r.y..r.bottom() {
+            let fy = (((py - dy) as i64 * 2 + 1) * step_y / 2 - 128).clamp(0, ((src_h - 1) as i64) << 8);
+            let y0 = (fy >> 8) as usize;
+            let y1 = (y0 + 1).min(src_h as usize - 1);
+            let wy = (fy & 255) as u32;
+            let row = py as usize * self.width;
+            for px in r.x..r.right() {
+                let fx = (((px - dx) as i64 * 2 + 1) * step_x / 2 - 128).clamp(0, ((src_w - 1) as i64) << 8);
+                let x0 = (fx >> 8) as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = (fx & 255) as u32;
+                let (a, b, c, d) = (px_at(x0, y0), px_at(x1, y0), px_at(x0, y1), px_at(x1, y1));
+                let mut o = [0u32; 4];
+                for k in 0..4 {
+                    let top = a[k] * (256 - wx) + b[k] * wx;
+                    let bot = c[k] * (256 - wx) + d[k] * wx;
+                    o[k] = (top * (256 - wy) + bot * wy) >> 16;
+                }
+                let alpha = o[3] * opacity as u32 / 255;
+                if alpha == 0 {
+                    continue;
+                }
+                let idx = row + px as usize;
+                let (br, bg, bb) = Color::from_pixel(self.pixels[idx], self.format);
+                let op = opacity as u32;
+                // Premultiplied "over": out = src*op + dst*(1-alpha).
+                let inv = 255 - alpha;
+                let rr = ((o[0] * op / 255) + br as u32 * inv / 255).min(255) as u8;
+                let gg = ((o[1] * op / 255) + bg as u32 * inv / 255).min(255) as u8;
+                let bbb = ((o[2] * op / 255) + bb as u32 * inv / 255).min(255) as u8;
+                self.pixels[idx] = Color::rgb(rr, gg, bbb).to_pixel(self.format);
+            }
+        }
+    }
+
     /// Alpha-blends a monochrome 8-bit alpha mask tinted with `color`, respecting `active_clip`.
     pub fn blit_alpha_mask(&mut self, x: i32, y: i32, w: i32, h: i32, mask: &[u8], color: Color) {
         if w <= 0 || h <= 0 || color.a == 0 || mask.len() < (w as usize) * (h as usize) {
@@ -558,6 +667,114 @@ impl Canvas {
         }
     }
 
+    /// Two-stage 2x-downsampled multi-pass frosted-glass blur for macOS-grade translucent surfaces.
+    pub fn blur_rect_glass(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let r = self.bounds().intersect(Rect::new(x, y, w, h));
+        if r.w < 4 || r.h < 4 {
+            return;
+        }
+        let x0 = r.x as usize;
+        let y0 = r.y as usize;
+        let bw = r.w as usize;
+        let bh = r.h as usize;
+
+        let dw = (bw / 2).max(1);
+        let dh = (bh / 2).max(1);
+        let mut small: Vec<(u8, u8, u8)> = vec![(0, 0, 0); dw * dh];
+
+        // 2x2 box downsample
+        for sy in 0..dh {
+            let py0 = y0 + sy * 2;
+            let py1 = (py0 + 1).min(y0 + bh - 1);
+            let row0 = py0 * self.width;
+            let row1 = py1 * self.width;
+            for sx in 0..dw {
+                let px0 = x0 + sx * 2;
+                let px1 = (px0 + 1).min(x0 + bw - 1);
+                let (r0, g0, b0) = Color::from_pixel(self.pixels[row0 + px0], self.format);
+                let (r1, g1, b1) = Color::from_pixel(self.pixels[row0 + px1], self.format);
+                let (r2, g2, b2) = Color::from_pixel(self.pixels[row1 + px0], self.format);
+                let (r3, g3, b3) = Color::from_pixel(self.pixels[row1 + px1], self.format);
+                small[sy * dw + sx] = (
+                    ((r0 as u16 + r1 as u16 + r2 as u16 + r3 as u16) >> 2) as u8,
+                    ((g0 as u16 + g1 as u16 + g2 as u16 + g3 as u16) >> 2) as u8,
+                    ((b0 as u16 + b1 as u16 + b2 as u16 + b3 as u16) >> 2) as u8,
+                );
+            }
+        }
+
+        // Two separable 5-tap blur passes on the 2x-downsampled grid (~20px effective radius)
+        let mut tmp: Vec<(u8, u8, u8)> = vec![(0, 0, 0); dw * dh];
+        for _pass in 0..2 {
+            for sy in 0..dh {
+                let row = sy * dw;
+                for sx in 0..dw {
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    for d in -2i32..=2 {
+                        let cx = (sx as i32 + d).clamp(0, dw as i32 - 1) as usize;
+                        let (pr, pg, pb) = small[row + cx];
+                        sr += pr as u32;
+                        sg += pg as u32;
+                        sb += pb as u32;
+                    }
+                    tmp[row + sx] = ((sr / 5) as u8, (sg / 5) as u8, (sb / 5) as u8);
+                }
+            }
+            for sy in 0..dh {
+                let row = sy * dw;
+                for sx in 0..dw {
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    for d in -2i32..=2 {
+                        let cy = (sy as i32 + d).clamp(0, dh as i32 - 1) as usize;
+                        let (pr, pg, pb) = tmp[cy * dw + sx];
+                        sr += pr as u32;
+                        sg += pg as u32;
+                        sb += pb as u32;
+                    }
+                    small[row + sx] = ((sr / 5) as u8, (sg / 5) as u8, (sb / 5) as u8);
+                }
+            }
+        }
+
+        // Bilinear upsample back into destination rect
+        let fmt = self.format;
+        for row in 0..bh {
+            let fy = ((row as u32) << 8) * (dh.saturating_sub(1).max(1) as u32) / (bh.saturating_sub(1).max(1) as u32);
+            let sy0 = ((fy >> 8) as usize).min(dh - 1);
+            let sy1 = (sy0 + 1).min(dh - 1);
+            let wy = (fy & 0xFF) as u32;
+            let inv_wy = 256 - wy;
+            let dst_row = (y0 + row) * self.width + x0;
+            for col in 0..bw {
+                let fx = ((col as u32) << 8) * (dw.saturating_sub(1).max(1) as u32) / (bw.saturating_sub(1).max(1) as u32);
+                let sx0 = ((fx >> 8) as usize).min(dw - 1);
+                let sx1 = (sx0 + 1).min(dw - 1);
+                let wx = (fx & 0xFF) as u32;
+                let inv_wx = 256 - wx;
+
+                let p00 = small[sy0 * dw + sx0];
+                let p10 = small[sy0 * dw + sx1];
+                let p01 = small[sy1 * dw + sx0];
+                let p11 = small[sy1 * dw + sx1];
+
+                let w00 = inv_wx * inv_wy;
+                let w10 = wx * inv_wy;
+                let w01 = inv_wx * wy;
+                let w11 = wx * wy;
+
+                let rr = ((p00.0 as u32 * w00 + p10.0 as u32 * w10 + p01.0 as u32 * w01 + p11.0 as u32 * w11) >> 16) as u8;
+                let rg = ((p00.1 as u32 * w00 + p10.1 as u32 * w10 + p01.1 as u32 * w01 + p11.1 as u32 * w11) >> 16) as u8;
+                let rb = ((p00.2 as u32 * w00 + p10.2 as u32 * w10 + p01.2 as u32 * w01 + p11.2 as u32 * w11) >> 16) as u8;
+
+                self.pixels[dst_row + col] = Color::rgb(rr, rg, rb).to_pixel(fmt);
+            }
+        }
+    }
+
     /// Copies pixels inside `r` into a tight row-major buffer `(w, h, pixels)`.
     pub fn copy_rect_pixels(&self, r: Rect) -> (i32, i32, Vec<u32>) {
         if r.w <= 0 || r.h <= 0 {
@@ -579,6 +796,27 @@ impl Canvas {
             }
         }
         (r.w, r.h, out)
+    }
+
+    /// Copies a pre-rendered pixel buffer `(sw, sh, src)` to `(dx, dy)` clipped to `active_clip`.
+    pub fn blit_pixels(&mut self, dx: i32, dy: i32, sw: i32, sh: i32, src: &[u32]) {
+        if sw <= 0 || sh <= 0 || src.len() < (sw as usize) * (sh as usize) {
+            return;
+        }
+        let dst_rect = Rect::new(dx, dy, sw, sh);
+        let clip = self.active_clip.intersect(dst_rect);
+        if clip.is_empty() {
+            return;
+        }
+        let cols = (clip.right() - clip.x) as usize;
+        let sx_off = (clip.x - dx) as usize;
+        for py in clip.y..clip.bottom() {
+            let sy = (py - dy) as usize;
+            let src_start = sy * (sw as usize) + sx_off;
+            let dst_start = (py as usize) * self.width + (clip.x as usize);
+            self.pixels[dst_start..dst_start + cols]
+                .copy_from_slice(&src[src_start..src_start + cols]);
+        }
     }
 
     /// Alpha-blends a packed pixel buffer (with optional rounded-corner masking) scaled to `dst`.
